@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Web / Bun / Node
+/web/dist/
+/web/node_modules/
+node_modules/
+
+# Companion Fabric Mod (Java / Gradle)
+/companion-mod/.gradle/
+/companion-mod/build/
+
+# Runtime Data, Tile Containers & Mojang Asset Cache
+/data/
+*.tiles.db
+*.tiles.db-shm
+*.tiles.db-wal
+/assets-cache/
+*.sock
+
+# Local Secrets & OS
+.env
+.env.*
+!.env.example
+.DS_Store
