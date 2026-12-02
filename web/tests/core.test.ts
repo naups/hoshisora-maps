@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { clamp3dRadius, computePassRanges } from '../src/bridge3d';
+import { clamp3dRadius, computePassRanges, selectCompatibleGlsl, selectCompatibleWgsl } from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
@@ -141,5 +141,19 @@ describe('2D pixel snapping and saved view persistence', () => {
     expect(parseSavedView('{"dim":"overworld","mode":"invalid","x":0,"y":64,"z":0,"zoom":0,"yaw":0,"pitch":0}')).toBeNull();
     expect(parseSavedView('{bad json')).toBeNull();
     expect(parseSavedView(null)).toBeNull();
+  });
+
+  test('guards against stale 8-float WGSL/GLSL shaders missing 12-float attributes', () => {
+    const oldWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>) {}';
+    expect(selectCompatibleWgsl(oldWgsl)).toContain('@location(3)');
+
+    const newWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
+    expect(selectCompatibleWgsl(newWgsl)).toBe(newWgsl);
+
+    const oldGlsl = 'layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;';
+    expect(selectCompatibleGlsl(oldGlsl, 'void main(){}').vert).toContain('a_tile_rect');
+
+    const newGlsl = 'layout(location=2) in vec4 a_tile_rect;';
+    expect(selectCompatibleGlsl(newGlsl, 'frag')).toEqual({ vert: newGlsl, frag: 'frag' });
   });
 });

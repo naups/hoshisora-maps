@@ -97,6 +97,7 @@ interface GpuMesh {
 }
 
 interface RendererBackend {
+  readonly kind: 'webgpu' | 'webgl2';
   uploadMesh(
     key: string,
     vertices: Float32Array,
@@ -108,6 +109,19 @@ interface RendererBackend {
   render(viewProj: Float32Array, sun: Float32Array, night: boolean): void;
   resize(w: number, h: number): void;
   destroy(): void;
+}
+
+export function selectCompatibleWgsl(wgsl?: string): string {
+  return wgsl && wgsl.includes('@location(3)') ? wgsl : FALLBACK_WGSL;
+}
+
+export function selectCompatibleGlsl(
+  vert?: string,
+  frag?: string,
+): { vert: string; frag: string } {
+  return vert && frag && vert.includes('a_tile_rect')
+    ? { vert, frag }
+    : { vert: FALLBACK_GLSL_VERT, frag: FALLBACK_GLSL_FRAG };
 }
 
 export function clamp3dRadius(maxRadius: number): number {
@@ -134,14 +148,20 @@ export function computePassRanges(
   return { opaqueCount, cutoutCount, translucentCount: remaining - cutoutCount };
 }
 
-function perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
+function perspective(
+  fovRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+  zeroToOne: boolean,
+): Float32Array {
   const f = 1 / Math.tan(fovRad / 2);
   const nf = 1 / (near - far);
   return new Float32Array([
     f / aspect, 0, 0, 0,
     0, f, 0, 0,
-    0, 0, (far + near) * nf, -1,
-    0, 0, 2 * far * near * nf, 0,
+    0, 0, zeroToOne ? far * nf : (far + near) * nf, -1,
+    0, 0, zeroToOne ? far * near * nf : 2 * far * near * nf, 0,
   ]);
 }
 
@@ -149,6 +169,7 @@ function lookAtViewProj(
   eye: [number, number, number],
   target: [number, number, number],
   aspect: number,
+  zeroToOne: boolean,
 ): Float32Array {
   let fx = target[0] - eye[0];
   let fy = target[1] - eye[1];
@@ -175,7 +196,7 @@ function lookAtViewProj(
     fx * eye[0] + fy * eye[1] + fz * eye[2],
     1,
   ];
-  const p = perspective((60 * Math.PI) / 180, aspect, 0.25, 800);
+  const p = perspective((60 * Math.PI) / 180, aspect, 0.25, 800, zeroToOne);
   const out = new Float32Array(16);
   for (let c = 0; c < 4; c++) {
     for (let r = 0; r < 4; r++) {
@@ -193,31 +214,42 @@ async function createWebGpuBackend(
   canvas: HTMLCanvasElement,
   atlas: ImageBitmap,
   wgslCode: string,
+  onRuntimeFault: () => void,
 ): Promise<RendererBackend | null> {
   const gpu = (navigator as Navigator & { gpu?: GPU }).gpu;
   if (!gpu) return null;
   const adapter = await gpu.requestAdapter();
   if (!adapter) return null;
   const device = await adapter.requestDevice();
-  const ctx = canvas.getContext('webgpu') as GPUCanvasContext | null;
-  if (!ctx) return null;
+
+  let destroyed = false;
+  let faulted = false;
+  const reportFault = (reason: string) => {
+    if (destroyed || faulted) return;
+    faulted = true;
+    console.warn('[WebGPU] runtime fault, falling back to WebGL2:', reason);
+    onRuntimeFault();
+  };
+
+  device.addEventListener('uncapturederror', (ev) => {
+    reportFault(ev.error?.message ?? 'uncaptured WebGPU error');
+  });
+  void device.lost.then((info) => {
+    if (info.reason !== 'destroyed') reportFault(info.message || info.reason);
+  });
 
   const format = gpu.getPreferredCanvasFormat();
-  ctx.configure({ device, format, alphaMode: 'opaque' });
-
   const module = device.createShaderModule({ code: wgslCode });
-  const uniformBuf = device.createBuffer({
-    size: 80,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-
-  const tex = device.createTexture({
-    size: [atlas.width, atlas.height, 1],
-    format: 'rgba8unorm',
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-  });
-  device.queue.copyExternalImageToTexture({ source: atlas }, { texture: tex }, [atlas.width, atlas.height]);
-  const sampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
+  if (typeof module.getCompilationInfo === 'function') {
+    const info = await module.getCompilationInfo();
+    const errMsg = info.messages.find((m) => m.type === 'error');
+    if (errMsg) {
+      console.warn('[WebGPU] WGSL compilation error:', errMsg.message);
+      destroyed = true;
+      device.destroy();
+      return null;
+    }
+  }
 
   const bindGroupLayout = device.createBindGroupLayout({
     entries: [
@@ -246,52 +278,111 @@ async function createWebGpuBackend(
 
   const cutoutEntry = wgslCode.includes('fn fs_cutout') ? 'fs_cutout' : 'fs_main';
 
-  const opaquePipeline = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: vertexState,
-    fragment: {
-      module,
-      entryPoint: 'fs_main',
-      targets: [{ format }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'back' },
-    multisample: { count: MSAA_SAMPLE_COUNT },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-
-  const cutoutPipeline = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: vertexState,
-    fragment: {
-      module,
-      entryPoint: cutoutEntry,
-      targets: [{ format }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    multisample: { count: MSAA_SAMPLE_COUNT },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
-  });
-
-  const translucentPipeline = device.createRenderPipeline({
-    layout: pipelineLayout,
-    vertex: vertexState,
-    fragment: {
-      module,
-      entryPoint: 'fs_translucent',
-      targets: [
-        {
-          format,
-          blend: {
-            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  const tryBuildPipelines = async (sampleCount: 1 | 4) => {
+    device.pushErrorScope('validation');
+    const opaquePipeline = device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: vertexState,
+      fragment: { module, entryPoint: 'fs_main', targets: [{ format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      multisample: { count: sampleCount },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+    const cutoutPipeline = device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: vertexState,
+      fragment: { module, entryPoint: cutoutEntry, targets: [{ format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      multisample: { count: sampleCount },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+    });
+    const translucentPipeline = device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: vertexState,
+      fragment: {
+        module,
+        entryPoint: 'fs_translucent',
+        targets: [
+          {
+            format,
+            blend: {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            },
           },
-        },
-      ],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    multisample: { count: MSAA_SAMPLE_COUNT },
-    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+        ],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      multisample: { count: sampleCount },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+    });
+    const probeDepth = device.createTexture({
+      size: [1, 1, 1],
+      format: 'depth24plus',
+      sampleCount,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const probeColor =
+      sampleCount > 1
+        ? device.createTexture({
+            size: [1, 1, 1],
+            format,
+            sampleCount,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          })
+        : null;
+    probeDepth.destroy();
+    probeColor?.destroy();
+    const err = await device.popErrorScope();
+    if (err) return { err: err.message, pipelines: null };
+    return { err: null, pipelines: { opaquePipeline, cutoutPipeline, translucentPipeline } };
+  };
+
+  let sampleCount: 1 | 4 = MSAA_SAMPLE_COUNT;
+  let built = await tryBuildPipelines(sampleCount);
+  if (built.err || !built.pipelines) {
+    console.warn('[WebGPU] 4x MSAA validation failed, retrying 1x:', built.err);
+    sampleCount = 1;
+    built = await tryBuildPipelines(sampleCount);
+  }
+  if (built.err || !built.pipelines) {
+    console.warn('[WebGPU] pipeline validation failed:', built.err);
+    destroyed = true;
+    device.destroy();
+    return null;
+  }
+
+  const ctx = canvas.getContext('webgpu') as GPUCanvasContext | null;
+  if (!ctx) {
+    destroyed = true;
+    device.destroy();
+    return null;
+  }
+
+  device.pushErrorScope('validation');
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+  const cfgErr = await device.popErrorScope();
+  if (cfgErr) {
+    console.warn('[WebGPU] ctx.configure failed:', cfgErr.message);
+    destroyed = true;
+    ctx.unconfigure?.();
+    device.destroy();
+    return null;
+  }
+
+  const { opaquePipeline, cutoutPipeline, translucentPipeline } = built.pipelines;
+  const uniformBuf = device.createBuffer({
+    size: 80,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+
+  const tex = device.createTexture({
+    size: [atlas.width, atlas.height, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  device.queue.copyExternalImageToTexture({ source: atlas }, { texture: tex }, [atlas.width, atlas.height]);
+  const sampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
 
   const bindGroup = device.createBindGroup({
     layout: bindGroupLayout,
@@ -306,16 +397,19 @@ async function createWebGpuBackend(
   let rtWidth = Math.max(1, canvas.width);
   let rtHeight = Math.max(1, canvas.height);
   const createAttachments = (w: number, h: number) => ({
-    msaaColorTex: device.createTexture({
-      size: [w, h, 1],
-      format,
-      sampleCount: MSAA_SAMPLE_COUNT,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    }),
+    msaaColorTex:
+      sampleCount > 1
+        ? device.createTexture({
+            size: [w, h, 1],
+            format,
+            sampleCount,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          })
+        : null,
     depthTex: device.createTexture({
       size: [w, h, 1],
       format: 'depth24plus',
-      sampleCount: MSAA_SAMPLE_COUNT,
+      sampleCount,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     }),
   });
@@ -324,12 +418,13 @@ async function createWebGpuBackend(
   const resizeTargets = (w: number, h: number) => {
     rtWidth = Math.max(1, w);
     rtHeight = Math.max(1, h);
-    msaaColorTex.destroy();
+    msaaColorTex?.destroy();
     depthTex.destroy();
     ({ msaaColorTex, depthTex } = createAttachments(rtWidth, rtHeight));
   };
 
   return {
+    kind: 'webgpu',
     uploadMesh(key, vertices, indices, opaqueIndexCount, cutoutIndexCount) {
       meshes.get(key)?.destroy();
       if (indices.length === 0) {
@@ -365,7 +460,7 @@ async function createWebGpuBackend(
     },
     resize: resizeTargets,
     render(viewProj, sun, night) {
-      if (canvas.width === 0 || canvas.height === 0) return;
+      if (destroyed || faulted || canvas.width === 0 || canvas.height === 0) return;
       if (canvas.width !== rtWidth || canvas.height !== rtHeight) {
         resizeTargets(canvas.width, canvas.height);
       }
@@ -374,17 +469,26 @@ async function createWebGpuBackend(
       uniformData.set(sun, 16);
       device.queue.writeBuffer(uniformBuf, 0, uniformData);
 
-      const enc = device.createCommandEncoder();
-      const pass = enc.beginRenderPass({
-        colorAttachments: [
-          {
+      const swapView = ctx.getCurrentTexture().createView();
+      const clearValue = night ? { r: 0.03, g: 0.05, b: 0.1, a: 1 } : { r: 0.38, g: 0.62, b: 0.92, a: 1 };
+      const colorAttachment = msaaColorTex
+        ? {
             view: msaaColorTex.createView(),
-            resolveTarget: ctx.getCurrentTexture().createView(),
-            clearValue: night ? { r: 0.03, g: 0.05, b: 0.1, a: 1 } : { r: 0.38, g: 0.62, b: 0.92, a: 1 },
+            resolveTarget: swapView,
+            clearValue,
             loadOp: 'clear',
             storeOp: 'discard',
-          },
-        ],
+          }
+        : {
+            view: swapView,
+            clearValue,
+            loadOp: 'clear',
+            storeOp: 'store',
+          };
+
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [colorAttachment],
         depthStencilAttachment: {
           view: depthTex.createView(),
           depthClearValue: 1,
@@ -420,12 +524,15 @@ async function createWebGpuBackend(
       device.queue.submit([enc.finish()]);
     },
     destroy() {
+      if (destroyed) return;
+      destroyed = true;
       for (const m of meshes.values()) m.destroy();
       meshes.clear();
-      msaaColorTex.destroy();
+      msaaColorTex?.destroy();
       depthTex.destroy();
       tex.destroy();
       uniformBuf.destroy();
+      ctx.unconfigure?.();
       device.destroy();
     },
   };
@@ -460,6 +567,8 @@ function isUiInputActive(target: EventTarget | null): boolean {
 export async function mountBridge3D(opts: {
   canvas: HTMLCanvasElement;
   base: string;
+  assetsRev?: string;
+  buildVer?: string;
   dim: string;
   x: number;
   y: number;
@@ -468,17 +577,21 @@ export async function mountBridge3D(opts: {
   pitch?: number;
   night: boolean;
   maxRadius: number;
+  onCanvasReplaced?: (next: HTMLCanvasElement) => void;
   onPositionChange: (x: number, y: number, z: number, yaw?: number, pitch?: number) => void;
   onError: (msg: string) => void;
 }): Promise<{
   setState: (s: { dim: string; x: number; y: number; z: number; night: boolean }) => void;
   destroy: () => void;
 }> {
-  const atlasRes = await fetch(`${opts.base}/api/v1/assets/atlas.webp`);
+  const revQuery = opts.assetsRev ? `?rev=${encodeURIComponent(opts.assetsRev)}` : '';
+  const vQuery = opts.buildVer ? `?v=${encodeURIComponent(opts.buildVer)}` : '';
+  const atlasRes = await fetch(`${opts.base}/api/v1/assets/atlas.webp${revQuery}`);
   if (!atlasRes.ok) throw new Error(`atlas.webp HTTP ${atlasRes.status}`);
   const atlas = await createImageBitmap(await atlasRes.blob());
 
-  const worker = new Worker(new URL('./worker3d.js', import.meta.url), { type: 'module' });
+  const workerUrl = new URL(`./worker3d.js${vQuery}`, import.meta.url);
+  const worker = new Worker(workerUrl, { type: 'module' });
 
   const workerReady = await new Promise<{ wgsl?: string; glslVert?: string; glslFrag?: string }>((resolve, reject) => {
     worker.onmessage = (ev) => {
@@ -486,31 +599,67 @@ export async function mountBridge3D(opts: {
       else if (ev.data.type === 'error') reject(new Error(ev.data.message));
     };
     worker.onerror = (ev) => reject(new Error(ev.message || '3D worker failed'));
-    worker.postMessage({ type: 'init', base: opts.base });
+    worker.postMessage({ type: 'init', base: opts.base, assetsRev: opts.assetsRev, buildVer: opts.buildVer });
   });
 
-  const resizeCanvas = () => {
+  let activeCanvas = opts.canvas;
+  const wgslCode = selectCompatibleWgsl(workerReady.wgsl);
+  const glslCode = selectCompatibleGlsl(workerReady.glslVert, workerReady.glslFrag);
+
+  const resizeCanvas = (): boolean => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    opts.canvas.width = Math.max(1, Math.round(opts.canvas.clientWidth * dpr));
-    opts.canvas.height = Math.max(1, Math.round(opts.canvas.clientHeight * dpr));
+    const w = Math.max(1, Math.round(activeCanvas.clientWidth * dpr));
+    const h = Math.max(1, Math.round(activeCanvas.clientHeight * dpr));
+    if (activeCanvas.width !== w || activeCanvas.height !== h) {
+      activeCanvas.width = w;
+      activeCanvas.height = h;
+      return true;
+    }
+    return false;
   };
   resizeCanvas();
 
+  let destroyed = false;
+  let needsRender = true;
+  const markDirty = () => {
+    needsRender = true;
+  };
+  let lastMeshData: {
+    vertices: Float32Array;
+    indices: Uint32Array;
+    opaqueCount: number;
+    cutoutCount: number;
+  } | null = null;
+
   let backend: RendererBackend | null = null;
-  try {
-    backend = await createWebGpuBackend(opts.canvas, atlas, workerReady.wgsl || FALLBACK_WGSL);
-  } catch {
-    backend = null;
-  }
-  if (!backend) {
-    // WebGL2 fallback stores VAOs inside a typed array-backed map
-    backend = createWebGl2BackendWithDraw(
-      opts.canvas,
-      atlas,
-      workerReady.glslVert || FALLBACK_GLSL_VERT,
-      workerReady.glslFrag || FALLBACK_GLSL_FRAG,
-    );
-  }
+  const ro = new ResizeObserver(() => {
+    if (resizeCanvas()) {
+      backend?.resize(activeCanvas.width, activeCanvas.height);
+      markDirty();
+    }
+  });
+
+  const pointers = new Map<number, { x: number; y: number; button: number }>();
+  let prevPinchDist = 0;
+  let prevMidX = 0;
+  let prevMidY = 0;
+
+  const seedPinchState = () => {
+    const pts = [...pointers.values()];
+    if (pts.length === 2) {
+      prevMidX = (pts[0]!.x + pts[1]!.x) / 2;
+      prevMidY = (pts[0]!.y + pts[1]!.y) / 2;
+      prevPinchDist = Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
+    } else {
+      prevPinchDist = 0;
+    }
+  };
+
+  const onDown = (e: PointerEvent) => {
+    activeCanvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
+    if (pointers.size === 2) seedPinchState();
+  };
 
   let dim = opts.dim;
   let night = opts.night;
@@ -520,7 +669,6 @@ export async function mountBridge3D(opts: {
   let yaw = opts.yaw ?? 0.7;
   let pitch = opts.pitch ?? 0.55;
   let dist = 42;
-  let destroyed = false;
   let epoch = 0;
   let lastAreaKey = '';
   let pendingAreaKey = '';
@@ -582,52 +730,6 @@ export async function mountBridge3D(opts: {
     }, 180);
   };
 
-  worker.onmessage = (ev) => {
-    if (destroyed) return;
-    if (ev.data.epoch !== epoch) return;
-    if (ev.data.type === 'chunk') {
-      lastAreaKey = ev.data.areaKey ?? '';
-      if (pendingAreaKey === ev.data.areaKey) pendingAreaKey = '';
-      const { opaqueCount, cutoutCount } = computePassRanges(
-        ev.data.indices.length,
-        ev.data.opaqueIndexCount,
-        ev.data.cutoutIndexCount,
-      );
-      backend?.uploadMesh('active', ev.data.vertices, ev.data.indices, opaqueCount, cutoutCount);
-    } else if (ev.data.type === 'chunk_error') {
-      if (pendingAreaKey) pendingAreaKey = '';
-      opts.onError(ev.data.message);
-    }
-  };
-
-  const ro = new ResizeObserver(() => {
-    resizeCanvas();
-    backend?.resize(opts.canvas.width, opts.canvas.height);
-  });
-  ro.observe(opts.canvas);
-
-  const pointers = new Map<number, { x: number; y: number; button: number }>();
-  let prevPinchDist = 0;
-  let prevMidX = 0;
-  let prevMidY = 0;
-
-  const seedPinchState = () => {
-    const pts = [...pointers.values()];
-    if (pts.length === 2) {
-      prevMidX = (pts[0]!.x + pts[1]!.x) / 2;
-      prevMidY = (pts[0]!.y + pts[1]!.y) / 2;
-      prevPinchDist = Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
-    } else {
-      prevPinchDist = 0;
-    }
-  };
-
-  const onDown = (e: PointerEvent) => {
-    opts.canvas.setPointerCapture(e.pointerId);
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, button: e.button });
-    if (pointers.size === 2) seedPinchState();
-  };
-
   const onMove = (e: PointerEvent) => {
     const prev = pointers.get(e.pointerId);
     if (!prev) return;
@@ -648,6 +750,7 @@ export async function mountBridge3D(opts: {
         pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.006));
         opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
       }
+      markDirty();
     } else if (pointers.size === 2) {
       const pts = [...pointers.values()];
       const curMidX = (pts[0]!.x + pts[1]!.x) / 2;
@@ -667,6 +770,7 @@ export async function mountBridge3D(opts: {
       prevPinchDist = curDist;
       opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
       requestArea();
+      markDirty();
     }
   };
 
@@ -677,8 +781,105 @@ export async function mountBridge3D(opts: {
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
     dist = Math.max(4, Math.min(220, dist * (1 + e.deltaY * 0.001)));
+    markDirty();
   };
   const onCtx = (e: MouseEvent) => e.preventDefault();
+
+  const attachCanvas = (el: HTMLCanvasElement) => {
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+    el.addEventListener('lostpointercapture', onUp);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    el.addEventListener('contextmenu', onCtx);
+    ro.observe(el);
+  };
+  const detachCanvas = (el: HTMLCanvasElement) => {
+    ro.unobserve(el);
+    el.removeEventListener('pointerdown', onDown);
+    el.removeEventListener('pointermove', onMove);
+    el.removeEventListener('pointerup', onUp);
+    el.removeEventListener('pointercancel', onUp);
+    el.removeEventListener('lostpointercapture', onUp);
+    el.removeEventListener('wheel', onWheel);
+    el.removeEventListener('contextmenu', onCtx);
+  };
+  const replaceCanvas = (): HTMLCanvasElement => {
+    const next = activeCanvas.cloneNode(false) as HTMLCanvasElement;
+    next.width = activeCanvas.width;
+    next.height = activeCanvas.height;
+    detachCanvas(activeCanvas);
+    activeCanvas.replaceWith(next);
+    activeCanvas = next;
+    attachCanvas(activeCanvas);
+    opts.onCanvasReplaced?.(activeCanvas);
+    return activeCanvas;
+  };
+
+  const fallbackToWebGl2 = () => {
+    if (destroyed || backend?.kind === 'webgl2') return;
+    backend?.destroy();
+    backend = null;
+    const glCanvas = replaceCanvas();
+    try {
+      backend = createWebGl2BackendWithDraw(glCanvas, atlas, glslCode.vert, glslCode.frag);
+      glCanvas.dataset.renderer = backend.kind;
+      if (lastMeshData) {
+        backend.uploadMesh(
+          'active',
+          lastMeshData.vertices,
+          lastMeshData.indices,
+          lastMeshData.opaqueCount,
+          lastMeshData.cutoutCount,
+        );
+      }
+      markDirty();
+    } catch (err) {
+      opts.onError(err instanceof Error ? err.message : 'WebGL2 fallback failed');
+    }
+  };
+
+  try {
+    backend = await createWebGpuBackend(activeCanvas, atlas, wgslCode, fallbackToWebGl2);
+  } catch {
+    backend = null;
+  }
+  if (!backend) {
+    // If canvas already had getContext('webgpu') called, clone a fresh canvas so WebGL2 can attach cleanly.
+    const targetCanvas = activeCanvas.getContext('webgl2', { antialias: true, alpha: false })
+      ? activeCanvas
+      : replaceCanvas();
+    backend = createWebGl2BackendWithDraw(targetCanvas, atlas, glslCode.vert, glslCode.frag);
+  }
+  activeCanvas.dataset.renderer = backend.kind;
+  attachCanvas(activeCanvas);
+
+  worker.onmessage = (ev) => {
+    if (destroyed) return;
+    if (ev.data.epoch !== epoch) return;
+    if (ev.data.type === 'chunk') {
+      lastAreaKey = ev.data.areaKey ?? '';
+      if (pendingAreaKey === ev.data.areaKey) pendingAreaKey = '';
+      const { opaqueCount, cutoutCount } = computePassRanges(
+        ev.data.indices.length,
+        ev.data.opaqueIndexCount,
+        ev.data.cutoutIndexCount,
+      );
+      lastMeshData = {
+        vertices: ev.data.vertices,
+        indices: ev.data.indices,
+        opaqueCount,
+        cutoutCount,
+      };
+      backend?.uploadMesh('active', ev.data.vertices, ev.data.indices, opaqueCount, cutoutCount);
+      markDirty();
+    } else if (ev.data.type === 'chunk_error') {
+      if (pendingAreaKey) pendingAreaKey = '';
+      opts.onError(ev.data.message);
+    }
+  };
+
   const clearKeys = () => {
     keys.clear();
     padActions.clear();
@@ -721,13 +922,6 @@ export async function mountBridge3D(opts: {
     }
   };
 
-  opts.canvas.addEventListener('pointerdown', onDown);
-  opts.canvas.addEventListener('pointermove', onMove);
-  opts.canvas.addEventListener('pointerup', onUp);
-  opts.canvas.addEventListener('pointercancel', onUp);
-  opts.canvas.addEventListener('lostpointercapture', onUp);
-  opts.canvas.addEventListener('wheel', onWheel, { passive: false });
-  opts.canvas.addEventListener('contextmenu', onCtx);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('blur', clearKeys);
@@ -743,11 +937,16 @@ export async function mountBridge3D(opts: {
     if (destroyed) return;
     rafId = requestAnimationFrame(frame);
     if (isUiInputActive(document.activeElement)) keys.clear();
+    if (resizeCanvas()) {
+      backend?.resize(activeCanvas.width, activeCanvas.height);
+      markDirty();
+    }
     const dt = Math.min(0.1, (now - prevTime) / 1000);
     prevTime = now;
 
     const flySpeed = 28 * dt;
     let moved = false;
+    let zoomed = false;
     const fx = -Math.sin(yaw);
     const fz = -Math.cos(yaw);
     const rx = Math.cos(yaw);
@@ -758,22 +957,33 @@ export async function mountBridge3D(opts: {
     if (keys.has('KeyA') || padActions.has('left')) { targetX -= rx * flySpeed; targetZ -= rz * flySpeed; moved = true; }
     if (keys.has('Space') || padActions.has('up')) { targetY += flySpeed; moved = true; }
     if (keys.has('ShiftLeft') || padActions.has('down')) { targetY -= flySpeed; moved = true; }
-    if (padActions.has('zoom-in')) { dist = Math.max(4, dist * Math.exp(-1.5 * dt)); }
-    if (padActions.has('zoom-out')) { dist = Math.min(220, dist * Math.exp(1.5 * dt)); }
+    if (padActions.has('zoom-in')) { dist = Math.max(4, dist * Math.exp(-1.5 * dt)); zoomed = true; }
+    if (padActions.has('zoom-out')) { dist = Math.min(220, dist * Math.exp(1.5 * dt)); zoomed = true; }
 
     if (moved) {
       opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
       requestArea();
     }
+    if (moved || zoomed) {
+      markDirty();
+    }
 
-    const eye: [number, number, number] = [
-      targetX + Math.sin(yaw) * Math.cos(pitch) * dist,
-      targetY + Math.sin(pitch) * dist,
-      targetZ + Math.cos(yaw) * Math.cos(pitch) * dist,
-    ];
-    const vp = lookAtViewProj(eye, [targetX, targetY, targetZ], opts.canvas.width / Math.max(1, opts.canvas.height));
-    const sun = new Float32Array([0.4, 0.85, 0.35, night ? 0.32 : 1.0]);
-    backend?.render(vp, sun, night);
+    if (needsRender && backend) {
+      needsRender = false;
+      const eye: [number, number, number] = [
+        targetX + Math.sin(yaw) * Math.cos(pitch) * dist,
+        targetY + Math.sin(pitch) * dist,
+        targetZ + Math.cos(yaw) * Math.cos(pitch) * dist,
+      ];
+      const vp = lookAtViewProj(
+        eye,
+        [targetX, targetY, targetZ],
+        activeCanvas.width / Math.max(1, activeCanvas.height),
+        backend.kind === 'webgpu',
+      );
+      const sun = new Float32Array([0.4, 0.85, 0.35, night ? 0.32 : 1.0]);
+      backend.render(vp, sun, night);
+    }
   };
   requestArea(true);
   rafId = requestAnimationFrame(frame);
@@ -788,9 +998,11 @@ export async function mountBridge3D(opts: {
       night = s.night;
       if (dimChanged) {
         epoch++;
+        lastMeshData = null;
         clearAreaState();
         backend?.clearMeshes();
       }
+      markDirty();
       requestArea(true);
     },
     destroy() {
@@ -798,13 +1010,7 @@ export async function mountBridge3D(opts: {
       if (areaTimer !== null) clearTimeout(areaTimer);
       cancelAnimationFrame(rafId);
       ro.disconnect();
-      opts.canvas.removeEventListener('pointerdown', onDown);
-      opts.canvas.removeEventListener('pointermove', onMove);
-      opts.canvas.removeEventListener('pointerup', onUp);
-      opts.canvas.removeEventListener('pointercancel', onUp);
-      opts.canvas.removeEventListener('lostpointercapture', onUp);
-      opts.canvas.removeEventListener('wheel', onWheel);
-      opts.canvas.removeEventListener('contextmenu', onCtx);
+      detachCanvas(activeCanvas);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearKeys);
@@ -861,8 +1067,11 @@ function createWebGl2BackendWithDraw(
 
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
+  let vpW = 0;
+  let vpH = 0;
 
   return {
+    kind: 'webgl2',
     uploadMesh(key, vertices, indices, opaqueIndexCount, cutoutIndexCount) {
       meshes.get(key)?.destroy();
       if (indices.length === 0) {
@@ -910,6 +1119,12 @@ function createWebGl2BackendWithDraw(
       gl.viewport(0, 0, w, h);
     },
     render(viewProj, sun, night) {
+      if (canvas.width === 0 || canvas.height === 0) return;
+      if (canvas.width !== vpW || canvas.height !== vpH) {
+        vpW = canvas.width;
+        vpH = canvas.height;
+        gl.viewport(0, 0, vpW, vpH);
+      }
       gl.clearColor(night ? 0.03 : 0.38, night ? 0.05 : 0.62, night ? 0.1 : 0.92, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(prog);

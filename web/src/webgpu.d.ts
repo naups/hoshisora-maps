@@ -10,7 +10,9 @@ interface GPUSampler {}
 interface GPUBindGroup {}
 interface GPUBindGroupLayout {}
 interface GPUPipelineLayout {}
-interface GPUShaderModule {}
+interface GPUShaderModule {
+  getCompilationInfo?: () => Promise<{ messages: Array<{ type: string; message: string }> }>;
+}
 interface GPUBlendComponent {
   operation?: 'add' | 'subtract' | 'reverse-subtract' | 'min' | 'max';
   srcFactor?: string;
@@ -87,10 +89,15 @@ interface GPUDevice {
   createRenderPipeline(desc: GPURenderPipelineDescriptor): GPURenderPipeline;
   createBindGroup(desc: { layout: GPUBindGroupLayout; entries: unknown[] }): GPUBindGroup;
   createCommandEncoder(): GPUCommandEncoder;
+  pushErrorScope(filter: 'validation' | 'out-of-memory' | 'internal'): void;
+  popErrorScope(): Promise<{ message: string } | null>;
+  addEventListener(type: string, listener: (ev: { error?: { message?: string } }) => void): void;
+  lost: Promise<{ reason: string; message: string }>;
   destroy(): void;
 }
 interface GPUCanvasContext {
   configure(desc: { device: GPUDevice; format: string; alphaMode: string }): void;
+  unconfigure?: () => void;
   getCurrentTexture(): GPUTexture;
 }
 interface GPU {

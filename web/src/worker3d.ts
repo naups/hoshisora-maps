@@ -14,7 +14,7 @@ interface MeshEngineInstance {
 }
 
 interface Wasm3dModule {
-  default?: (wasmPath?: string) => Promise<unknown>;
+  default?: (input?: string | { module_or_path: string }) => Promise<unknown>;
   MeshEngine: new (modelsBin: Uint8Array) => MeshEngineInstance;
   wgsl_shader?: () => string;
   glsl_vertex_shader?: () => string;
@@ -22,7 +22,7 @@ interface Wasm3dModule {
 }
 
 type WorkerReq =
-  | { type: 'init'; base: string }
+  | { type: 'init'; base: string; assetsRev?: string; buildVer?: string }
   | { type: 'mesh'; key: string; areaKey?: string; epoch?: number; dim: string; cx: number; cz: number; r: number };
 
 let base = '';
@@ -33,12 +33,14 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
   if (msg.type === 'init') {
     base = msg.base;
     try {
-      const wasmUrl = `${base}/wasm/wasm_3d.js`;
+      const vQuery = msg.buildVer ? `?v=${encodeURIComponent(msg.buildVer)}` : '';
+      const revQuery = msg.assetsRev ? `?rev=${encodeURIComponent(msg.assetsRev)}` : '';
+      const wasmUrl = `${base}/wasm/wasm_3d.js${vQuery}`;
       const wasm = (await import(/* @vite-ignore */ wasmUrl)) as Wasm3dModule;
       if (typeof wasm.default === 'function') {
-        await wasm.default(`${base}/wasm/wasm_3d_bg.wasm`);
+        await wasm.default({ module_or_path: `${base}/wasm/wasm_3d_bg.wasm${vQuery}` });
       }
-      const modelsRes = await fetch(`${base}/api/v1/assets/models.bin`);
+      const modelsRes = await fetch(`${base}/api/v1/assets/models.bin${revQuery}`);
       if (!modelsRes.ok) throw new Error(`models.bin HTTP ${modelsRes.status}`);
       const modelsBin = new Uint8Array(await modelsRes.arrayBuffer());
       engine = new wasm.MeshEngine(modelsBin);

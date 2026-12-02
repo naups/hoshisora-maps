@@ -1,4 +1,5 @@
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 const distDir = join(import.meta.dir, 'dist');
@@ -23,13 +24,42 @@ if (!build.success) {
   process.exit(1);
 }
 
-cpSync(join(import.meta.dir, 'index.html'), join(distDir, 'index.html'));
 cpSync(join(import.meta.dir, 'src/styles'), join(distDir, 'styles'), { recursive: true });
 
 const wasmPublic = join(import.meta.dir, 'public/wasm');
 if (existsSync(wasmPublic)) {
   cpSync(wasmPublic, join(distDir, 'wasm'), { recursive: true });
 }
+
+const hasher = createHash('sha256');
+for (const rel of [
+  'main.js',
+  'bridge3d.js',
+  'worker3d.js',
+  'styles/base.css',
+  'styles/hud.css',
+  'styles/overlays.css',
+  'wasm/wasm_3d_bg.wasm',
+]) {
+  const full = join(distDir, rel);
+  if (existsSync(full)) {
+    hasher.update(rel);
+    hasher.update(readFileSync(full));
+  }
+}
+const buildHash = hasher.digest('hex').slice(0, 10);
+
+const rawHtml = readFileSync(join(import.meta.dir, 'index.html'), 'utf8');
+const stampedHtml = rawHtml
+  .replace(
+    '<meta name="hoshisora-base" content="">',
+    `<meta name="hoshisora-base" content="">\n  <meta name="hoshisora-build" content="${buildHash}">`,
+  )
+  .replace('href="styles/base.css"', `href="styles/base.css?v=${buildHash}"`)
+  .replace('href="styles/hud.css"', `href="styles/hud.css?v=${buildHash}"`)
+  .replace('href="styles/overlays.css"', `href="styles/overlays.css?v=${buildHash}"`)
+  .replace('src="main.js"', `src="main.js?v=${buildHash}"`);
+writeFileSync(join(distDir, 'index.html'), stampedHtml);
 
 for (const out of build.outputs) {
   const bytes = await out.arrayBuffer();

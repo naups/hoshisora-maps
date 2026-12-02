@@ -708,7 +708,7 @@ async fn serve_static(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
+        HeaderValue::from_static("no-cache"),
     );
     (StatusCode::OK, headers, bytes).into_response()
 }

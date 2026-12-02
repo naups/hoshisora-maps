@@ -395,6 +395,7 @@ async fn subpath_base_path_nesting_redirects_and_injects_meta() {
         res_js.headers()[header::CONTENT_TYPE],
         "text/javascript; charset=utf-8"
     );
+    assert_eq!(res_js.headers()[header::CACHE_CONTROL], "no-cache");
 
     let res_css = app
         .clone()

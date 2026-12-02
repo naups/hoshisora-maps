@@ -34,8 +34,9 @@ const DEFAULT_META: MapMetaResponse = {
 };
 
 const base = getBasePath();
+const buildVer = document.querySelector<HTMLMetaElement>('meta[name="hoshisora-build"]')?.content.trim() ?? '';
 const canvas2d = document.getElementById('map-2d') as HTMLCanvasElement;
-const canvas3d = document.getElementById('map-3d') as HTMLCanvasElement;
+let canvas3d = document.getElementById('map-3d') as HTMLCanvasElement;
 const dimLabel = document.getElementById('dim-label') as HTMLElement;
 const dimList = document.getElementById('dim-list') as HTMLElement;
 const dimMenu = document.getElementById('dim-menu') as HTMLElement;
@@ -66,6 +67,7 @@ let players: BrowserPlayer[] = [];
 let followUuid: string | null = null;
 let pickedLoc: { dim: string; x: number; z: number } | null = null;
 let bridge3d: Bridge3DController | null = null;
+let viewModeSeq = 0;
 let hashTimer: number | null = null;
 let viewSaveTimer: number | null = null;
 let toastTimer: number | null = null;
@@ -373,25 +375,31 @@ function switchDimension(slug: string): void {
 async function setViewMode(mode: ViewMode): Promise<void> {
   if (mode === state.mode) return;
   state.mode = mode;
+  const seq = ++viewModeSeq;
 
   if (mode === '3d') {
     clearPicked();
     viewModeBtn.disabled = true;
     viewModeBtn.textContent = 'Loading 3D…';
     try {
-      const mod = await import('./bridge3d.js');
-      withViewTransition(() => {
-        canvas2d.hidden = true;
-        canvas3d.hidden = false;
-        controls3dHint.hidden = false;
-        touch3dPad.hidden = false;
-        viewModeBtn.textContent = '2D View';
-        viewModeBtn.disabled = false;
-      }, canvas3d);
+      const bridgePath = buildVer ? `./bridge3d.js?v=${encodeURIComponent(buildVer)}` : './bridge3d.js';
+      const bridgeUrl = new URL(bridgePath, import.meta.url).href;
+      const mod = (await import(/* @vite-ignore */ bridgeUrl)) as typeof import('./bridge3d');
+      if (seq !== viewModeSeq || state.mode !== '3d') return;
 
-      bridge3d = await mod.mountBridge3D({
+      canvas2d.hidden = true;
+      canvas3d.hidden = false;
+      controls3dHint.hidden = false;
+      touch3dPad.hidden = false;
+      viewModeBtn.textContent = '2D View';
+      viewModeBtn.disabled = false;
+      canvas3d.focus();
+
+      const ctrl = await mod.mountBridge3D({
         canvas: canvas3d,
         base,
+        assetsRev: meta.assets_revision,
+        buildVer,
         dim: state.dim,
         x: state.x,
         y: state.y,
@@ -400,6 +408,9 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         pitch: viewPitch,
         night: state.layer === 1,
         maxRadius: Math.min(2, meta.max_3d_chunk_radius || 2),
+        onCanvasReplaced: (next) => {
+          canvas3d = next;
+        },
         onPositionChange: (x, y, z, yaw, pitch) => {
           state.x = x;
           state.y = y;
@@ -415,7 +426,13 @@ async function setViewMode(mode: ViewMode): Promise<void> {
           void setViewMode('2d');
         },
       });
+      if (seq !== viewModeSeq || state.mode !== '3d') {
+        ctrl.destroy();
+        return;
+      }
+      bridge3d = ctrl;
     } catch (err) {
+      if (seq !== viewModeSeq) return;
       viewModeBtn.disabled = false;
       viewModeBtn.textContent = '3D View';
       canvas3d.hidden = true;
@@ -428,13 +445,13 @@ async function setViewMode(mode: ViewMode): Promise<void> {
   } else {
     bridge3d?.destroy();
     bridge3d = null;
-    withViewTransition(() => {
-      canvas3d.hidden = true;
-      canvas2d.hidden = false;
-      controls3dHint.hidden = true;
-      touch3dPad.hidden = true;
-      viewModeBtn.textContent = '3D View';
-    }, canvas2d);
+    canvas3d.hidden = true;
+    canvas2d.hidden = false;
+    controls3dHint.hidden = true;
+    touch3dPad.hidden = true;
+    viewModeBtn.textContent = '3D View';
+    viewModeBtn.disabled = false;
+    canvas2d.focus();
     applyStateToActiveView();
   }
   scheduleHashSync();
