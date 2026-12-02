@@ -30,6 +30,12 @@ struct VsOut {
   if (tex.a < 0.1) { discard; }
   return vec4<f32>(tex.rgb * i.tint * u.sun.w, tex.a);
 }
+
+@fragment fn fs_translucent(i: VsOut) -> @location(0) vec4<f32> {
+  let tex = textureSample(atlas, samp, i.uv);
+  if (tex.a < 0.01) { discard; }
+  return vec4<f32>(tex.rgb * i.tint * u.sun.w, tex.a);
+}
 `;
 
 const FALLBACK_GLSL_VERT = `#version 300 es
@@ -51,10 +57,12 @@ in vec2 v_uv;
 in vec3 v_tint;
 uniform sampler2D u_atlas;
 uniform vec4 u_sun;
+uniform float u_translucent;
 out vec4 fragColor;
 void main() {
   vec4 tex = texture(u_atlas, v_uv);
-  if (tex.a < 0.1) discard;
+  float cutoff = u_translucent > 0.5 ? 0.01 : 0.1;
+  if (tex.a < cutoff) discard;
   fragColor = vec4(tex.rgb * v_tint * u_sun.w, tex.a);
 }`;
 
@@ -62,14 +70,32 @@ const FLOATS_PER_VERTEX = 8;
 
 interface GpuMesh {
   indexCount: number;
+  opaqueIndexCount: number;
   destroy: () => void;
 }
 
 interface RendererBackend {
-  uploadMesh(key: string, vertices: Float32Array, indices: Uint32Array): void;
+  uploadMesh(key: string, vertices: Float32Array, indices: Uint32Array, opaqueIndexCount: number): void;
   render(viewProj: Float32Array, sun: Float32Array, night: boolean): void;
   resize(w: number, h: number): void;
   destroy(): void;
+}
+
+export function clamp3dRadius(maxRadius: number): number {
+  return Number.isFinite(maxRadius) ? Math.min(2, Math.max(0, maxRadius)) : 2;
+}
+
+export function computePassRanges(
+  indexCount: number,
+  opaqueIndexCount?: number,
+): { opaqueCount: number; translucentCount: number } {
+  const total = Number.isFinite(indexCount) ? Math.max(0, Math.trunc(indexCount)) : 0;
+  const rawOpaque =
+    opaqueIndexCount !== undefined && Number.isFinite(opaqueIndexCount)
+      ? Math.trunc(opaqueIndexCount)
+      : total;
+  const opaqueCount = Math.min(total, Math.max(0, rawOpaque));
+  return { opaqueCount, translucentCount: total - opaqueCount };
 }
 
 function perspective(fovRad: number, aspect: number, near: number, far: number): Float32Array {
@@ -157,22 +183,33 @@ async function createWebGpuBackend(
   device.queue.copyExternalImageToTexture({ source: atlas }, { texture: tex }, [atlas.width, atlas.height]);
   const sampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
 
+  const bindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
+
+  const vertexState = {
+    module,
+    entryPoint: 'vs_main',
+    buffers: [
+      {
+        arrayStride: FLOATS_PER_VERTEX * 4,
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x3' },
+          { shaderLocation: 1, offset: 12, format: 'float32x2' },
+          { shaderLocation: 2, offset: 20, format: 'float32x3' },
+        ],
+      },
+    ],
+  };
+
   const pipeline = device.createRenderPipeline({
-    layout: 'auto',
-    vertex: {
-      module,
-      entryPoint: 'vs_main',
-      buffers: [
-        {
-          arrayStride: FLOATS_PER_VERTEX * 4,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x2' },
-            { shaderLocation: 2, offset: 20, format: 'float32x3' },
-          ],
-        },
-      ],
-    },
+    layout: pipelineLayout,
+    vertex: vertexState,
     fragment: {
       module,
       entryPoint: 'fs_main',
@@ -182,8 +219,28 @@ async function createWebGpuBackend(
     depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
   });
 
+  const translucentPipeline = device.createRenderPipeline({
+    layout: pipelineLayout,
+    vertex: vertexState,
+    fragment: {
+      module,
+      entryPoint: 'fs_translucent',
+      targets: [
+        {
+          format,
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+          },
+        },
+      ],
+    },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
+  });
+
   const bindGroup = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
+    layout: bindGroupLayout,
     entries: [
       { binding: 0, resource: { buffer: uniformBuf } },
       { binding: 1, resource: sampler },
@@ -199,9 +256,13 @@ async function createWebGpuBackend(
   });
 
   return {
-    uploadMesh(key, vertices, indices) {
+    uploadMesh(key, vertices, indices, opaqueIndexCount) {
       meshes.get(key)?.destroy();
-      if (indices.length === 0) return;
+      if (indices.length === 0) {
+        meshes.delete(key);
+        return;
+      }
+      const { opaqueCount } = computePassRanges(indices.length, opaqueIndexCount);
       const vb = device.createBuffer({
         size: vertices.byteLength,
         usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
@@ -216,6 +277,7 @@ async function createWebGpuBackend(
         vb,
         ib,
         indexCount: indices.length,
+        opaqueIndexCount: opaqueCount,
         destroy: () => {
           vb.destroy();
           ib.destroy();
@@ -253,12 +315,21 @@ async function createWebGpuBackend(
           depthStoreOp: 'store',
         },
       });
-      pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
+      pass.setPipeline(pipeline);
       for (const m of meshes.values()) {
+        if (m.opaqueIndexCount === 0) continue;
         pass.setVertexBuffer(0, m.vb);
         pass.setIndexBuffer(m.ib, 'uint32');
-        pass.drawIndexed(m.indexCount);
+        pass.drawIndexed(m.opaqueIndexCount);
+      }
+      pass.setPipeline(translucentPipeline);
+      for (const m of meshes.values()) {
+        const transCount = m.indexCount - m.opaqueIndexCount;
+        if (transCount <= 0) continue;
+        pass.setVertexBuffer(0, m.vb);
+        pass.setIndexBuffer(m.ib, 'uint32');
+        pass.drawIndexed(transCount, 1, m.opaqueIndexCount);
       }
       pass.end();
       device.queue.submit([enc.finish()]);
@@ -339,19 +410,22 @@ export async function mountBridge3D(opts: {
   const loadedChunks = new Set<string>();
   const keys = new Set<string>();
 
+  const reqRadius = clamp3dRadius(opts.maxRadius);
+
   const requestArea = () => {
     const cx = Math.floor(targetX / 16);
     const cz = Math.floor(targetZ / 16);
     const key = `${dim}:${cx}:${cz}`;
     if (loadedChunks.has(key)) return;
     loadedChunks.add(key);
-    worker.postMessage({ type: 'mesh', key, dim, cx, cz, r: opts.maxRadius });
+    worker.postMessage({ type: 'mesh', key, dim, cx, cz, r: reqRadius });
   };
 
   worker.onmessage = (ev) => {
     if (destroyed) return;
     if (ev.data.type === 'chunk') {
-      backend?.uploadMesh(ev.data.key, ev.data.vertices, ev.data.indices);
+      const { opaqueCount } = computePassRanges(ev.data.indices.length, ev.data.opaqueIndexCount);
+      backend?.uploadMesh(ev.data.key, ev.data.vertices, ev.data.indices, opaqueCount);
     } else if (ev.data.type === 'chunk_error') {
       opts.onError(ev.data.message);
     }
@@ -508,15 +582,20 @@ function createWebGl2BackendWithDraw(
 
   const uViewProj = gl.getUniformLocation(prog, 'u_viewProj');
   const uSun = gl.getUniformLocation(prog, 'u_sun');
-  const meshes = new Map<string, { vao: WebGLVertexArrayObject; count: number; destroy: () => void }>();
+  const uTranslucent = gl.getUniformLocation(prog, 'u_translucent');
+  const meshes = new Map<string, GpuMesh & { vao: WebGLVertexArrayObject }>();
 
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.CULL_FACE);
 
   return {
-    uploadMesh(key, vertices, indices) {
+    uploadMesh(key, vertices, indices, opaqueIndexCount) {
       meshes.get(key)?.destroy();
-      if (indices.length === 0) return;
+      if (indices.length === 0) {
+        meshes.delete(key);
+        return;
+      }
+      const { opaqueCount } = computePassRanges(indices.length, opaqueIndexCount);
       const vao = gl.createVertexArray()!;
       const vbo = gl.createBuffer()!;
       const ibo = gl.createBuffer()!;
@@ -537,7 +616,8 @@ function createWebGl2BackendWithDraw(
 
       meshes.set(key, {
         vao,
-        count: indices.length,
+        indexCount: indices.length,
+        opaqueIndexCount: opaqueCount,
         destroy: () => {
           gl.deleteVertexArray(vao);
           gl.deleteBuffer(vbo);
@@ -554,10 +634,32 @@ function createWebGl2BackendWithDraw(
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
       gl.uniform4fv(uSun, sun);
+
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.enable(gl.CULL_FACE);
+      if (uTranslucent) gl.uniform1f(uTranslucent, 0);
       for (const m of meshes.values()) {
+        if (m.opaqueIndexCount === 0) continue;
         gl.bindVertexArray(m.vao);
-        gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0);
+        gl.drawElements(gl.TRIANGLES, m.opaqueIndexCount, gl.UNSIGNED_INT, 0);
       }
+
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+      if (uTranslucent) gl.uniform1f(uTranslucent, 1);
+      for (const m of meshes.values()) {
+        const transCount = m.indexCount - m.opaqueIndexCount;
+        if (transCount <= 0) continue;
+        gl.bindVertexArray(m.vao);
+        gl.drawElements(gl.TRIANGLES, transCount, gl.UNSIGNED_INT, m.opaqueIndexCount * 4);
+      }
+
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      gl.enable(gl.CULL_FACE);
       gl.bindVertexArray(null);
     },
     destroy() {

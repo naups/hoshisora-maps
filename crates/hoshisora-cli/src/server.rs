@@ -2,7 +2,7 @@ use crate::live_ingest::SharedLiveState;
 use crate::proxy_gen::normalize_base_path;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tile_engine::{ReadOnlyTilePool, db_path_for_dimension};
 use tokio_stream::wrappers::BroadcastStream;
+use tower_http::compression::{
+    CompressionLayer,
+    predicate::{DefaultPredicate, Predicate},
+};
 
 const MAX_AVATAR_CACHE_ENTRIES: usize = 256;
 const MAX_CHUNK3D_LIMITER_IPS: usize = 4096;
@@ -215,7 +219,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(serve_static)
         .with_state(Arc::clone(&state));
 
-    if state.base_path.is_empty() {
+    let compression = CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(
+            |_status: StatusCode, _ver: Version, headers: &HeaderMap, _ext: &Extensions| {
+                !headers.contains_key("x-content-encoding")
+            },
+        ),
+    );
+
+    let router = if state.base_path.is_empty() {
         inner
     } else {
         let base = state.base_path.clone();
@@ -228,7 +240,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             )
             .route(&slash, get(serve_index).with_state(state))
             .nest(&base, inner)
-    }
+    };
+
+    router.layer(compression)
 }
 
 async fn healthz() -> Json<serde_json::Value> {

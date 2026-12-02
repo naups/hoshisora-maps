@@ -23,6 +23,11 @@ impl ChunkMesh {
     pub fn indices(&self) -> js_sys::Uint32Array {
         js_sys::Uint32Array::from(self.buffers.indices.as_slice())
     }
+
+    #[wasm_bindgen(getter)]
+    pub fn opaque_index_count(&self) -> u32 {
+        self.buffers.opaque_index_count
+    }
 }
 
 #[wasm_bindgen]
@@ -97,6 +102,7 @@ mod tests {
         assert!(wgsl.contains("texture_2d<f32>"));
         assert!(wgsl.contains("fn vs_main"));
         assert!(wgsl.contains("fn fs_main"));
+        assert!(wgsl.contains("fn fs_translucent"));
         assert!(wgsl.contains("@location(0)"));
         assert!(wgsl.contains("@location(1)"));
         assert!(wgsl.contains("@location(2)"));
@@ -117,6 +123,7 @@ mod tests {
         assert!(frag.contains("#version 300 es"));
         assert!(frag.contains("uniform sampler2D u_atlas"));
         assert!(frag.contains("uniform vec4 u_sun"));
+        assert!(frag.contains("uniform float u_translucent"));
         assert!(frag.contains("out vec4 fragColor"));
     }
 
@@ -177,5 +184,6 @@ mod tests {
         // 2x1x1 stone prism merges into 6 quads (24 verts, 36 indices)
         assert_eq!(mesh.vertices.len(), 24 * 8);
         assert_eq!(mesh.indices.len(), 36);
+        assert_eq!(mesh.opaque_index_count, 36);
     }
 }

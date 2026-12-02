@@ -9,7 +9,44 @@ interface GPUTexture {
 interface GPUSampler {}
 interface GPUBindGroup {}
 interface GPUBindGroupLayout {}
+interface GPUPipelineLayout {}
 interface GPUShaderModule {}
+interface GPUBlendComponent {
+  operation?: 'add' | 'subtract' | 'reverse-subtract' | 'min' | 'max';
+  srcFactor?: string;
+  dstFactor?: string;
+}
+interface GPUBlendState {
+  color: GPUBlendComponent;
+  alpha: GPUBlendComponent;
+}
+interface GPUColorTargetState {
+  format: string;
+  blend?: GPUBlendState;
+  writeMask?: number;
+}
+interface GPURenderPipelineDescriptor {
+  layout: GPUPipelineLayout | 'auto';
+  vertex: {
+    module: GPUShaderModule;
+    entryPoint: string;
+    buffers: unknown[];
+  };
+  fragment?: {
+    module: GPUShaderModule;
+    entryPoint: string;
+    targets: GPUColorTargetState[];
+  };
+  primitive?: {
+    topology?: string;
+    cullMode?: 'none' | 'front' | 'back';
+  };
+  depthStencil?: {
+    format: string;
+    depthWriteEnabled?: boolean;
+    depthCompare?: string;
+  };
+}
 interface GPURenderPipeline {
   getBindGroupLayout(index: number): GPUBindGroupLayout;
 }
@@ -18,7 +55,13 @@ interface GPURenderPassEncoder {
   setBindGroup(index: number, bindGroup: GPUBindGroup): void;
   setVertexBuffer(slot: number, buffer: GPUBuffer): void;
   setIndexBuffer(buffer: GPUBuffer, format: 'uint16' | 'uint32'): void;
-  drawIndexed(indexCount: number): void;
+  drawIndexed(
+    indexCount: number,
+    instanceCount?: number,
+    firstIndex?: number,
+    baseVertex?: number,
+    firstInstance?: number,
+  ): void;
   end(): void;
 }
 interface GPUCommandEncoder {
@@ -36,7 +79,9 @@ interface GPUDevice {
   createBuffer(desc: { size: number; usage: number }): GPUBuffer;
   createTexture(desc: { size: [number, number, number]; format: string; usage: number }): GPUTexture;
   createSampler(desc: { magFilter: string; minFilter: string }): GPUSampler;
-  createRenderPipeline(desc: unknown): GPURenderPipeline;
+  createBindGroupLayout(desc: { entries: unknown[] }): GPUBindGroupLayout;
+  createPipelineLayout(desc: { bindGroupLayouts: GPUBindGroupLayout[] }): GPUPipelineLayout;
+  createRenderPipeline(desc: GPURenderPipelineDescriptor): GPURenderPipeline;
   createBindGroup(desc: { layout: GPUBindGroupLayout; entries: unknown[] }): GPUBindGroup;
   createCommandEncoder(): GPUCommandEncoder;
   destroy(): void;
@@ -51,3 +96,4 @@ interface GPU {
 }
 declare const GPUBufferUsage: { VERTEX: number; INDEX: number; UNIFORM: number; COPY_DST: number };
 declare const GPUTextureUsage: { TEXTURE_BINDING: number; COPY_DST: number; RENDER_ATTACHMENT: number };
+declare const GPUShaderStage: { VERTEX: number; FRAGMENT: number; COMPUTE: number };

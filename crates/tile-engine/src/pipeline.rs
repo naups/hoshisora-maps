@@ -20,6 +20,7 @@ pub struct RenderOptions {
     pub worker_threads: usize,
     pub full: bool,
     pub region_filter: Option<(i32, i32)>,
+    pub region_range: Option<(i32, i32, i32, i32)>,
 }
 
 impl Default for RenderOptions {
@@ -28,6 +29,7 @@ impl Default for RenderOptions {
             worker_threads: 2,
             full: false,
             region_filter: None,
+            region_range: None,
         }
     }
 }
@@ -60,6 +62,11 @@ pub fn render_dimension(
     let mut regions = list_regions(world_dir, dim)?;
     if let Some((fx, fz)) = opts.region_filter {
         regions.retain(|(rx, rz, _)| *rx == fx && *rz == fz);
+    }
+    if let Some((rx_min, rx_max, rz_min, rz_max)) = opts.region_range {
+        regions.retain(|(rx, rz, _)| {
+            (rx_min..=rx_max).contains(rx) && (rz_min..=rz_max).contains(rz)
+        });
     }
 
     let mut stats = RenderStats::default();
@@ -331,6 +338,7 @@ mod tests {
             worker_threads: 2,
             full: false,
             region_filter: None,
+            region_range: None,
         };
 
         // Pass 1: renders 3 valid regions, skips 0-byte r.2.2.mca gracefully
@@ -405,6 +413,62 @@ mod tests {
     }
 
     #[test]
+    fn region_range_filters_inclusive_bounds_including_negative_coords() {
+        let tmp = TempDir::new("range");
+        let world_dir = tmp.0.join("world");
+        let data_dir = tmp.0.join("data");
+        let reg_dir = world_dir.join("dimensions/minecraft/overworld/region");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+
+        let grass_sec = SynthSection::filled(4, "minecraft:grass_block", "minecraft:plains");
+        let inside = [(-1, -2), (1, 0), (0, -1)];
+        let outside = [(-2, -1), (2, -1), (0, -3), (0, 1)];
+        for &(rx, rz) in inside.iter().chain(outside.iter()) {
+            write_synthetic_mca(
+                &reg_dir.join(format!("r.{rx}.{rz}.mca")),
+                rx,
+                rz,
+                &[(0, 0, 100, vec![grass_sec.clone()])],
+            );
+        }
+
+        let assets = AssetRegistry::build(None, None, None).unwrap();
+        let opts = RenderOptions {
+            worker_threads: 2,
+            full: false,
+            region_filter: None,
+            region_range: Some((-1, 1, -2, 0)),
+        };
+
+        let stats = render_dimension(
+            &world_dir,
+            &data_dir,
+            &DimensionId::Overworld,
+            &assets,
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(stats.regions_scanned, 3);
+        assert_eq!(stats.regions_rendered, 3);
+
+        let db_path = db_path_for_dimension(&data_dir, &DimensionId::Overworld);
+        let pool = ReadOnlyTilePool::open(&db_path, 2).unwrap();
+        for (rx, rz) in inside {
+            assert!(
+                pool.get_tile(LAYER_DAY, 0, rx, rz).unwrap().is_some(),
+                "expected tile ({rx}, {rz}) inside range"
+            );
+        }
+        for (rx, rz) in outside {
+            assert!(
+                pool.get_tile(LAYER_DAY, 0, rx, rz).unwrap().is_none(),
+                "expected tile ({rx}, {rz}) outside range"
+            );
+        }
+    }
+
+    #[test]
     fn benchmark_real_hoshisora_overworld_r_0_0() {
         let world_dir = Path::new("/home/nnaup/Server/Game/Hoshisora_26.2/world");
         let r00 = world_dir.join("dimensions/minecraft/overworld/region/r.0.0.mca");
@@ -420,6 +484,7 @@ mod tests {
             worker_threads: 2,
             full: true,
             region_filter: Some((0, 0)),
+            region_range: None,
         };
 
         let start = Instant::now();

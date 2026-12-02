@@ -4,6 +4,7 @@ interface MeshEngineInstance {
   mesh_chunk_zst(bytes: Uint8Array): {
     vertices: Float32Array;
     indices: Uint32Array;
+    opaque_index_count?: number;
     free?: () => void;
   };
   free?: () => void;
@@ -65,6 +66,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
 
       const vertices = new Float32Array(mesh.vertices);
       const indices = new Uint32Array(mesh.indices);
+      const opaqueIndexCount = mesh.opaque_index_count ?? indices.length;
       mesh.free?.();
 
       self.postMessage(
@@ -75,6 +77,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
           cz: msg.cz,
           vertices,
           indices,
+          opaqueIndexCount,
         },
         [vertices.buffer, indices.buffer],
       );

@@ -10,7 +10,7 @@ assets_cache_dir = "assets-cache"
 world_dir = "/home/nnaup/Server/Game/Hoshisora_26.2/world"
 polymer_pack = "/srv/https/cdn/files/game/minecraft/polymer/resources+pack.zip"
 manifest_path = "/home/nnaup/Server/Game/Hoshisora_26.2/world/hoshisora-maps-manifest.json"
-live_socket = "/run/user/1000/hoshisora-maps.sock"
+live_socket = "/run/user/1001/hoshisora-maps.sock"
 dimensions = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
 
 [render]

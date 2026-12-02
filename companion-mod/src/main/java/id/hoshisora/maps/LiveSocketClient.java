@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit;
  * Never blocks the Minecraft server thread; drops stale snapshots if the daemon is offline.
  */
 public final class LiveSocketClient {
-    private static final String DEFAULT_SOCKET_PATH = "/run/user/1000/hoshisora-maps.sock";
+    private static final String DEFAULT_SOCKET_PATH = "/run/user/1001/hoshisora-maps.sock";
     private static final long INITIAL_BACKOFF_MS = 1000L;
     private static final long MAX_BACKOFF_MS = 15000L;
 
@@ -49,6 +49,10 @@ public final class LiveSocketClient {
         String prop = System.getProperty("hoshisora.live.socket");
         if (prop != null && !prop.isBlank()) {
             return Path.of(prop.trim());
+        }
+        String xdg = System.getenv("XDG_RUNTIME_DIR");
+        if (xdg != null && !xdg.isBlank()) {
+            return Path.of(xdg.trim(), "hoshisora-maps.sock");
         }
         return Path.of(DEFAULT_SOCKET_PATH);
     }

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { clamp3dRadius, computePassRanges } from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
@@ -91,5 +92,20 @@ describe('ruler, coords, and tile cache', () => {
     expect(cache.get('b')).toBeUndefined();
     expect(cache.get('a')).toBeDefined();
     expect(cache.get('c')).toBeDefined();
+  });
+});
+
+describe('3D radius and pass range helpers', () => {
+  test('caps initial 3D radius to <= 2 and splits opaque vs translucent ranges', () => {
+    expect(clamp3dRadius(4)).toBe(2);
+    expect(clamp3dRadius(1)).toBe(1);
+    expect(clamp3dRadius(-3)).toBe(0);
+    expect(clamp3dRadius(Number.NaN)).toBe(2);
+
+    expect(computePassRanges(108, 72)).toEqual({ opaqueCount: 72, translucentCount: 36 });
+    expect(computePassRanges(36, 0)).toEqual({ opaqueCount: 0, translucentCount: 36 });
+    expect(computePassRanges(36, undefined)).toEqual({ opaqueCount: 36, translucentCount: 0 });
+    expect(computePassRanges(36, 999)).toEqual({ opaqueCount: 36, translucentCount: 0 });
+    expect(computePassRanges(36, -4)).toEqual({ opaqueCount: 0, translucentCount: 36 });
   });
 });

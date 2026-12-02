@@ -465,3 +465,121 @@ async fn subpath_base_path_nesting_redirects_and_injects_meta() {
         .unwrap();
     assert_eq!(res_root_miss.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn http_compression_respects_predicates() {
+    let tmp = TempDir::new("compression");
+    let cfg = setup_test_config(&tmp.0, "/");
+
+    let (webp, tile_hash) =
+        encode_webp_lossless(&RgbaImage::from_pixel(512, 512, Rgba([40, 160, 80, 255]))).unwrap();
+    {
+        let mut store =
+            TileStore::open(&db_path_for_dimension(&cfg.server.data_dir, &DimensionId::Overworld))
+                .unwrap();
+        store
+            .upsert_tiles(&[TileRecord {
+                layer: LAYER_DAY,
+                z: 0,
+                tx: 0,
+                tz: 0,
+                webp,
+                hash: tile_hash,
+            }])
+            .unwrap();
+    }
+
+    let assets = Arc::new(AssetRegistry::build(None, None, None).unwrap());
+    let raw_models_len = assets.models_bin().len();
+    assert!(raw_models_len >= 32);
+
+    let live = LiveStateInner::new_shared();
+    let app = build_router(Arc::new(AppState::new(
+        cfg,
+        Arc::clone(&assets),
+        Arc::clone(&live),
+    )));
+
+    // 1. models.bin is compressed with gzip when accepted.
+    let res_models = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/assets/models.bin")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_models.status(), StatusCode::OK);
+    assert_eq!(res_models.headers()[header::CONTENT_ENCODING], "gzip");
+    let models_body = to_bytes(res_models.into_body(), 1024 * 1024).await.unwrap();
+    assert!(models_body.starts_with(&[0x1f, 0x8b]));
+    assert!(models_body.len() < raw_models_len);
+
+    // 2. SSE stream is never compressed.
+    let res_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/live/sse")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_sse.status(), StatusCode::OK);
+    assert!(!res_sse.headers().contains_key(header::CONTENT_ENCODING));
+
+    // 3. WebP tiles are skipped by the image/* predicate.
+    let res_tile = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/tiles/overworld/0/0/0/0.webp")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tile.status(), StatusCode::OK);
+    assert_eq!(res_tile.headers()[header::CONTENT_TYPE], "image/webp");
+    assert!(!res_tile.headers().contains_key(header::CONTENT_ENCODING));
+
+    // 4. chunk3d already uses zstd (x-content-encoding) and is not double-compressed.
+    let res_chunk = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d/overworld/0/0?r=0")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_chunk.status(), StatusCode::OK);
+    assert_eq!(res_chunk.headers()["x-content-encoding"], "zstd");
+    assert!(!res_chunk.headers().contains_key(header::CONTENT_ENCODING));
+
+    // 5. Nested base_path branch also applies CompressionLayer.
+    let subpath_cfg = setup_test_config(&tmp.0, "/map");
+    let subpath_app = build_router(Arc::new(AppState::new(subpath_cfg, assets, live)));
+    let res_subpath_models = subpath_app
+        .oneshot(
+            Request::builder()
+                .uri("/map/api/v1/assets/models.bin")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_subpath_models.status(), StatusCode::OK);
+    assert_eq!(
+        res_subpath_models.headers()[header::CONTENT_ENCODING],
+        "gzip"
+    );
+}

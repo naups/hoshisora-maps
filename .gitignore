@@ -27,4 +27,5 @@ node_modules/
 .DS_Store
 dist-ci/
 config.local.toml
+config.staging.toml
 

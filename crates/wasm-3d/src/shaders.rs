@@ -27,15 +27,28 @@ fn vs_main(
     return out;
 }
 
+fn shade_color(tex: vec4<f32>, tint: vec3<f32>) -> vec4<f32> {
+    let day_factor = clamp((u.sun.w - 0.32) / 0.68, 0.0, 1.0);
+    let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
+    return vec4<f32>(tex.rgb * tint * u.sun.w * moon_tint, tex.a);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(atlas, samp, in.uv);
     if (tex.a < 0.1) {
         discard;
     }
-    let day_factor = clamp((u.sun.w - 0.32) / 0.68, 0.0, 1.0);
-    let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
-    return vec4<f32>(tex.rgb * in.tint * u.sun.w * moon_tint, tex.a);
+    return shade_color(tex, in.tint);
+}
+
+@fragment
+fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(atlas, samp, in.uv);
+    if (tex.a < 0.01) {
+        discard;
+    }
+    return shade_color(tex, in.tint);
 }
 "#;
 
@@ -54,17 +67,19 @@ void main() {
 }
 "#;
 
-/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `fragColor`).
+/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `u_translucent`, `fragColor`).
 pub const GLSL_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_uv;
 in vec3 v_tint;
 uniform sampler2D u_atlas;
 uniform vec4 u_sun;
+uniform float u_translucent;
 out vec4 fragColor;
 void main() {
     vec4 tex = texture(u_atlas, v_uv);
-    if (tex.a < 0.1) {
+    float cutoff = u_translucent > 0.5 ? 0.01 : 0.1;
+    if (tex.a < cutoff) {
         discard;
     }
     float day_factor = clamp((u_sun.w - 0.32) / 0.68, 0.0, 1.0);

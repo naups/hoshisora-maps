@@ -100,6 +100,8 @@ const FACE_SPECS: [FaceSpec; 6] = [
 pub struct MeshBuffers {
     pub vertices: Vec<f32>,
     pub indices: Vec<u32>,
+    /// Number of leading indices belonging to `Opaque` + `Cutout` passes (before `Translucent`).
+    pub opaque_index_count: u32,
 }
 
 impl MeshBuffers {
@@ -162,6 +164,8 @@ impl PassBuckets {
 
     fn into_ordered(mut self) -> MeshBuffers {
         self.opaque.append(&self.cutout);
+        self.opaque.opaque_index_count =
+            u32::try_from(self.opaque.indices.len()).unwrap_or(u32::MAX);
         self.opaque.append(&self.translucent);
         self.opaque
     }
@@ -922,7 +926,22 @@ fn resolve_biome_rgb(
             ]
         }),
         TintKind::DryFoliage => DEFAULT_DRY_FOLIAGE_RGB,
-        TintKind::Water => DEFAULT_WATER_RGB,
+        TintKind::Water => sample_cell().map_or(DEFAULT_WATER_RGB, |[r, g, b]| {
+            if r > 180 {
+                [0x43, 0xA8, 0xD5]
+            } else if g > 195 || b > 160 {
+                [0x2D, 0x9C, 0xE0]
+            } else if r < 120 {
+                [0x39, 0x5B, 0xC8]
+            } else {
+                [
+                    ((u16::from(DEFAULT_WATER_RGB[0]) * 7 + u16::from(r) / 3) / 8) as u8,
+                    ((u16::from(DEFAULT_WATER_RGB[1]) * 7 + u16::from(g) * 2 / 3) / 8) as u8,
+                    ((u16::from(DEFAULT_WATER_RGB[2]) * 7 + 200 + u16::from(b) / 8) / 8).min(255)
+                        as u8,
+                ]
+            }
+        }),
     }
 }
 
@@ -1082,6 +1101,7 @@ mod tests {
         let mesh = mesh_chunks(&models, &[chunk]);
         assert_eq!(mesh.vertices.len(), 4 * 8);
         assert_eq!(mesh.indices.len(), 6);
+        assert_eq!(mesh.opaque_index_count, 6);
 
         // Case 2: Pure HIDDEN_SOLID_MODEL_ID chunk emits 0 faces.
         let mut hidden_sec = empty_section(0);
@@ -1095,6 +1115,7 @@ mod tests {
         let hidden_mesh = mesh_chunks(&models, &[hidden_chunk]);
         assert!(hidden_mesh.vertices.is_empty());
         assert!(hidden_mesh.indices.is_empty());
+        assert_eq!(hidden_mesh.opaque_index_count, 0);
     }
 
     #[test]
@@ -1292,14 +1313,80 @@ mod tests {
         };
 
         let mesh = mesh_chunks(&models, &[chunk]);
-        // Each isolated cube has 6 faces -> 24 verts per block
+        // Each isolated cube has 6 faces -> 24 verts, 36 indices per block
         assert_eq!(mesh.vertices.len(), 3 * 24 * 8);
+        assert_eq!(mesh.indices.len(), 3 * 36);
+        assert_eq!(mesh.opaque_index_count, 2 * 36);
         // First 24 vertices belong to Opaque block at x in 9..=10
         assert!((9.0..=10.0).contains(&mesh.vertices[0]));
         // Next 24 vertices belong to Cutout block at x in 5..=6
         assert!((5.0..=6.0).contains(&mesh.vertices[24 * 8]));
         // Last 24 vertices belong to Translucent block at x in 1..=2
         assert!((1.0..=2.0).contains(&mesh.vertices[48 * 8]));
+        // All opaque+cutout indices reference blocks at x in 5..=10; translucent indices reference x in 1..=2
+        for &idx in &mesh.indices[..mesh.opaque_index_count as usize] {
+            let x = mesh.vertices[idx as usize * 8];
+            assert!((5.0..=10.0).contains(&x));
+        }
+        for &idx in &mesh.indices[mesh.opaque_index_count as usize..] {
+            let x = mesh.vertices[idx as usize * 8];
+            assert!((1.0..=2.0).contains(&x));
+        }
+    }
+
+    #[test]
+    fn water_tint_varies_by_biome_tints() {
+        let mut sec = empty_section(0);
+        assert_eq!(
+            resolve_biome_rgb(TintKind::Water, &sec, 4, 0, 4),
+            DEFAULT_WATER_RGB
+        );
+
+        sec.biome_tints = vec![0x59C93C; 64]; // lush jungle
+        let lush = resolve_biome_rgb(TintKind::Water, &sec, 4, 0, 4);
+        assert_eq!(lush, [0x2D, 0x9C, 0xE0]);
+
+        sec.biome_tints = vec![0xBFB755; 64]; // warm dry desert
+        let warm = resolve_biome_rgb(TintKind::Water, &sec, 4, 0, 4);
+        assert_eq!(warm, [0x43, 0xA8, 0xD5]);
+
+        sec.biome_tints = vec![0x6A7039; 64]; // cold/low-R swamp
+        let cold = resolve_biome_rgb(TintKind::Water, &sec, 4, 0, 4);
+        assert_eq!(cold, [0x39, 0x5B, 0xC8]);
+
+        sec.biome_tints = vec![0x91BD59; 64]; // temperate plains
+        let plains = resolve_biome_rgb(TintKind::Water, &sec, 4, 0, 4);
+        assert_ne!(plains, lush);
+        assert_ne!(plains, warm);
+        assert_ne!(plains, cold);
+
+        // Translucent-only water mesh has opaque_index_count == 0 and carries biome water tint
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![unit_cube_model(
+                4,
+                RenderPass::Translucent,
+                false,
+                TintKind::Water,
+            )],
+        };
+        sec.biome_tints = vec![0x59C93C; 64];
+        set_block(&mut sec, 4, 0, 4, 4);
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.opaque_index_count, 0);
+        assert_eq!(mesh.indices.len(), 36);
+        let top_v = (0..mesh.vertices.len() / 8)
+            .map(|i| &mesh.vertices[i * 8..(i + 1) * 8])
+            .find(|v| (v[1] - 1.0).abs() < 1e-4)
+            .expect("water top vertex missing");
+        assert!(top_v[7] > top_v[6] && top_v[6] > top_v[5]);
     }
 
     #[test]

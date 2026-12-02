@@ -134,7 +134,7 @@ fn default_manifest_path() -> PathBuf {
     PathBuf::from("/home/nnaup/Server/Game/Hoshisora_26.2/world/hoshisora-maps-manifest.json")
 }
 fn default_live_socket() -> PathBuf {
-    PathBuf::from("/run/user/1000/hoshisora-maps.sock")
+    PathBuf::from("/run/user/1001/hoshisora-maps.sock")
 }
 fn default_dimensions() -> Vec<DimensionId> {
     vec![

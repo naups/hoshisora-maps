@@ -51,6 +51,15 @@ enum Commands {
             value_name = "RX,RZ"
         )]
         region: Option<(i32, i32)>,
+        /// Render only regions in an inclusive range (rx1..rx2,rz1..rz2)
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            conflicts_with = "region",
+            value_parser = parse_region_range,
+            value_name = "RX1..RX2,RZ1..RZ2"
+        )]
+        region_range: Option<(i32, i32, i32, i32)>,
     },
     /// Start the HTTP/WS/SSE server, UDS live listener, and periodic incremental renderer
     Serve,
@@ -109,7 +118,12 @@ async fn main() -> Result<(), DynError> {
 
     match cli.command {
         Commands::SetupAssets => cmd_setup_assets(&cfg).await,
-        Commands::Render { full, dim, region } => cmd_render(&cfg, full, dim, region).await,
+        Commands::Render {
+            full,
+            dim,
+            region,
+            region_range,
+        } => cmd_render(&cfg, full, dim, region, region_range).await,
         Commands::Serve => cmd_serve(cfg).await,
         Commands::Doctor => {
             cmd_doctor(&cfg);
@@ -205,6 +219,7 @@ async fn cmd_render(
     full: bool,
     dim_filter: Option<String>,
     region_filter: Option<(i32, i32)>,
+    region_range: Option<(i32, i32, i32, i32)>,
 ) -> Result<(), DynError> {
     let cfg_clone = cfg.clone();
     let registry =
@@ -219,6 +234,7 @@ async fn cmd_render(
         worker_threads: cfg.render.worker_threads,
         full,
         region_filter,
+        region_range,
     };
 
     for dim in dims {
@@ -292,6 +308,7 @@ async fn cmd_serve(cfg: AppConfig) -> Result<(), DynError> {
                     worker_threads: r_cfg.render.worker_threads,
                     full: false,
                     region_filter: None,
+                    region_range: None,
                 };
                 for dim in &r_cfg.minecraft.dimensions {
                     let world_dir = r_cfg.minecraft.world_dir.clone();
@@ -516,6 +533,35 @@ fn parse_region_coords(s: &str) -> Result<(i32, i32), String> {
     Ok((rx, rz))
 }
 
+fn parse_axis_range(raw: &str, axis: &str) -> Result<(i32, i32), String> {
+    let s = raw.trim();
+    let (lo_s, hi_s) = s
+        .split_once("..=")
+        .or_else(|| s.split_once(".."))
+        .ok_or_else(|| format!("expected {axis} range a..b or a..=b, got '{raw}'"))?;
+    let min = lo_s
+        .trim()
+        .parse::<i32>()
+        .map_err(|e| format!("invalid {axis} min '{lo_s}': {e}"))?;
+    let max = hi_s
+        .trim()
+        .parse::<i32>()
+        .map_err(|e| format!("invalid {axis} max '{hi_s}': {e}"))?;
+    if min > max {
+        return Err(format!("invalid {axis} range: min ({min}) > max ({max})"));
+    }
+    Ok((min, max))
+}
+
+fn parse_region_range(raw: &str) -> Result<(i32, i32, i32, i32), String> {
+    let (rx_raw, rz_raw) = raw.split_once(',').ok_or_else(|| {
+        format!("expected rx1..rx2,rz1..rz2 (e.g. -8..7,-8..7), got '{raw}'")
+    })?;
+    let (rx_min, rx_max) = parse_axis_range(rx_raw, "rx")?;
+    let (rz_min, rz_max) = parse_axis_range(rz_raw, "rz")?;
+    Ok((rx_min, rx_max, rz_min, rz_max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +572,70 @@ mod tests {
         assert_eq!(parse_region_coords("-12, 34").unwrap(), (-12, 34));
         assert!(parse_region_coords("12").is_err());
         assert!(parse_region_coords("a,1").is_err());
+    }
+
+    #[test]
+    fn parses_region_range_inclusive_and_rejects_invalid() {
+        assert_eq!(parse_region_range("0..3,1..4").unwrap(), (0, 3, 1, 4));
+        assert_eq!(parse_region_range("-8..7,-8..7").unwrap(), (-8, 7, -8, 7));
+        assert_eq!(parse_region_range("-2..=1, 0..=0").unwrap(), (-2, 1, 0, 0));
+        assert_eq!(parse_region_range("-10..-2, -4..4").unwrap(), (-10, -2, -4, 4));
+
+        // Inverted bounds (min > max)
+        assert!(parse_region_range("5..1,0..1").is_err());
+        assert!(parse_region_range("0..1,5..1").is_err());
+        assert!(parse_region_range("-1..-5,0..1").is_err());
+        assert!(parse_region_range("2..=1,0..0").is_err());
+
+        // Malformed strings
+        for bad in [
+            "",
+            "0..1",
+            "0,1",
+            "..1,0..1",
+            "0..,0..1",
+            "0...1,0..1",
+            "0..==1,0..1",
+            "a..1,0..1",
+            "0..1,2..3,4..5",
+            "0..1..2,0..1",
+        ] {
+            assert!(parse_region_range(bad).is_err(), "expected error for '{bad}'");
+        }
+    }
+
+    #[test]
+    fn cli_parses_region_range_and_rejects_region_conflict() {
+        let parsed = Cli::try_parse_from([
+            "hoshisora-maps",
+            "render",
+            "--region-range",
+            "-8..7,-8..7",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Render {
+                region,
+                region_range,
+                ..
+            } => {
+                assert_eq!(region, None);
+                assert_eq!(region_range, Some((-8, 7, -8, 7)));
+            }
+            _ => panic!("expected Render subcommand"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "hoshisora-maps",
+                "render",
+                "--region",
+                "0,0",
+                "--region-range",
+                "0..1,0..1",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
