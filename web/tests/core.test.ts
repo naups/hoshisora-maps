@@ -1,9 +1,25 @@
 import { describe, expect, test } from 'bun:test';
-import { clamp3dRadius, computePassRanges, selectCompatibleGlsl, selectCompatibleWgsl } from '../src/bridge3d';
+import {
+  clamp3dRadius,
+  computeCameraPose,
+  computeCameraVectors,
+  computeLighting,
+  computePassRanges,
+  convertControlModeAnchor,
+  selectCompatibleGlsl,
+  selectCompatibleWgsl,
+} from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
-import { formatHash, normalizeDimSlug, parseHash, parseSavedView } from '../src/types';
+import {
+  clamp3dSettingRadius,
+  formatHash,
+  normalizeDimSlug,
+  parse3dSettings,
+  parseHash,
+  parseSavedView,
+} from '../src/types';
 
 describe('hash & dimension helpers', () => {
   test('parses and formats full hash round-trip', () => {
@@ -155,5 +171,75 @@ describe('2D pixel snapping and saved view persistence', () => {
 
     const newGlsl = 'layout(location=2) in vec4 a_tile_rect;';
     expect(selectCompatibleGlsl(newGlsl, 'frag')).toEqual({ vert: newGlsl, frag: 'frag' });
+  });
+});
+
+describe('3D lighting, settings, and camera mode helpers', () => {
+  test('computeLighting handles The End Day/Night and fullbright overrides', () => {
+    const endDay = computeLighting('the_end', false, 'auto');
+    expect(endDay.sun[2]).toBe(1.0);
+    expect(endDay.sun[3]).toBe(1.0);
+    expect(endDay.sky[0]).toBeGreaterThan(0.25);
+    expect(endDay.sky[2]).toBeGreaterThan(0.35);
+
+    const endNight = computeLighting('minecraft:the_end', true, 'auto');
+    expect(endNight.sun[2]).toBe(0.0);
+    expect(endNight.sun[3]).toBe(0.82);
+    expect(endNight.sky[0]).toBeLessThan(0.1);
+
+    const overworldDay = computeLighting('overworld', false, 'auto');
+    expect(overworldDay.sun[2]).toBe(0.0);
+    expect(overworldDay.sun[3]).toBe(1.0);
+
+    const overworldNight = computeLighting('overworld', true, 'auto');
+    expect(overworldNight.sun[2]).toBe(0.0);
+    expect(overworldNight.sun[3]).toBe(0.32);
+
+    const forcedOn = computeLighting('overworld', true, 'on');
+    expect(forcedOn.sun[2]).toBe(1.0);
+    expect(forcedOn.sun[3]).toBe(1.0);
+
+    const endForcedOff = computeLighting('the_end', false, 'off');
+    expect(endForcedOff.sun[2]).toBe(0.0);
+    expect(endForcedOff.sun[3]).toBe(1.0);
+
+    const endNightForcedOff = computeLighting('the_end', true, 'off');
+    expect(endNightForcedOff.sun[2]).toBe(0.0);
+    expect(endNightForcedOff.sun[3]).toBe(0.82);
+  });
+
+  test('validates and clamps persisted 3D settings', () => {
+    expect(clamp3dSettingRadius(6, 4)).toBe(4);
+    expect(clamp3dSettingRadius(0, 4)).toBe(1);
+    expect(clamp3dSettingRadius(Number.NaN, 4)).toBe(2);
+
+    expect(parse3dSettings(null, 4)).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
+    expect(parse3dSettings(null, 1)).toEqual({ radius: 1, controlMode: 'orbit', fullbright: 'auto' });
+    expect(
+      parse3dSettings(JSON.stringify({ radius: 4, controlMode: 'spectate', fullbright: 'on' }), 4),
+    ).toEqual({ radius: 4, controlMode: 'spectate', fullbright: 'on' });
+    expect(
+      parse3dSettings(JSON.stringify({ radius: 4, controlMode: 'bogus', fullbright: 'nope' }), 2),
+    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
+    expect(parse3dSettings('{bad', 4)).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
+  });
+
+  test('computes view vectors and preserves camera position across orbit/spectate transitions', () => {
+    const { forward, right } = computeCameraVectors(0.7, 0.55);
+    expect(Math.hypot(...forward)).toBeCloseTo(1, 6);
+    expect(Math.hypot(...right)).toBeCloseTo(1, 6);
+    expect(forward[0] * right[0] + forward[1] * right[1] + forward[2] * right[2]).toBeCloseTo(0, 6);
+
+    const orbitPose = computeCameraPose('orbit', 10, 64, -20, 0.7, 0.55, 42);
+    const [sx, sy, sz] = convertControlModeAnchor('orbit', 'spectate', 10, 64, -20, 0.7, 0.55, 42);
+    const spectatePose = computeCameraPose('spectate', sx, sy, sz, 0.7, 0.55, 42);
+    expect(spectatePose.eye[0]).toBeCloseTo(orbitPose.eye[0], 5);
+    expect(spectatePose.eye[1]).toBeCloseTo(orbitPose.eye[1], 5);
+    expect(spectatePose.eye[2]).toBeCloseTo(orbitPose.eye[2], 5);
+
+    const [ox, oy, oz] = convertControlModeAnchor('spectate', 'orbit', sx, sy, sz, 0.7, 0.55, 42);
+    expect(ox).toBeCloseTo(10, 5);
+    expect(oy).toBeCloseTo(64, 5);
+    expect(oz).toBeCloseTo(-20, 5);
   });
 });

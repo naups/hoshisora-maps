@@ -20,6 +20,7 @@ pub struct ResolvedFace {
     pub uv: [f32; 4],
     pub tint: bool,
     pub cull_face: u8,
+    pub force_translucent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +124,7 @@ fn resolve_block_model_inner(
     }
 
     let mut cuboids = Vec::new();
+    let mut resolved_via_blockstate = false;
 
     // 1. Direct blockstate JSON (vanilla or Polymer pack override like farmersdelight:stove or minecraft:note_block)
     let bs_path = resolve_asset_path("blockstates", block_id, "json");
@@ -134,34 +136,29 @@ fn resolve_block_model_inner(
     {
         apply_blockstate_json(source, &vanilla_json, &props, &mut cuboids);
     }
+    if !cuboids.is_empty() {
+        resolved_via_blockstate = true;
+    }
+
+    let rot_y = infer_props_rot_y(&props);
 
     // 2. Manifest explicit model_id (supports PolymerBlock & DisplayEntity item wrappers)
     if cuboids.is_empty()
         && let Some(entry) = manifest_entry
         && let Some(model_ref) = entry.model_id.as_deref()
     {
-        resolve_model_or_item_ref(source, model_ref, &props, &mut cuboids);
+        resolve_model_or_item_ref(source, model_ref, &props, rot_y, &mut cuboids);
     }
 
     // 3. Polymer item-model wrappers (`assets/<ns>/items/-/block/<name>.json`, `assets/<ns>/items/<name>.json`)
     if cuboids.is_empty() {
         let (ns, path) = split_ns(block_id);
+        let stripped = strip_model_type_prefix(path);
         let item_candidates = [
-            format!("assets/{ns}/items/-/block/{path}.json"),
-            format!("assets/{ns}/items/{path}.json"),
+            format!("assets/{ns}/items/-/block/{stripped}.json"),
+            format!("assets/{ns}/items/{stripped}.json"),
         ];
-        for cand in item_candidates {
-            if let Some(item_json) = source.read_json(&cand)
-                && let Some(refs) = extract_item_model_refs(&item_json, &props)
-            {
-                for r in refs {
-                    resolve_model_chain(source, &r, 0, 0, &mut cuboids);
-                }
-                if !cuboids.is_empty() {
-                    break;
-                }
-            }
-        }
+        resolve_item_candidates(source, &item_candidates, &props, rot_y, &mut cuboids);
     }
 
     // 4. Direct model fallback (`assets/<ns>/models/block/<name>.json` or `models/item/<name>.json`)
@@ -169,7 +166,7 @@ fn resolve_block_model_inner(
         let (ns, path) = split_ns(block_id);
         for direct in [format!("{ns}:block/{path}"), format!("{ns}:item/{path}")] {
             if source.contains(&resolve_asset_path("models", &direct, "json")) {
-                resolve_model_chain(source, &direct, 0, 0, &mut cuboids);
+                resolve_model_chain(source, &direct, 0, rot_y, &mut cuboids);
                 if !cuboids.is_empty() {
                     break;
                 }
@@ -182,22 +179,39 @@ fn resolve_block_model_inner(
         && let Some(entry) = manifest_entry
         && !entry.textures.is_empty()
     {
-        let tex_map: HashMap<String, String> = entry
+        let tex_map: HashMap<String, TextureEntry> = entry
             .textures
             .iter()
-            .map(|(k, v)| (k.clone(), normalize_namespaced_id(v)))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    TextureEntry {
+                        value: normalize_namespaced_id(v),
+                        force_translucent: false,
+                    },
+                )
+            })
             .collect();
         cuboids.extend(synthesize_cube_from_textures(&tex_map, false));
     }
 
-    // 6. Manifest `client_blockstate` fallback (e.g., Polymer blocks mapped to note_block/vanilla state)
-    if cuboids.is_empty()
-        && let Some(entry) = manifest_entry
+    // 6. Manifest `client_blockstate` fallback or visible DisplayEntity attachment (e.g. wall_lantern -> lantern)
+    if let Some(entry) = manifest_entry
         && let Some(client_bs) = entry.client_blockstate.as_deref()
-        && entry.visual_kind != VisualKind::DisplayEntity
-        && let Some(resolved) = resolve_block_model_inner(source, client_bs, None, visited_states)
     {
-        cuboids = resolved.cuboids;
+        if entry.visual_kind == VisualKind::DisplayEntity {
+            if !resolved_via_blockstate
+                && let Some(cb_cuboids) =
+                    resolve_visible_client_blockstate(source, client_bs, visited_states)
+            {
+                cuboids.extend(cb_cuboids);
+            }
+        } else if cuboids.is_empty()
+            && let Some(resolved) =
+                resolve_block_model_inner(source, client_bs, None, visited_states)
+        {
+            cuboids = resolved.cuboids;
+        }
     }
 
     // 7. Built-in vanilla fallback geometry when vanilla cache is absent
@@ -218,39 +232,109 @@ fn resolve_block_model_inner(
     ))
 }
 
+fn strip_model_type_prefix(path: &str) -> &str {
+    path.strip_prefix("block/")
+        .or_else(|| path.strip_prefix("item/"))
+        .unwrap_or(path)
+}
+
+fn infer_props_rot_y(props: &BTreeMap<String, String>) -> i32 {
+    if let Some(facing) = props.get("facing").map(String::as_str) {
+        return match facing {
+            "east" => 90,
+            "south" => 180,
+            "west" => 270,
+            _ => 0,
+        };
+    }
+    if let Some(rot) = props.get("rotation").and_then(|s| s.parse::<i32>().ok()) {
+        return ((rot.rem_euclid(16) + 2) / 4 % 4) * 90;
+    }
+    0
+}
+
+fn resolve_item_candidates(
+    source: &LayeredAssetSource,
+    candidates: &[String],
+    props: &BTreeMap<String, String>,
+    rot_y: i32,
+    out: &mut Vec<ResolvedCuboid>,
+) -> bool {
+    for cand in candidates {
+        if let Some(item_json) = source.read_json(cand)
+            && let Some(refs) = extract_item_model_refs(&item_json, props)
+        {
+            for r in refs {
+                resolve_model_chain(source, &r, 0, rot_y, out);
+            }
+            if !out.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_visible_client_blockstate(
+    source: &LayeredAssetSource,
+    client_bs: &str,
+    visited_states: &mut HashSet<String>,
+) -> Option<Vec<ResolvedCuboid>> {
+    let canon = canonicalize_key(client_bs);
+    let (cb_id, cb_props) = parse_canonical_key(&canon);
+    if is_air_id(cb_id)
+        || matches!(
+            cb_id,
+            "minecraft:water"
+                | "minecraft:flowing_water"
+                | "minecraft:lava"
+                | "minecraft:flowing_lava"
+        )
+    {
+        return None;
+    }
+    // Polymer hides hitbox proxy variants (e.g. soul_campfire, pale_oak_sapling) with polymer:block/empty.
+    let bs_path = resolve_asset_path("blockstates", cb_id, "json");
+    if let Some(bs_json) = source.read_json(&bs_path) {
+        let applies = select_blockstate_applies(&bs_json, &cb_props);
+        if !applies.is_empty() {
+            let mut cuboids = Vec::new();
+            for apply in applies {
+                resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, &mut cuboids);
+            }
+            return (!cuboids.is_empty()).then_some(cuboids);
+        }
+    }
+    resolve_block_model_inner(source, client_bs, None, visited_states).map(|r| r.cuboids)
+}
+
 fn resolve_model_or_item_ref(
     source: &LayeredAssetSource,
     model_ref: &str,
     props: &BTreeMap<String, String>,
+    rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
 ) {
     let model_json_path = resolve_asset_path("models", model_ref, "json");
     if source.contains(&model_json_path) {
-        resolve_model_chain(source, model_ref, 0, 0, out);
+        resolve_model_chain(source, model_ref, 0, rot_y, out);
         return;
     }
 
     let normalized = normalize_namespaced_id(model_ref);
     let (ns, path) = split_ns(&normalized);
-    let item_candidates = [
-        format!("assets/{ns}/items/{path}.json"),
-        format!("assets/{ns}/items/-/block/{path}.json"),
-    ];
-    for cand in item_candidates {
-        if let Some(item_json) = source.read_json(&cand)
-            && let Some(refs) = extract_item_model_refs(&item_json, props)
-        {
-            for r in refs {
-                resolve_model_chain(source, &r, 0, 0, out);
-            }
-            if !out.is_empty() {
-                return;
-            }
-        }
+    let stripped = strip_model_type_prefix(path);
+    let mut item_candidates = vec![format!("assets/{ns}/items/{path}.json")];
+    if stripped != path {
+        item_candidates.push(format!("assets/{ns}/items/{stripped}.json"));
+    }
+    item_candidates.push(format!("assets/{ns}/items/-/block/{stripped}.json"));
+    if resolve_item_candidates(source, &item_candidates, props, rot_y, out) {
+        return;
     }
 
     // Even if JSON wasn't on disk, try model_chain in case `model_ref` is a built-in template
-    resolve_model_chain(source, model_ref, 0, 0, out);
+    resolve_model_chain(source, model_ref, 0, rot_y, out);
 }
 
 fn apply_blockstate_json(
@@ -306,6 +390,12 @@ fn finalize_resolved_model(
         for c in &mut cuboids {
             for face in c.faces.iter_mut().flatten() {
                 face.tint = true;
+            }
+        }
+    } else if tint_hint == TintKind::None {
+        for c in &mut cuboids {
+            for face in c.faces.iter_mut().flatten() {
+                face.tint = false;
             }
         }
     }
@@ -558,6 +648,30 @@ fn collect_item_model_node(
                 }
             }
         }
+        "minecraft:range_dispatch" | "range_dispatch" => {
+            if let Some(fallback) = obj.get("fallback") {
+                collect_item_model_node(fallback, props, out, depth + 1);
+            } else if let Some(entry_model) = obj
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries.iter().min_by(|a, b| {
+                        let ta = a
+                            .get("threshold")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(f64::INFINITY);
+                        let tb = b
+                            .get("threshold")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(f64::INFINITY);
+                        ta.total_cmp(&tb)
+                    })
+                })
+                .and_then(|e| e.get("model"))
+            {
+                collect_item_model_node(entry_model, props, out, depth + 1);
+            }
+        }
         _ => {
             if let Some(m) = obj.get("model") {
                 collect_item_model_node(m, props, out, depth + 1);
@@ -572,6 +686,31 @@ fn case_matches(when: Option<&Value>, actual: &str) -> bool {
         Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(actual)),
         _ => false,
     }
+}
+
+#[derive(Debug, Clone)]
+struct TextureEntry {
+    value: String,
+    force_translucent: bool,
+}
+
+fn parse_texture_entry(val: &Value) -> Option<TextureEntry> {
+    if let Some(s) = val.as_str() {
+        return Some(TextureEntry {
+            value: s.to_string(),
+            force_translucent: false,
+        });
+    }
+    let obj = val.as_object()?;
+    let sprite = obj.get("sprite").and_then(Value::as_str)?;
+    let force_translucent = obj
+        .get("force_translucent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(TextureEntry {
+        value: sprite.to_string(),
+        force_translucent,
+    })
 }
 
 fn resolve_model_chain(
@@ -601,13 +740,13 @@ fn resolve_model_chain(
     }
 
     // Merge textures from root-most parent to child
-    let mut textures: HashMap<String, String> = HashMap::new();
+    let mut textures: HashMap<String, TextureEntry> = HashMap::new();
     for (id, maybe_json) in chain.iter().rev() {
         if let Some(json) = maybe_json {
             if let Some(tex_obj) = json.get("textures").and_then(Value::as_object) {
                 for (k, v) in tex_obj {
-                    if let Some(s) = v.as_str() {
-                        textures.insert(k.clone(), s.to_string());
+                    if let Some(entry) = parse_texture_entry(v) {
+                        textures.insert(k.clone(), entry);
                     }
                 }
             }
@@ -615,7 +754,10 @@ fn resolve_model_chain(
             for (k, v) in defaults {
                 textures
                     .entry((*k).to_string())
-                    .or_insert_with(|| (*v).to_string());
+                    .or_insert_with(|| TextureEntry {
+                        value: (*v).to_string(),
+                        force_translucent: false,
+                    });
             }
         }
     }
@@ -646,8 +788,8 @@ fn resolve_model_chain(
             .iter()
             .any(|(id, _)| id.ends_with("/generated") || id == "minecraft:builtin/generated");
         if is_generated {
-            if let Some(tex) = resolve_texture_ref("#layer0", &textures) {
-                cuboids.push(make_flat_item_cuboid(&tex));
+            if let Some((tex, ft)) = resolve_texture_ref("#layer0", &textures) {
+                cuboids.push(make_flat_item_cuboid(&tex, ft));
             }
         } else {
             cuboids = synthesize_cube_from_textures(&textures, false);
@@ -662,7 +804,7 @@ fn resolve_model_chain(
     }
 }
 
-fn parse_element(el: &Value, textures: &HashMap<String, String>) -> Option<ResolvedCuboid> {
+fn parse_element(el: &Value, textures: &HashMap<String, TextureEntry>) -> Option<ResolvedCuboid> {
     let from = parse_vec3(el.get("from")?)?;
     let to = parse_vec3(el.get("to")?)?;
     let faces_obj = el.get("faces")?.as_object()?;
@@ -680,7 +822,7 @@ fn parse_element(el: &Value, textures: &HashMap<String, String>) -> Option<Resol
         let Some(tex_raw) = face_val.get("texture").and_then(Value::as_str) else {
             continue;
         };
-        let Some(tex_id) = resolve_texture_ref(tex_raw, textures) else {
+        let Some((tex_id, force_translucent)) = resolve_texture_ref(tex_raw, textures) else {
             continue;
         };
         let uv = face_val
@@ -699,6 +841,7 @@ fn parse_element(el: &Value, textures: &HashMap<String, String>) -> Option<Resol
             uv,
             tint,
             cull_face,
+            force_translucent,
         });
         any_face = true;
     }
@@ -750,13 +893,28 @@ fn parse_element_rotation(rot: Option<&Value>) -> (u8, f32, [f32; 3]) {
     (0, 0.0, origin)
 }
 
-fn resolve_texture_ref(raw: &str, textures: &HashMap<String, String>) -> Option<String> {
+fn resolve_texture_ref(
+    raw: &str,
+    textures: &HashMap<String, TextureEntry>,
+) -> Option<(String, bool)> {
     let mut cur = raw.trim();
+    let mut force_translucent = false;
     for _ in 0..MAX_PARENT_DEPTH {
         if let Some(var) = cur.strip_prefix('#') {
-            cur = textures.get(var)?.trim();
+            let Some(entry) = textures.get(var) else {
+                // polydecorations:wind_chime/base can leave #planks undefined
+                if var == "planks" {
+                    return Some((
+                        "minecraft:block/spruce_planks".to_string(),
+                        force_translucent,
+                    ));
+                }
+                return None;
+            };
+            force_translucent |= entry.force_translucent;
+            cur = entry.value.trim();
         } else {
-            return Some(normalize_namespaced_id(cur));
+            return Some((normalize_namespaced_id(cur), force_translucent));
         }
     }
     None
@@ -965,6 +1123,9 @@ pub fn infer_block_tint(block_id: &str, has_tinted_face: bool) -> TintKind {
         | "potted_fern" | "pink_petals" | "wildflowers" | "bush" => TintKind::Grass,
         "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves"
         | "mangrove_leaves" | "vine" | "lily_pad" => TintKind::Foliage,
+        "cherry_leaves" | "azalea_leaves" | "flowering_azalea_leaves" | "pale_oak_leaves" => {
+            TintKind::None
+        }
         "spruce_leaves" => TintKind::Constant(0x619961),
         "birch_leaves" => TintKind::Constant(0x80A755),
         "leaf_litter" => TintKind::DryFoliage,
@@ -997,15 +1158,16 @@ fn builtin_template_default_textures(id: &str) -> Option<&'static [(&'static str
 
 fn builtin_parent_cuboids(
     parent_id: &str,
-    textures: &HashMap<String, String>,
+    textures: &HashMap<String, TextureEntry>,
 ) -> Option<Vec<ResolvedCuboid>> {
-    let pick = |keys: &[&str]| -> Option<String> {
+    let pick = |keys: &[&str]| -> Option<(String, bool)> {
         for k in keys {
             if let Some(tex) = resolve_texture_ref(&format!("#{k}"), textures) {
                 return Some(tex);
             }
         }
-        resolve_texture_ref("#all", textures).or_else(|| resolve_texture_ref("#particle", textures))
+        resolve_texture_ref("#all", textures)
+            .or_else(|| resolve_texture_ref("#particle", textures))
     };
 
     match parent_id {
@@ -1013,23 +1175,25 @@ fn builtin_parent_cuboids(
         | "minecraft:block/leaves"
         | "minecraft:block/template_single_face"
         | "minecraft:block/template_glazed_terracotta" => {
-            let tex = pick(&["all", "texture", "pattern", "particle"])?;
+            let (tex, ft) = pick(&["all", "texture", "pattern", "particle"])?;
             let tinted = parent_id == "minecraft:block/leaves";
-            Some(vec![make_box(
+            Some(vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&tex, &tex, &tex, &tex, &tex, &tex],
+                [ft; 6],
                 tinted,
                 true,
             )])
         }
         "minecraft:block/cube_column" | "minecraft:block/cube_column_horizontal" => {
-            let end = pick(&["end", "top", "side"])?;
-            let side = pick(&["side", "end"])?;
-            let mut c = make_box(
+            let (end, eft) = pick(&["end", "top", "side"])?;
+            let (side, sft) = pick(&["side", "end"])?;
+            let mut c = make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&end, &end, &side, &side, &side, &side],
+                [eft, eft, sft, sft, sft, sft],
                 false,
                 true,
             );
@@ -1039,75 +1203,80 @@ fn builtin_parent_cuboids(
             Some(vec![c])
         }
         "minecraft:block/cube_bottom_top" => {
-            let bottom = pick(&["bottom", "side"])?;
-            let top = pick(&["top", "side"])?;
-            let side = pick(&["side", "top"])?;
-            Some(vec![make_box(
+            let (bottom, bft) = pick(&["bottom", "side"])?;
+            let (top, tft) = pick(&["top", "side"])?;
+            let (side, sft) = pick(&["side", "top"])?;
+            Some(vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&bottom, &top, &side, &side, &side, &side],
+                [bft, tft, sft, sft, sft, sft],
                 false,
                 true,
             )])
         }
         "minecraft:block/orientable" => {
-            let top = pick(&["top", "side"])?;
-            let front = pick(&["front", "side"])?;
-            let side = pick(&["side", "front"])?;
-            Some(vec![make_box(
+            let (top, tft) = pick(&["top", "side"])?;
+            let (front, fft) = pick(&["front", "side"])?;
+            let (side, sft) = pick(&["side", "front"])?;
+            Some(vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&top, &top, &front, &side, &side, &side],
+                [tft, tft, fft, sft, sft, sft],
                 false,
                 true,
             )])
         }
         "minecraft:block/orientable_with_bottom" => {
-            let bottom = pick(&["bottom", "side"])?;
-            let top = pick(&["top", "side"])?;
-            let front = pick(&["front", "side"])?;
-            let side = pick(&["side", "front"])?;
-            Some(vec![make_box(
+            let (bottom, bft) = pick(&["bottom", "side"])?;
+            let (top, tft) = pick(&["top", "side"])?;
+            let (front, fft) = pick(&["front", "side"])?;
+            let (side, sft) = pick(&["side", "front"])?;
+            Some(vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&bottom, &top, &front, &side, &side, &side],
+                [bft, tft, fft, sft, sft, sft],
                 false,
                 true,
             )])
         }
         "minecraft:block/cube" | "minecraft:block/cube_directional" => {
-            let down = pick(&["down", "bottom", "all"])?;
-            let up = pick(&["up", "top", "all"])?;
-            let north = pick(&["north", "front", "side", "all"])?;
-            let south = pick(&["south", "side", "all"])?;
-            let west = pick(&["west", "side", "all"])?;
-            let east = pick(&["east", "side", "all"])?;
-            Some(vec![make_box(
+            let (down, dft) = pick(&["down", "bottom", "all"])?;
+            let (up, uft) = pick(&["up", "top", "all"])?;
+            let (north, nft) = pick(&["north", "front", "side", "all"])?;
+            let (south, sft) = pick(&["south", "side", "all"])?;
+            let (west, wft) = pick(&["west", "side", "all"])?;
+            let (east, eft) = pick(&["east", "side", "all"])?;
+            Some(vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
                 [&down, &up, &north, &south, &west, &east],
+                [dft, uft, nft, sft, wft, eft],
                 false,
                 true,
             )])
         }
         "minecraft:block/cross" | "minecraft:block/tinted_cross" => {
-            let tex = pick(&["cross", "plant", "all"])?;
+            let (tex, ft) = pick(&["cross", "plant", "all"])?;
             let tinted = parent_id == "minecraft:block/tinted_cross";
-            Some(make_cross_cuboids(&tex, tinted))
+            Some(make_cross_cuboids(&tex, tinted, ft))
         }
         "minecraft:block/slab" | "minecraft:block/slab_top" => {
-            let bottom = pick(&["bottom", "side"])?;
-            let top = pick(&["top", "side"])?;
-            let side = pick(&["side", "top"])?;
+            let (bottom, bft) = pick(&["bottom", "side"])?;
+            let (top, tft) = pick(&["top", "side"])?;
+            let (side, sft) = pick(&["side", "top"])?;
             let (y0, y1) = if parent_id.ends_with("_top") {
                 (0.5, 1.0)
             } else {
                 (0.0, 0.5)
             };
-            Some(vec![make_box(
+            Some(vec![make_box_ft(
                 [0.0, y0, 0.0],
                 [1.0, y1, 1.0],
                 [&bottom, &top, &side, &side, &side, &side],
+                [bft, tft, sft, sft, sft, sft],
                 false,
                 false,
             )])
@@ -1115,13 +1284,15 @@ fn builtin_parent_cuboids(
         "minecraft:block/stairs"
         | "minecraft:block/inner_stairs"
         | "minecraft:block/outer_stairs" => {
-            let bottom = pick(&["bottom", "side"])?;
-            let top = pick(&["top", "side"])?;
-            let side = pick(&["side", "top"])?;
-            let mut out = vec![make_box(
+            let (bottom, bft) = pick(&["bottom", "side"])?;
+            let (top, tft) = pick(&["top", "side"])?;
+            let (side, sft) = pick(&["side", "top"])?;
+            let fts = [bft, tft, sft, sft, sft, sft];
+            let mut out = vec![make_box_ft(
                 [0.0, 0.0, 0.0],
                 [1.0, 0.5, 1.0],
                 [&bottom, &top, &side, &side, &side, &side],
+                fts,
                 false,
                 false,
             )];
@@ -1130,18 +1301,20 @@ fn builtin_parent_cuboids(
             } else {
                 [1.0, 1.0, 1.0]
             };
-            out.push(make_box(
+            out.push(make_box_ft(
                 [0.5, 0.5, 0.0],
                 upper_to,
                 [&bottom, &top, &side, &side, &side, &side],
+                fts,
                 false,
                 false,
             ));
             if parent_id.ends_with("inner_stairs") {
-                out.push(make_box(
+                out.push(make_box_ft(
                     [0.0, 0.5, 0.5],
                     [0.5, 1.0, 1.0],
                     [&bottom, &top, &side, &side, &side, &side],
+                    fts,
                     false,
                     false,
                 ));
@@ -1149,16 +1322,17 @@ fn builtin_parent_cuboids(
             Some(out)
         }
         "minecraft:block/fence_post" | "minecraft:block/wall_post" => {
-            let tex = pick(&["texture", "wall", "all"])?;
+            let (tex, ft) = pick(&["texture", "wall", "all"])?;
             let r = if parent_id.ends_with("wall_post") {
                 0.25
             } else {
                 0.125
             };
-            Some(vec![make_box(
+            Some(vec![make_box_ft(
                 [0.5 - r, 0.0, 0.5 - r],
                 [0.5 + r, 1.0, 0.5 + r],
                 [&tex, &tex, &tex, &tex, &tex, &tex],
+                [ft; 6],
                 false,
                 false,
             )])
@@ -1168,9 +1342,12 @@ fn builtin_parent_cuboids(
 }
 
 fn synthesize_cube_from_textures(
-    textures: &HashMap<String, String>,
+    textures: &HashMap<String, TextureEntry>,
     tinted: bool,
 ) -> Vec<ResolvedCuboid> {
+    let resolve_entry = |e: &TextureEntry| {
+        resolve_texture_ref(&e.value, textures).map(|(id, ft)| (id, ft || e.force_translucent))
+    };
     let fallback = textures
         .get("all")
         .or_else(|| textures.get("top"))
@@ -1178,30 +1355,31 @@ fn synthesize_cube_from_textures(
         .or_else(|| textures.get("0"))
         .or_else(|| textures.get("particle"))
         .or_else(|| textures.values().next())
-        .and_then(|v| resolve_texture_ref(v, textures));
+        .and_then(resolve_entry);
     let Some(fb) = fallback else {
         return Vec::new();
     };
-    let get = |keys: &[&str]| -> String {
+    let get = |keys: &[&str]| -> (String, bool) {
         for k in keys {
-            if let Some(v) = textures.get(*k)
-                && let Some(r) = resolve_texture_ref(v, textures)
+            if let Some(e) = textures.get(*k)
+                && let Some(r) = resolve_entry(e)
             {
                 return r;
             }
         }
         fb.clone()
     };
-    let down = get(&["down", "bottom", "end", "all"]);
-    let up = get(&["up", "top", "end", "all"]);
-    let north = get(&["north", "front", "side", "all"]);
-    let south = get(&["south", "side", "all"]);
-    let west = get(&["west", "side", "all"]);
-    let east = get(&["east", "side", "all"]);
-    vec![make_box(
+    let (down, dft) = get(&["down", "bottom", "end", "all"]);
+    let (up, uft) = get(&["up", "top", "end", "all"]);
+    let (north, nft) = get(&["north", "front", "side", "all"]);
+    let (south, sft) = get(&["south", "side", "all"]);
+    let (west, wft) = get(&["west", "side", "all"]);
+    let (east, eft) = get(&["east", "side", "all"]);
+    vec![make_box_ft(
         [0.0, 0.0, 0.0],
         [1.0, 1.0, 1.0],
         [&down, &up, &north, &south, &west, &east],
+        [dft, uft, nft, sft, wft, eft],
         tinted,
         true,
     )]
@@ -1214,6 +1392,17 @@ fn make_box(
     tint: bool,
     cull: bool,
 ) -> ResolvedCuboid {
+    make_box_ft(from, to, tex_ids, [false; 6], tint, cull)
+}
+
+fn make_box_ft(
+    from: [f32; 3],
+    to: [f32; 3],
+    tex_ids: [&str; 6],
+    force_translucent: [bool; 6],
+    tint: bool,
+    cull: bool,
+) -> ResolvedCuboid {
     let raw_from = [from[0] * 16.0, from[1] * 16.0, from[2] * 16.0];
     let raw_to = [to[0] * 16.0, to[1] * 16.0, to[2] * 16.0];
     let faces = std::array::from_fn(|i| {
@@ -1222,6 +1411,7 @@ fn make_box(
             uv: default_face_uv(i, raw_from, raw_to),
             tint,
             cull_face: if cull { i as u8 } else { CULL_NONE },
+            force_translucent: force_translucent[i],
         })
     });
     ResolvedCuboid {
@@ -1234,12 +1424,13 @@ fn make_box(
     }
 }
 
-fn make_cross_cuboids(tex_id: &str, tint: bool) -> Vec<ResolvedCuboid> {
+fn make_cross_cuboids(tex_id: &str, tint: bool, force_translucent: bool) -> Vec<ResolvedCuboid> {
     let f = |tex: &str| ResolvedFace {
         tex_id: tex.to_string(),
         uv: [0.0, 0.0, 16.0, 16.0],
         tint,
         cull_face: CULL_NONE,
+        force_translucent,
     };
     vec![
         ResolvedCuboid {
@@ -1261,11 +1452,12 @@ fn make_cross_cuboids(tex_id: &str, tint: bool) -> Vec<ResolvedCuboid> {
     ]
 }
 
-fn make_flat_item_cuboid(tex_id: &str) -> ResolvedCuboid {
-    make_box(
+fn make_flat_item_cuboid(tex_id: &str, force_translucent: bool) -> ResolvedCuboid {
+    make_box_ft(
         [0.0, 0.0, 0.46875],
         [1.0, 1.0, 0.53125],
         [tex_id; 6],
+        [force_translucent; 6],
         false,
         false,
     )
@@ -1300,7 +1492,7 @@ fn builtin_block_model(
         | "lily_of_the_valley" | "rose_bush" | "peony" | "lilac" | "sunflower" | "seagrass"
         | "tall_seagrass" | "kelp" | "kelp_plant" | "oak_sapling" | "spruce_sapling"
         | "birch_sapling" | "cobweb" | "dead_bush" | "sweet_berry_bush" => {
-            make_cross_cuboids(&tex, tint != TintKind::None)
+            make_cross_cuboids(&tex, tint != TintKind::None, false)
         }
         "water" | "flowing_water" | "bubble_column" => {
             let water = "minecraft:block/water_still";
@@ -1444,6 +1636,7 @@ pub fn is_non_opaque_vanilla(path: &str) -> bool {
                 | "water"
                 | "flowing_water"
                 | "ice"
+                | "frosted_ice"
                 | "slime_block"
                 | "honey_block"
                 | "barrier"
@@ -1489,6 +1682,7 @@ fn is_known_vanilla_cube(path: &str) -> bool {
             | "purpur_block"
             | "snow_block"
             | "ice"
+            | "frosted_ice"
             | "packed_ice"
             | "blue_ice"
             | "glass"
@@ -1894,5 +2088,206 @@ mod tests {
                 assert!(face.tint, "TintKind::Water face should force tint=true");
             }
         }
+    }
+
+    #[test]
+    fn object_textures_and_force_translucent_preserve_faces() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/blockstates/glass.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/glass"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/glass.json".into(),
+            br#"{"parent":"minecraft:block/cube_all","textures":{"all":{"force_translucent":true,"sprite":"minecraft:block/glass"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/polydecorations/models/block/wind_chime/base.json".into(),
+            br##"{
+                "textures":{"1":{"sprite":"polydecorations:block/wind_chime"}},
+                "elements":[{
+                    "from":[4,11,4],"to":[12,13,12],
+                    "faces":{
+                        "up":{"texture":"#planks"},
+                        "north":{"texture":"#1"}
+                    }
+                }]
+            }"##
+            .to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let glass = resolve_block_model(&src, "minecraft:glass", None).unwrap();
+        assert_eq!(glass.cuboids.len(), 1);
+        for face in glass.cuboids[0].faces.iter().flatten() {
+            assert_eq!(face.tex_id, "minecraft:block/glass");
+            assert!(face.force_translucent);
+        }
+
+        let chime = resolve_block_model(&src, "polydecorations:wind_chime", Some(&BlockAppearanceEntry {
+            visual_kind: VisualKind::DisplayEntity,
+            client_blockstate: Some("minecraft:barrier".into()),
+            model_id: Some("polydecorations:block/wind_chime/base".into()),
+            textures: BTreeMap::new(),
+            tint: TintKind::None,
+            light_emission: 0,
+            opaque: false,
+            waterlogged: false,
+        }))
+        .unwrap();
+        let c = &chime.cuboids[0];
+        assert_eq!(
+            c.faces[FACE_UP].as_ref().unwrap().tex_id,
+            "minecraft:block/spruce_planks"
+        );
+        assert_eq!(
+            c.faces[FACE_NORTH].as_ref().unwrap().tex_id,
+            "polydecorations:block/wind_chime"
+        );
+        assert!(!c.faces[FACE_UP].as_ref().unwrap().force_translucent);
+    }
+
+    #[test]
+    fn untinted_leaves_infer_none_and_clear_face_tint() {
+        for id in [
+            "minecraft:cherry_leaves",
+            "minecraft:azalea_leaves",
+            "minecraft:flowering_azalea_leaves",
+            "minecraft:pale_oak_leaves",
+        ] {
+            assert_eq!(infer_block_tint(id, true), TintKind::None, "{id}");
+        }
+        assert_eq!(infer_block_tint("minecraft:oak_leaves", true), TintKind::Foliage);
+
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/models/block/leaves.json".into(),
+            br##"{
+                "elements":[{
+                    "from":[0,0,0],"to":[16,16,16],
+                    "faces":{"up":{"texture":"#all","tintindex":0,"cullface":"up"}}
+                }]
+            }"##
+            .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/blockstates/cherry_leaves.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/cherry_leaves"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/cherry_leaves.json".into(),
+            br#"{"parent":"minecraft:block/leaves","textures":{"all":"minecraft:block/cherry_leaves"}}"#.to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let cherry = resolve_block_model(&src, "minecraft:cherry_leaves", None).unwrap();
+        assert_eq!(cherry.tint_hint, TintKind::None);
+        assert!(!cherry.cuboids[0].faces[FACE_UP].as_ref().unwrap().tint);
+    }
+
+    #[test]
+    fn polymer_item_prefix_strip_rotation_range_dispatch_and_display_client_blockstate() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/tsa/items/carpentry_table.json".into(),
+            br#"{"model":{"type":"minecraft:range_dispatch","entries":[{"threshold":1.0,"model":"tsa:block/carpentry_hi"}],"fallback":{"type":"minecraft:model","model":"tsa:block/carpentry_base"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/tsa/models/block/carpentry_base.json".into(),
+            br##"{"textures":{"0":"tsa:block/carpentry"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#0"}}}]}"##.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/items/gauge.json".into(),
+            br#"{"model":{"type":"minecraft:range_dispatch","entries":[{"threshold":2.0,"model":"demo:block/high"},{"threshold":0.5,"model":"demo:block/low"}]}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/low.json".into(),
+            br##"{"textures":{"0":"demo:block/low"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#0"}}}]}"##.to_vec(),
+        );
+        overlay.insert(
+            "assets/polydecorations/models/block/lantern_support.json".into(),
+            br##"{"textures":{"0":"polydecorations:block/support"},"elements":[{"from":[7,11,5],"to":[9,13,14],"faces":{"north":{"texture":"#0"}}}]}"##.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/blockstates/lantern.json".into(),
+            br#"{"variants":{"hanging=false":{"model":"minecraft:block/lantern"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/lantern.json".into(),
+            br##"{"textures":{"l":"minecraft:block/lantern"},"elements":[{"from":[5,0,5],"to":[11,7,11],"faces":{"up":{"texture":"#l"}}}]}"##.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/blockstates/soul_campfire.json".into(),
+            br#"{"variants":{"facing=west,lit=false,signal_fire=true":{"model":"polymer:block/empty"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/polymer/models/block/empty.json".into(),
+            br#"{"elements":[]}"#.to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+
+        // `tsa:block/carpentry_table` strips `block/` -> `assets/tsa/items/carpentry_table.json`
+        // `rotation=4` rotates north -> east
+        let tsa_entry = BlockAppearanceEntry {
+            visual_kind: VisualKind::DisplayEntity,
+            client_blockstate: Some("minecraft:soul_campfire[facing=west,lit=false,signal_fire=true]".into()),
+            model_id: Some("tsa:block/carpentry_table".into()),
+            textures: BTreeMap::new(),
+            tint: TintKind::None,
+            light_emission: 0,
+            opaque: false,
+            waterlogged: false,
+        };
+        let carpentry = resolve_block_model(&src, "tsa:carpentry_table[rotation=4]", Some(&tsa_entry)).unwrap();
+        assert_eq!(carpentry.cuboids.len(), 1);
+        assert!(carpentry.cuboids[0].faces[FACE_EAST].is_some());
+        assert!(carpentry.cuboids[0].faces[FACE_NORTH].is_none());
+
+        // `range_dispatch` without `fallback` picks lowest threshold entry
+        let gauge_entry = BlockAppearanceEntry {
+            visual_kind: VisualKind::DisplayEntity,
+            client_blockstate: None,
+            model_id: Some("demo:item/gauge".into()),
+            textures: BTreeMap::new(),
+            tint: TintKind::None,
+            light_emission: 0,
+            opaque: false,
+            waterlogged: false,
+        };
+        let gauge = resolve_block_model(&src, "demo:gauge", Some(&gauge_entry)).unwrap();
+        assert_eq!(gauge.primary_texture.as_deref(), Some("demo:block/low"));
+
+        // `infer_props_rot_y` mapping
+        let mut p = BTreeMap::new();
+        p.insert("facing".into(), "south".into());
+        assert_eq!(infer_props_rot_y(&p), 180);
+        p.clear();
+        p.insert("rotation".into(), "12".into());
+        assert_eq!(infer_props_rot_y(&p), 270);
+
+        // `DisplayEntity` with visible `client_blockstate` appends `lantern` cuboids
+        let wall_lantern_entry = BlockAppearanceEntry {
+            visual_kind: VisualKind::DisplayEntity,
+            client_blockstate: Some("minecraft:lantern[hanging=false]".into()),
+            model_id: Some("polydecorations:block/lantern_support".into()),
+            textures: BTreeMap::new(),
+            tint: TintKind::None,
+            light_emission: 15,
+            opaque: false,
+            waterlogged: false,
+        };
+        let wl = resolve_block_model(
+            &src,
+            "polydecorations:wall_lantern[facing=west]",
+            Some(&wall_lantern_entry),
+        )
+        .unwrap();
+        assert_eq!(wl.cuboids.len(), 2);
+        assert!(wl.cuboids[0].faces[FACE_WEST].is_some());
+        assert_eq!(
+            wl.cuboids[1].faces[FACE_UP].as_ref().unwrap().tex_id,
+            "minecraft:block/lantern"
+        );
     }
 }

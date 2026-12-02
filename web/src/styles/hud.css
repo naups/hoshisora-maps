@@ -230,18 +230,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .accent-btn {
-    background: var(--accent);
-    border-color: transparent;
-    color: var(--accent-text);
-    font-weight: 700;
-  }
-
-  .accent-btn:hover:not(:disabled) {
-    background: #7dd3fc;
-    border-color: transparent;
-  }
-
   .touch-3d-pad {
     display: none;
     grid-row: 2;
@@ -307,6 +295,20 @@
   .action-btn:hover:not(:disabled) {
     background: var(--surface-hover);
     border-color: var(--accent);
+  }
+
+  .mini-btn.accent-btn,
+  .accent-btn {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+
+  .mini-btn.accent-btn:hover:not(:disabled),
+  .accent-btn:hover:not(:disabled) {
+    background: #7dd3fc;
+    border-color: transparent;
   }
 
   .toast {

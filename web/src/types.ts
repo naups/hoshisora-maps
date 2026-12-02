@@ -1,6 +1,14 @@
 export type LayerId = 0 | 1 | 2;
 export type ViewMode = '2d' | '3d';
 export type ConnectionMode = 'ws' | 'sse' | 'offline';
+export type ControlMode = 'orbit' | 'invert' | 'spectate';
+export type FullbrightMode = 'auto' | 'on' | 'off';
+
+export interface Settings3D {
+  radius: number;
+  controlMode: ControlMode;
+  fullbright: FullbrightMode;
+}
 
 export interface DimensionMeta {
   id: string;
@@ -95,6 +103,41 @@ export interface SavedView {
   zoom: number;
   yaw: number;
   pitch: number;
+}
+
+export function clamp3dSettingRadius(radius: number, maxRadius: number): number {
+  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 2;
+  if (!Number.isFinite(radius)) return Math.min(2, cap);
+  return Math.min(cap, Math.max(1, Math.trunc(radius)));
+}
+
+export function parse3dSettings(raw: string | null, maxRadius: number): Settings3D {
+  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 2;
+  const defaults: Settings3D = {
+    radius: Math.min(2, cap),
+    controlMode: 'orbit',
+    fullbright: 'auto',
+  };
+  if (!raw) return defaults;
+  try {
+    const v = JSON.parse(raw) as Partial<Settings3D>;
+    if (!v || typeof v !== 'object') return defaults;
+    const controlMode: ControlMode =
+      v.controlMode === 'orbit' || v.controlMode === 'invert' || v.controlMode === 'spectate'
+        ? v.controlMode
+        : defaults.controlMode;
+    const fullbright: FullbrightMode =
+      v.fullbright === 'auto' || v.fullbright === 'on' || v.fullbright === 'off'
+        ? v.fullbright
+        : defaults.fullbright;
+    const radius =
+      typeof v.radius === 'number' && Number.isFinite(v.radius)
+        ? clamp3dSettingRadius(v.radius, cap)
+        : defaults.radius;
+    return { radius, controlMode, fullbright };
+  } catch {
+    return defaults;
+  }
 }
 
 export function parseSavedView(raw: string | null): SavedView | null {

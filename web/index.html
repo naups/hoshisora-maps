@@ -84,6 +84,36 @@
         </section>
 
         <button id="share-btn" type="button" class="hud-btn">Share</button>
+        <button id="settings-3d-btn" type="button" class="hud-btn" popovertarget="settings-3d-panel" hidden>
+          <span>3D Settings</span>
+        </button>
+        <section id="settings-3d-panel" popover="auto" class="glass-panel popover-panel popover-end" aria-label="3D view settings">
+          <div class="setting-block">
+            <div class="setting-head">
+              <label for="settings-3d-radius" class="panel-title">Chunk Radius</label>
+              <output id="settings-3d-radius-val" class="setting-val" for="settings-3d-radius">2 chunks (5×5)</output>
+            </div>
+            <input id="settings-3d-radius" class="range-input" type="range" min="1" max="4" step="1" value="2">
+          </div>
+
+          <div class="setting-block">
+            <p class="panel-title">Camera Mode</p>
+            <div class="segmented segmented-3" role="group" aria-label="3D camera mode">
+              <button type="button" class="seg-btn" data-cam-mode="orbit" aria-pressed="true">Orbit</button>
+              <button type="button" class="seg-btn" data-cam-mode="invert" aria-pressed="false">Invert</button>
+              <button type="button" class="seg-btn" data-cam-mode="spectate" aria-pressed="false">Spectate</button>
+            </div>
+          </div>
+
+          <div class="setting-block">
+            <p class="panel-title">Lighting</p>
+            <div class="segmented segmented-3" role="group" aria-label="3D lighting fullbright">
+              <button type="button" class="seg-btn" data-fullbright="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="seg-btn" data-fullbright="on" aria-pressed="false">Fullbright</button>
+              <button type="button" class="seg-btn" data-fullbright="off" aria-pressed="false">Shaded</button>
+            </div>
+          </div>
+        </section>
         <button id="view-mode-btn" type="button" class="hud-btn primary">3D View</button>
       </nav>
     </header>

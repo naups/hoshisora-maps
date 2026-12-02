@@ -1,3 +1,6 @@
+import type { ControlMode, FullbrightMode } from './types';
+import { clamp3dSettingRadius, normalizeDimSlug } from './types';
+
 const FALLBACK_WGSL = /* wgsl */ `
 struct Uniforms {
   viewProj: mat4x4<f32>,
@@ -33,22 +36,28 @@ fn sample_tile(i: VsOut) -> vec4<f32> {
   return textureSample(atlas, samp, uv);
 }
 
+fn shade(tint: vec3<f32>) -> vec3<f32> {
+  let peak = max(max(tint.r, max(tint.g, tint.b)), 0.16);
+  let fb = min(tint / peak, vec3<f32>(1.0));
+  return mix(tint, fb, u.sun.z) * u.sun.w;
+}
+
 @fragment fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.1) { discard; }
-  return vec4<f32>(tex.rgb * i.tint * u.sun.w, tex.a);
+  return vec4<f32>(tex.rgb * shade(i.tint), tex.a);
 }
 
 @fragment fn fs_cutout(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.5) { discard; }
-  return vec4<f32>(tex.rgb * i.tint * u.sun.w, 1.0);
+  return vec4<f32>(tex.rgb * shade(i.tint), 1.0);
 }
 
 @fragment fn fs_translucent(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.01) { discard; }
-  return vec4<f32>(tex.rgb * i.tint * u.sun.w, tex.a);
+  return vec4<f32>(tex.rgb * shade(i.tint), tex.a);
 }
 `;
 
@@ -83,7 +92,10 @@ void main() {
   vec4 tex = texture(u_atlas, uv);
   float cutoff = (u_pass == 2 || u_translucent > 0.5) ? 0.01 : (u_pass == 1 ? 0.5 : 0.1);
   if (tex.a < cutoff) discard;
-  fragColor = vec4(tex.rgb * v_tint * u_sun.w, u_pass == 1 ? 1.0 : tex.a);
+  float peak = max(max(v_tint.r, max(v_tint.g, v_tint.b)), 0.16);
+  vec3 fb = min(v_tint / peak, vec3(1.0));
+  vec3 lit = mix(v_tint, fb, u_sun.z) * u_sun.w;
+  fragColor = vec4(tex.rgb * lit, u_pass == 1 ? 1.0 : tex.a);
 }`;
 
 const FLOATS_PER_VERTEX = 12;
@@ -106,9 +118,108 @@ interface RendererBackend {
     cutoutIndexCount: number,
   ): void;
   clearMeshes(): void;
-  render(viewProj: Float32Array, sun: Float32Array, night: boolean): void;
+  render(viewProj: Float32Array, sun: Float32Array, sky: [number, number, number]): void;
   resize(w: number, h: number): void;
   destroy(): void;
+}
+
+export interface LightingResult {
+  sun: [number, number, number, number];
+  sky: [number, number, number];
+}
+
+export function computeLighting(
+  dim: string,
+  night: boolean,
+  fullbrightMode: FullbrightMode = 'auto',
+): LightingResult {
+  const d = normalizeDimSlug(dim);
+  const fullbright =
+    fullbrightMode === 'on'
+      ? 1.0
+      : fullbrightMode === 'off'
+        ? 0.0
+        : d === 'the_end' && !night
+          ? 1.0
+          : 0.0;
+
+  let intensity: number;
+  if (fullbright >= 0.5) {
+    intensity = 1.0;
+  } else if (d === 'the_end') {
+    intensity = night ? 0.82 : 1.0;
+  } else {
+    intensity = night ? 0.32 : 1.0;
+  }
+
+  let sky: [number, number, number];
+  if (d === 'the_end') {
+    sky = fullbright >= 0.5 ? [0.36, 0.28, 0.44] : [0.06, 0.04, 0.09];
+  } else if (d === 'the_nether') {
+    sky = night ? [0.12, 0.03, 0.03] : [0.22, 0.06, 0.05];
+  } else {
+    sky = night ? [0.03, 0.05, 0.1] : [0.38, 0.62, 0.92];
+  }
+
+  return {
+    sun: [0.4, 0.85, fullbright, intensity],
+    sky,
+  };
+}
+
+export function computeCameraVectors(yaw: number, pitch: number): {
+  forward: [number, number, number];
+  right: [number, number, number];
+  flatForward: [number, number];
+} {
+  const cp = Math.cos(pitch);
+  return {
+    forward: [-Math.sin(yaw) * cp, -Math.sin(pitch), -Math.cos(yaw) * cp],
+    right: [Math.cos(yaw), 0, -Math.sin(yaw)],
+    flatForward: [-Math.sin(yaw), -Math.cos(yaw)],
+  };
+}
+
+export function computeCameraPose(
+  controlMode: ControlMode,
+  x: number,
+  y: number,
+  z: number,
+  yaw: number,
+  pitch: number,
+  dist: number,
+): { eye: [number, number, number]; target: [number, number, number] } {
+  const { forward } = computeCameraVectors(yaw, pitch);
+  if (controlMode === 'spectate') {
+    return {
+      eye: [x, y, z],
+      target: [x + forward[0], y + forward[1], z + forward[2]],
+    };
+  }
+  return {
+    eye: [x - forward[0] * dist, y - forward[1] * dist, z - forward[2] * dist],
+    target: [x, y, z],
+  };
+}
+
+export function convertControlModeAnchor(
+  fromMode: ControlMode,
+  toMode: ControlMode,
+  x: number,
+  y: number,
+  z: number,
+  yaw: number,
+  pitch: number,
+  dist: number,
+): [number, number, number] {
+  const wasSpectate = fromMode === 'spectate';
+  const isSpectate = toMode === 'spectate';
+  if (wasSpectate === isSpectate) return [x, y, z];
+  const { forward } = computeCameraVectors(yaw, pitch);
+  if (isSpectate) {
+    return [x - forward[0] * dist, y - forward[1] * dist, z - forward[2] * dist];
+  }
+  return [x + forward[0] * dist, y + forward[1] * dist, z + forward[2] * dist];
 }
 
 export function selectCompatibleWgsl(wgsl?: string): string {
@@ -312,7 +423,7 @@ async function createWebGpuBackend(
           },
         ],
       },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
       multisample: { count: sampleCount },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
     });
@@ -459,7 +570,7 @@ async function createWebGpuBackend(
       meshes.clear();
     },
     resize: resizeTargets,
-    render(viewProj, sun, night) {
+    render(viewProj, sun, sky) {
       if (destroyed || faulted || canvas.width === 0 || canvas.height === 0) return;
       if (canvas.width !== rtWidth || canvas.height !== rtHeight) {
         resizeTargets(canvas.width, canvas.height);
@@ -470,7 +581,7 @@ async function createWebGpuBackend(
       device.queue.writeBuffer(uniformBuf, 0, uniformData);
 
       const swapView = ctx.getCurrentTexture().createView();
-      const clearValue = night ? { r: 0.03, g: 0.05, b: 0.1, a: 1 } : { r: 0.38, g: 0.62, b: 0.92, a: 1 };
+      const clearValue = { r: sky[0], g: sky[1], b: sky[2], a: 1 };
       const colorAttachment = msaaColorTex
         ? {
             view: msaaColorTex.createView(),
@@ -577,11 +688,23 @@ export async function mountBridge3D(opts: {
   pitch?: number;
   night: boolean;
   maxRadius: number;
+  radius?: number;
+  controlMode?: ControlMode;
+  fullbright?: FullbrightMode;
   onCanvasReplaced?: (next: HTMLCanvasElement) => void;
   onPositionChange: (x: number, y: number, z: number, yaw?: number, pitch?: number) => void;
   onError: (msg: string) => void;
 }): Promise<{
-  setState: (s: { dim: string; x: number; y: number; z: number; night: boolean }) => void;
+  setState: (s: {
+    dim: string;
+    x: number;
+    y: number;
+    z: number;
+    night: boolean;
+    radius?: number;
+    controlMode?: ControlMode;
+    fullbright?: FullbrightMode;
+  }) => void;
   destroy: () => void;
 }> {
   const revQuery = opts.assetsRev ? `?rev=${encodeURIComponent(opts.assetsRev)}` : '';
@@ -663,6 +786,8 @@ export async function mountBridge3D(opts: {
 
   let dim = opts.dim;
   let night = opts.night;
+  let controlMode: ControlMode = opts.controlMode ?? 'orbit';
+  let fullbright: FullbrightMode = opts.fullbright ?? 'auto';
   let targetX = opts.x;
   let targetY = opts.y;
   let targetZ = opts.z;
@@ -678,7 +803,9 @@ export async function mountBridge3D(opts: {
   const keys = new Set<string>();
   const padActions = new Set<string>();
 
-  const reqRadius = clamp3dRadius(opts.maxRadius);
+  const maxAllowed = Number.isFinite(opts.maxRadius) ? Math.max(1, Math.trunc(opts.maxRadius)) : 2;
+  let reqRadius =
+    opts.radius !== undefined ? clamp3dSettingRadius(opts.radius, maxAllowed) : clamp3dRadius(maxAllowed);
 
   const clearAreaState = () => {
     if (areaTimer !== null) {
@@ -701,7 +828,7 @@ export async function mountBridge3D(opts: {
   const requestArea = (immediate = false) => {
     const cx = Math.floor(targetX / 16);
     const cz = Math.floor(targetZ / 16);
-    const areaKey = `${dim}:${cx}:${cz}`;
+    const areaKey = `${dim}:${cx}:${cz}:${reqRadius}`;
     if (areaKey === lastAreaKey || areaKey === pendingAreaKey) return;
 
     if (immediate) {
@@ -724,7 +851,7 @@ export async function mountBridge3D(opts: {
       if (destroyed || reqEpoch !== epoch) return;
       const curCx = Math.floor(targetX / 16);
       const curCz = Math.floor(targetZ / 16);
-      const curKey = `${dim}:${curCx}:${curCz}`;
+      const curKey = `${dim}:${curCx}:${curCz}:${reqRadius}`;
       if (curKey === lastAreaKey || curKey === pendingAreaKey) return;
       dispatchAreaMesh(curKey, reqEpoch, curCx, curCz);
     }, 180);
@@ -739,15 +866,20 @@ export async function mountBridge3D(opts: {
     prev.y = e.clientY;
 
     if (pointers.size === 1) {
-      if (e.pointerType === 'mouse' && prev.button !== 0) {
+      if (controlMode === 'spectate') {
+        yaw -= dx * 0.005;
+        pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.005));
+        opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
+      } else if (e.pointerType === 'mouse' && prev.button !== 0) {
         const speed = dist * 0.002;
         targetX -= (Math.cos(yaw) * dx + Math.sin(yaw) * dy) * speed;
         targetZ -= (-Math.sin(yaw) * dx + Math.cos(yaw) * dy) * speed;
         opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
         requestArea();
       } else {
-        yaw -= dx * 0.006;
-        pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.006));
+        const sign = controlMode === 'invert' ? -1 : 1;
+        yaw -= dx * 0.006 * sign;
+        pitch = Math.max(-1.45, Math.min(1.45, pitch + dy * 0.006 * sign));
         opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
       }
       markDirty();
@@ -759,11 +891,24 @@ export async function mountBridge3D(opts: {
       const midDx = curMidX - prevMidX;
       const midDy = curMidY - prevMidY;
 
-      const speed = dist * 0.002;
-      targetX -= (Math.cos(yaw) * midDx + Math.sin(yaw) * midDy) * speed;
-      targetZ -= (-Math.sin(yaw) * midDx + Math.cos(yaw) * midDy) * speed;
-      if (prevPinchDist > 0 && curDist > 0) {
-        dist = Math.max(4, Math.min(220, dist * (prevPinchDist / curDist)));
+      if (controlMode === 'spectate') {
+        const { forward, right, flatForward } = computeCameraVectors(yaw, pitch);
+        const speed = 0.15;
+        targetX += (-right[0] * midDx + flatForward[0] * midDy) * speed;
+        targetZ += (-right[2] * midDx + flatForward[1] * midDy) * speed;
+        if (prevPinchDist > 0 && curDist > 0) {
+          const dolly = (curDist - prevPinchDist) * 0.25;
+          targetX += forward[0] * dolly;
+          targetY += forward[1] * dolly;
+          targetZ += forward[2] * dolly;
+        }
+      } else {
+        const speed = dist * 0.002;
+        targetX -= (Math.cos(yaw) * midDx + Math.sin(yaw) * midDy) * speed;
+        targetZ -= (-Math.sin(yaw) * midDx + Math.cos(yaw) * midDy) * speed;
+        if (prevPinchDist > 0 && curDist > 0) {
+          dist = Math.max(4, Math.min(220, dist * (prevPinchDist / curDist)));
+        }
       }
       prevMidX = curMidX;
       prevMidY = curMidY;
@@ -780,7 +925,17 @@ export async function mountBridge3D(opts: {
   };
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    dist = Math.max(4, Math.min(220, dist * (1 + e.deltaY * 0.001)));
+    if (controlMode === 'spectate') {
+      const { forward } = computeCameraVectors(yaw, pitch);
+      const step = -e.deltaY * 0.05;
+      targetX += forward[0] * step;
+      targetY += forward[1] * step;
+      targetZ += forward[2] * step;
+      opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
+      requestArea();
+    } else {
+      dist = Math.max(4, Math.min(220, dist * (1 + e.deltaY * 0.001)));
+    }
     markDirty();
   };
   const onCtx = (e: MouseEvent) => e.preventDefault();
@@ -947,18 +1102,55 @@ export async function mountBridge3D(opts: {
     const flySpeed = 28 * dt;
     let moved = false;
     let zoomed = false;
-    const fx = -Math.sin(yaw);
-    const fz = -Math.cos(yaw);
-    const rx = Math.cos(yaw);
-    const rz = -Math.sin(yaw);
-    if (keys.has('KeyW') || padActions.has('fwd')) { targetX += fx * flySpeed; targetZ += fz * flySpeed; moved = true; }
-    if (keys.has('KeyS') || padActions.has('back')) { targetX -= fx * flySpeed; targetZ -= fz * flySpeed; moved = true; }
-    if (keys.has('KeyD') || padActions.has('right')) { targetX += rx * flySpeed; targetZ += rz * flySpeed; moved = true; }
-    if (keys.has('KeyA') || padActions.has('left')) { targetX -= rx * flySpeed; targetZ -= rz * flySpeed; moved = true; }
+    const { forward, right, flatForward } = computeCameraVectors(yaw, pitch);
+    const fwd: readonly [number, number, number] =
+      controlMode === 'spectate' ? forward : [flatForward[0], 0, flatForward[1]];
+    if (keys.has('KeyW') || padActions.has('fwd')) {
+      targetX += fwd[0] * flySpeed;
+      targetY += fwd[1] * flySpeed;
+      targetZ += fwd[2] * flySpeed;
+      moved = true;
+    }
+    if (keys.has('KeyS') || padActions.has('back')) {
+      targetX -= fwd[0] * flySpeed;
+      targetY -= fwd[1] * flySpeed;
+      targetZ -= fwd[2] * flySpeed;
+      moved = true;
+    }
+    if (keys.has('KeyD') || padActions.has('right')) {
+      targetX += right[0] * flySpeed;
+      targetZ += right[2] * flySpeed;
+      moved = true;
+    }
+    if (keys.has('KeyA') || padActions.has('left')) {
+      targetX -= right[0] * flySpeed;
+      targetZ -= right[2] * flySpeed;
+      moved = true;
+    }
     if (keys.has('Space') || padActions.has('up')) { targetY += flySpeed; moved = true; }
-    if (keys.has('ShiftLeft') || padActions.has('down')) { targetY -= flySpeed; moved = true; }
-    if (padActions.has('zoom-in')) { dist = Math.max(4, dist * Math.exp(-1.5 * dt)); zoomed = true; }
-    if (padActions.has('zoom-out')) { dist = Math.min(220, dist * Math.exp(1.5 * dt)); zoomed = true; }
+    if (keys.has('ShiftLeft') || keys.has('ShiftRight') || padActions.has('down')) { targetY -= flySpeed; moved = true; }
+    if (padActions.has('zoom-in')) {
+      if (controlMode === 'spectate') {
+        targetX += forward[0] * flySpeed;
+        targetY += forward[1] * flySpeed;
+        targetZ += forward[2] * flySpeed;
+        moved = true;
+      } else {
+        dist = Math.max(4, dist * Math.exp(-1.5 * dt));
+        zoomed = true;
+      }
+    }
+    if (padActions.has('zoom-out')) {
+      if (controlMode === 'spectate') {
+        targetX -= forward[0] * flySpeed;
+        targetY -= forward[1] * flySpeed;
+        targetZ -= forward[2] * flySpeed;
+        moved = true;
+      } else {
+        dist = Math.min(220, dist * Math.exp(1.5 * dt));
+        zoomed = true;
+      }
+    }
 
     if (moved) {
       opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
@@ -970,19 +1162,15 @@ export async function mountBridge3D(opts: {
 
     if (needsRender && backend) {
       needsRender = false;
-      const eye: [number, number, number] = [
-        targetX + Math.sin(yaw) * Math.cos(pitch) * dist,
-        targetY + Math.sin(pitch) * dist,
-        targetZ + Math.cos(yaw) * Math.cos(pitch) * dist,
-      ];
+      const pose = computeCameraPose(controlMode, targetX, targetY, targetZ, yaw, pitch, dist);
       const vp = lookAtViewProj(
-        eye,
-        [targetX, targetY, targetZ],
+        pose.eye,
+        pose.target,
         activeCanvas.width / Math.max(1, activeCanvas.height),
         backend.kind === 'webgpu',
       );
-      const sun = new Float32Array([0.4, 0.85, 0.35, night ? 0.32 : 1.0]);
-      backend.render(vp, sun, night);
+      const lighting = computeLighting(dim, night, fullbright);
+      backend.render(vp, new Float32Array(lighting.sun), lighting.sky);
     }
   };
   requestArea(true);
@@ -990,17 +1178,50 @@ export async function mountBridge3D(opts: {
 
   return {
     setState(s) {
+      const nextControlMode = s.controlMode ?? controlMode;
+      const modeChanged = nextControlMode !== controlMode;
+      const nextRadius =
+        s.radius !== undefined ? clamp3dSettingRadius(s.radius, maxAllowed) : reqRadius;
       const dimChanged = s.dim !== dim;
+      const radiusChanged = nextRadius !== reqRadius;
       dim = s.dim;
-      targetX = s.x;
-      targetY = s.y;
-      targetZ = s.z;
       night = s.night;
+      reqRadius = nextRadius;
+      if (s.fullbright) fullbright = s.fullbright;
+
+      if (modeChanged) {
+        const prevMode = controlMode;
+        controlMode = nextControlMode;
+        const [nx, ny, nz] = convertControlModeAnchor(
+          prevMode,
+          nextControlMode,
+          s.x,
+          s.y,
+          s.z,
+          yaw,
+          pitch,
+          dist,
+        );
+        targetX = nx;
+        targetY = ny;
+        targetZ = nz;
+        if (nx !== s.x || ny !== s.y || nz !== s.z) {
+          opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
+        }
+      } else {
+        targetX = s.x;
+        targetY = s.y;
+        targetZ = s.z;
+      }
+
       if (dimChanged) {
         epoch++;
         lastMeshData = null;
         clearAreaState();
         backend?.clearMeshes();
+      } else if (radiusChanged) {
+        epoch++;
+        clearAreaState();
       }
       markDirty();
       requestArea(true);
@@ -1118,14 +1339,14 @@ function createWebGl2BackendWithDraw(
     resize(w, h) {
       gl.viewport(0, 0, w, h);
     },
-    render(viewProj, sun, night) {
+    render(viewProj, sun, sky) {
       if (canvas.width === 0 || canvas.height === 0) return;
       if (canvas.width !== vpW || canvas.height !== vpH) {
         vpW = canvas.width;
         vpH = canvas.height;
         gl.viewport(0, 0, vpW, vpH);
       }
-      gl.clearColor(night ? 0.03 : 0.38, night ? 0.05 : 0.62, night ? 0.1 : 0.92, 1);
+      gl.clearColor(sky[0], sky[1], sky[2], 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
@@ -1154,7 +1375,7 @@ function createWebGl2BackendWithDraw(
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.CULL_FACE);
       if (uPass) gl.uniform1i(uPass, 2);
       if (uTranslucent) gl.uniform1f(uTranslucent, 1);
       for (const m of meshes.values()) {

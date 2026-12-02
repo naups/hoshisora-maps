@@ -764,9 +764,11 @@ fn build_model_and_lut(
     let mut pass = RenderPass::Opaque;
     let mut cuboids = Vec::with_capacity(resolved.cuboids.len());
     let mut is_full_cube = false;
+    let mut base_cube_opaque = false;
 
     for rc in &resolved.cuboids {
         let mut faces: [Option<FaceUv>; 6] = [None; 6];
+        let mut cuboid_pass = RenderPass::Opaque;
         for (i, rface_opt) in rc.faces.iter().enumerate() {
             let Some(rf) = rface_opt else {
                 continue;
@@ -775,7 +777,13 @@ fn build_model_and_lut(
             let Some(slot) = tex_to_slot.get(&norm_tex) else {
                 continue;
             };
-            pass = merge_render_pass(pass, slot.pass);
+            let face_pass = if rf.force_translucent {
+                RenderPass::Translucent
+            } else {
+                slot.pass
+            };
+            pass = merge_render_pass(pass, face_pass);
+            cuboid_pass = merge_render_pass(cuboid_pass, face_pass);
 
             let (tu0, tv0, tu1, tv1) = slot_uv_bounds(slot.slot_idx, grid);
             let tw = tu1 - tu0;
@@ -796,6 +804,9 @@ fn build_model_and_lut(
             && faces.iter().all(Option::is_some)
         {
             is_full_cube = true;
+            if cuboid_pass == RenderPass::Opaque {
+                base_cube_opaque = true;
+            }
         }
 
         cuboids.push(ModelCuboid {
@@ -808,11 +819,21 @@ fn build_model_and_lut(
         });
     }
 
-    if is_water_fluid {
-        pass = RenderPass::Translucent;
-    }
     let non_opaque_name = base_id.starts_with("minecraft:") && is_non_opaque_vanilla(base_path);
-    let is_opaque = if is_water_fluid {
+    let is_ice_translucent =
+        base_id.starts_with("minecraft:") && matches!(base_path, "ice" | "frosted_ice");
+
+    if is_water_fluid || is_ice_translucent {
+        pass = RenderPass::Translucent;
+    } else if base_cube_opaque
+        && pass == RenderPass::Cutout
+        && !non_opaque_name
+        && manifest_entry.is_none_or(|m| m.opaque)
+    {
+        pass = RenderPass::Opaque;
+    }
+
+    let is_opaque = if is_water_fluid || is_ice_translucent {
         false
     } else {
         manifest_entry.map_or_else(
@@ -1300,6 +1321,115 @@ mod tests {
         let kelp_id = registry.resolve_or_fallback("minecraft:kelp[age=3]");
         assert_ne!(kelp_id, AIR_MODEL_ID);
         assert_ne!(kelp_id, registry.fallback_model_id);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn grass_block_stays_opaque_and_ice_and_force_translucent_are_translucent() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_grass_ice_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vanilla_dir = tmp_dir.join("vanilla");
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/models/block")).unwrap();
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/textures/block")).unwrap();
+
+        let opaque_png = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([100, 150, 80, 255])));
+        let mut cutout_img = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        cutout_img.put_pixel(0, 0, Rgba([90, 180, 60, 255]));
+        let cutout_png = encode_rgba_png(&cutout_img);
+
+        for tex in ["dirt", "grass_block_top", "grass_block_side", "ice", "frosted_ice_0"] {
+            std::fs::write(
+                vanilla_dir.join(format!("assets/minecraft/textures/block/{tex}.png")),
+                &opaque_png,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/textures/block/grass_block_side_overlay.png"),
+            &cutout_png,
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/textures/block/glass.png"),
+            &cutout_png,
+        )
+        .unwrap();
+
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/blockstates/grass_block.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/grass_block"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/models/block/grass_block.json"),
+            br##"{
+                "textures":{
+                    "bottom":"block/dirt","top":"block/grass_block_top",
+                    "side":"block/grass_block_side","overlay":"block/grass_block_side_overlay"
+                },
+                "elements":[
+                    {"from":[0,0,0],"to":[16,16,16],"faces":{
+                        "down":{"texture":"#bottom","cullface":"down"},
+                        "up":{"texture":"#top","cullface":"up","tintindex":0},
+                        "north":{"texture":"#side","cullface":"north"},
+                        "south":{"texture":"#side","cullface":"south"},
+                        "west":{"texture":"#side","cullface":"west"},
+                        "east":{"texture":"#side","cullface":"east"}
+                    }},
+                    {"from":[0,0,0],"to":[16,16,16],"faces":{
+                        "north":{"texture":"#overlay","cullface":"north","tintindex":0},
+                        "south":{"texture":"#overlay","cullface":"south","tintindex":0},
+                        "west":{"texture":"#overlay","cullface":"west","tintindex":0},
+                        "east":{"texture":"#overlay","cullface":"east","tintindex":0}
+                    }}
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        for (bs, model) in [
+            ("ice", br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/ice"}}"#.as_slice()),
+            ("frosted_ice", br#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/frosted_ice_0"}}"#.as_slice()),
+            ("glass", br#"{"parent":"minecraft:block/cube_all","textures":{"all":{"force_translucent":true,"sprite":"minecraft:block/glass"}}}"#.as_slice()),
+        ] {
+            std::fs::write(
+                vanilla_dir.join(format!("assets/minecraft/blockstates/{bs}.json")),
+                format!(r#"{{"variants":{{"":{{"model":"minecraft:block/{bs}"}}}}}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                vanilla_dir.join(format!("assets/minecraft/models/block/{bs}.json")),
+                model,
+            )
+            .unwrap();
+        }
+
+        let registry = AssetRegistry::build(Some(&vanilla_dir), None, None).unwrap();
+
+        let grass_id = registry.lookup_id("minecraft:grass_block");
+        let grass_model = registry.models().models.iter().find(|m| m.id == grass_id).unwrap();
+        assert_eq!(grass_model.pass, RenderPass::Opaque);
+        assert!(grass_model.is_full_cube);
+        assert!(grass_model.opaque);
+        assert!(registry.lut_by_id(grass_id).is_opaque);
+
+        for translucent_key in ["minecraft:ice", "minecraft:frosted_ice", "minecraft:glass"] {
+            let id = registry.lookup_id(translucent_key);
+            let m = registry.models().models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(m.pass, RenderPass::Translucent, "{translucent_key}");
+            assert!(!m.opaque, "{translucent_key}");
+            let lut = registry.lut_by_id(id);
+            assert!(!lut.is_opaque, "{translucent_key}");
+            assert!(lut.is_translucent, "{translucent_key}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -12,6 +12,7 @@ const DEFAULT_FOLIAGE_RGB: [u8; 3] = [0x77, 0xAB, 0x2F];
 const DEFAULT_DRY_FOLIAGE_RGB: [u8; 3] = [0xA3, 0x93, 0x6B];
 const DEFAULT_WATER_RGB: [u8; 3] = [0x3F, 0x76, 0xE4];
 const WHITE_RGB: [u8; 3] = [255, 255, 255];
+const OVERLAY_NUDGE: f32 = 0.0015;
 
 struct FaceSpec {
     normal: [i32; 3],
@@ -508,10 +509,9 @@ fn mesh_section_greedy(
                     let nz = wz + spec.normal[2];
                     let neighbor_id = hood.model_id(nx, ny, nz);
 
-                    if models.is_opaque_occluder(neighbor_id) {
-                        continue;
-                    }
-                    if model.pass == RenderPass::Translucent && neighbor_id == model_id {
+                    if models.is_opaque_occluder(neighbor_id)
+                        || is_translucent_culled(models, model, face_idx, neighbor_id)
+                    {
                         continue;
                     }
 
@@ -624,20 +624,32 @@ fn mesh_section_custom(
                 let wx = wx_sec + lx as i32;
                 let wy = wy_sec + ly as i32;
                 let wz = wz_sec + lz as i32;
+                let primary_unit_idx = if model.is_full_cube {
+                    find_unit_cube_index(model)
+                } else {
+                    None
+                };
 
-                for cuboid in &model.cuboids {
-                    if model.is_full_cube && is_unit_cube(cuboid) {
+                for (cuboid_idx, cuboid) in model.cuboids.iter().enumerate() {
+                    if primary_unit_idx == Some(cuboid_idx) {
                         continue;
                     }
+                    let is_unit_overlay = model.is_full_cube && is_unit_cube(cuboid);
+                    let cuboid_pass = if is_unit_overlay && model.pass == RenderPass::Opaque {
+                        RenderPass::Cutout
+                    } else {
+                        model.pass
+                    };
                     emit_custom_cuboid(
                         models,
                         hood,
                         sec,
                         model,
                         cuboid,
+                        is_unit_overlay,
                         [wx, wy, wz],
                         [lx, ly, lz],
-                        buckets.for_pass_mut(model.pass),
+                        buckets.for_pass_mut(cuboid_pass),
                     );
                 }
             }
@@ -652,6 +664,7 @@ fn emit_custom_cuboid(
     sec: &FilteredSection,
     model: &BlockModelDef,
     cuboid: &ModelCuboid,
+    is_unit_overlay: bool,
     world: [i32; 3],
     local: [usize; 3],
     out: &mut MeshBuffers,
@@ -689,14 +702,15 @@ fn emit_custom_cuboid(
                 continue;
             }
         }
-        // Cull interior faces between adjacent custom water cuboids (e.g. 0.875-height water columns).
-        if !has_rot && model.pass == RenderPass::Translucent && model.tint == TintKind::Water {
+        if is_unit_overlay || (!has_rot && model.pass == RenderPass::Translucent) {
             let nbr_id = hood.model_id(
                 wx + spec.normal[0],
                 wy + spec.normal[1],
                 wz + spec.normal[2],
             );
-            if nbr_id == model.id {
+            if (is_unit_overlay && models.is_opaque_occluder(nbr_id))
+                || (!has_rot && is_translucent_culled(models, model, face_idx, nbr_id))
+            {
                 continue;
             }
         }
@@ -745,13 +759,14 @@ fn emit_custom_cuboid(
             [lx, ly, lz],
         );
 
+        let nudge = if is_unit_overlay { OVERLAY_NUDGE } else { 0.0 };
         for p in &mut positions {
             if has_rot {
                 *p = rotate_point(*p, cuboid.rot_origin, cuboid.rot_axis, sin_a, cos_a);
             }
-            p[0] += wx as f32;
-            p[1] += wy as f32;
-            p[2] += wz as f32;
+            p[0] += wx as f32 + spec.normal[0] as f32 * nudge;
+            p[1] += wy as f32 + spec.normal[1] as f32 * nudge;
+            p[2] += wz as f32 + spec.normal[2] as f32 * nudge;
         }
 
         let tints = corner_tints(biome_rgb, shade, ao, [sky; 4], [block; 4]);
@@ -957,7 +972,7 @@ fn resolve_biome_rgb(
     };
 
     match tint {
-        TintKind::None => sample_cell().unwrap_or(WHITE_RGB),
+        TintKind::None => WHITE_RGB,
         TintKind::Constant(rgb) => [
             ((rgb >> 16) & 0xFF) as u8,
             ((rgb >> 8) & 0xFF) as u8,
@@ -994,6 +1009,32 @@ fn resolve_biome_rgb(
 #[inline]
 fn is_water_model(models: &ModelTable<'_>, id: u16) -> bool {
     models.get(id).is_some_and(|m| m.tint == TintKind::Water)
+}
+
+#[inline]
+fn is_translucent_culled(
+    models: &ModelTable<'_>,
+    model: &BlockModelDef,
+    face_idx: usize,
+    neighbor_id: u16,
+) -> bool {
+    if model.pass != RenderPass::Translucent {
+        return false;
+    }
+    if neighbor_id == model.id {
+        return true;
+    }
+    let Some(nbr) = models.get(neighbor_id) else {
+        return false;
+    };
+    if model.tint == TintKind::Water {
+        return nbr.pass == RenderPass::Translucent
+            && (nbr.tint == TintKind::Water || nbr.is_full_cube);
+    }
+    if model.is_full_cube && face_idx != 1 {
+        return nbr.pass == RenderPass::Translucent && nbr.tint == TintKind::Water;
+    }
+    false
 }
 
 fn water_column_depth(
@@ -1062,8 +1103,17 @@ fn resolve_face_rgb(
 }
 
 #[inline]
+fn find_unit_cube_index(model: &BlockModelDef) -> Option<usize> {
+    model
+        .cuboids
+        .iter()
+        .position(|c| is_unit_cube(c) && c.faces.iter().all(Option::is_some))
+        .or_else(|| model.cuboids.iter().position(is_unit_cube))
+}
+
+#[inline]
 fn find_unit_cube(model: &BlockModelDef) -> Option<&ModelCuboid> {
-    model.cuboids.iter().find(|c| is_unit_cube(c))
+    find_unit_cube_index(model).and_then(|idx| model.cuboids.get(idx))
 }
 
 #[inline]
@@ -1759,5 +1809,262 @@ mod tests {
         let cold = modulate_water_depth_rgb([0x39, 0x5B, 0xC8], 6);
         assert_ne!(warm, cold);
         assert!(warm[1] > cold[1]);
+    }
+
+    #[test]
+    fn tint_kind_none_returns_white_rgb_even_with_biome_tints() {
+        let mut sec = empty_section(0);
+        sec.biome_tints = vec![0x33AA44; 64];
+        assert_eq!(resolve_biome_rgb(TintKind::None, &sec, 4, 0, 4), WHITE_RGB);
+
+        let mut model = unit_cube_model(2, RenderPass::Opaque, true, TintKind::None);
+        for face in model.cuboids[0].faces.iter_mut().flatten() {
+            face.tint = true;
+        }
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![model],
+        };
+        set_block(&mut sec, 4, 0, 4, 2);
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.indices.len(), 36);
+        let top_v = (0..mesh.vertices.len() / FLOATS_PER_VERTEX)
+            .map(|i| &mesh.vertices[i * FLOATS_PER_VERTEX..(i + 1) * FLOATS_PER_VERTEX])
+            .find(|v| (v[1] - 1.0).abs() < 1e-4)
+            .expect("top vertex missing");
+        assert!((top_v[9] - top_v[10]).abs() < 1e-5 && (top_v[10] - top_v[11]).abs() < 1e-5);
+        assert!((top_v[9] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn secondary_unit_overlay_cuboid_emits_to_cutout_nudged_and_culls_opaque() {
+        let grass_id = 3u16;
+        let base_cuboid = ModelCuboid {
+            from: [0.0, 0.0, 0.0],
+            to: [1.0, 1.0, 1.0],
+            faces: std::array::from_fn(|idx| {
+                Some(FaceUv {
+                    u0: 0.0,
+                    v0: 0.0,
+                    u1: 0.25,
+                    v1: 0.25,
+                    tint: idx == 1,
+                    cull_face: idx as u8,
+                })
+            }),
+            rot_axis: 0,
+            rot_angle: 0.0,
+            rot_origin: [0.5, 0.5, 0.5],
+        };
+        let overlay_cuboid = ModelCuboid {
+            from: [0.0, 0.0, 0.0],
+            to: [1.0, 1.0, 1.0],
+            faces: std::array::from_fn(|idx| {
+                (idx >= 2).then_some(FaceUv {
+                    u0: 0.25,
+                    v0: 0.0,
+                    u1: 0.5,
+                    v1: 0.25,
+                    tint: true,
+                    cull_face: 255,
+                })
+            }),
+            rot_axis: 0,
+            rot_angle: 0.0,
+            rot_origin: [0.5, 0.5, 0.5],
+        };
+        // Put overlay before base to verify find_unit_cube_index selects the 6-face primary cube.
+        let grass_model = BlockModelDef {
+            id: grass_id,
+            pass: RenderPass::Opaque,
+            is_full_cube: true,
+            opaque: true,
+            light_emission: 0,
+            tint: TintKind::Grass,
+            cuboids: vec![overlay_cuboid, base_cuboid],
+        };
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![grass_model],
+        };
+
+        let mut sec = empty_section(0);
+        sec.biome_tints = vec![0x64C832; 64]; // R=100, G=200, B=50
+        set_block(&mut sec, 4, 0, 4, grass_id);
+        set_block(&mut sec, 5, 0, 4, HIDDEN_SOLID_MODEL_ID);
+
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.opaque_index_count, 30);
+        assert_eq!(mesh.cutout_index_count, 18);
+        assert_eq!(mesh.indices.len(), 48);
+
+        let quad_stride = 4 * FLOATS_PER_VERTEX;
+        let mut saw_neg_z = false;
+        let mut saw_pos_z = false;
+        let mut saw_neg_x = false;
+        for q in 5..(mesh.vertices.len() / quad_stride) {
+            let base = q * quad_stride;
+            let v0 = &mesh.vertices[base..base + FLOATS_PER_VERTEX];
+            assert!(v0[10] > v0[9] && v0[9] > v0[11]);
+            if (v0[2] - (4.0 - OVERLAY_NUDGE)).abs() < 1e-5 {
+                saw_neg_z = true;
+            } else if (v0[2] - (5.0 + OVERLAY_NUDGE)).abs() < 1e-5 {
+                saw_pos_z = true;
+            } else if (v0[0] - (4.0 - OVERLAY_NUDGE)).abs() < 1e-5 {
+                saw_neg_x = true;
+            }
+        }
+        assert!(saw_neg_z && saw_pos_z && saw_neg_x);
+    }
+
+    #[test]
+    fn translucent_culling_omits_ice_water_interior_and_bottom_faces() {
+        let ice_id = 2u16;
+        let water_id = 3u16;
+        let flowing_water_id = 4u16;
+
+        let mut water_model = unit_cube_model(water_id, RenderPass::Translucent, false, TintKind::Water);
+        water_model.is_full_cube = false;
+        water_model.cuboids[0].to = [1.0, 0.875, 1.0];
+        for face in water_model.cuboids[0].faces.iter_mut().flatten() {
+            face.tint = true;
+            face.cull_face = 255;
+        }
+        let mut flowing_model = water_model.clone();
+        flowing_model.id = flowing_water_id;
+
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                unit_cube_model(ice_id, RenderPass::Translucent, false, TintKind::None),
+                water_model,
+                flowing_model,
+            ],
+        };
+
+        let mut sec = empty_section(0);
+        // 1) Ice (y=5) over water (y=4) across x=4..=5, z=4.
+        set_block(&mut sec, 4, 4, 4, water_id);
+        set_block(&mut sec, 5, 4, 4, water_id);
+        set_block(&mut sec, 4, 5, 4, ice_id);
+        set_block(&mut sec, 5, 5, 4, ice_id);
+
+        // 2) Ice beside water horizontally at z=8.
+        set_block(&mut sec, 8, 4, 8, ice_id);
+        set_block(&mut sec, 9, 4, 8, water_id);
+
+        // 3) Underwater ice beneath water at (12,4,12).
+        set_block(&mut sec, 12, 4, 12, ice_id);
+        set_block(&mut sec, 12, 5, 12, water_id);
+
+        // 4) Distinct water models side-by-side at z=12.
+        set_block(&mut sec, 2, 8, 12, water_id);
+        set_block(&mut sec, 3, 8, 12, flowing_water_id);
+
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+
+        let quad_stride = 4 * FLOATS_PER_VERTEX;
+        let quads: Vec<[[f32; 3]; 4]> = (0..mesh.vertices.len() / quad_stride)
+            .map(|q| {
+                std::array::from_fn(|k| {
+                    let v = &mesh.vertices[(q * 4 + k) * FLOATS_PER_VERTEX..];
+                    [v[0], v[1], v[2]]
+                })
+            })
+            .collect();
+        let count_quads = |pred: fn(&[[f32; 3]; 4]) -> bool| -> usize {
+            quads.iter().filter(|q| pred(q)).count()
+        };
+
+        // (1) Ice over water: 0 water top faces (y=4.875), 0 ice bottom faces (y=5.0),
+        //     0 interior seam faces (x=5.0), and 1 merged ice top quad (y=6.0).
+        assert_eq!(
+            count_quads(|q| {
+                q.iter().all(|p| {
+                    (p[1] - 4.875).abs() < 1e-4
+                        && (3.9..=6.1).contains(&p[0])
+                        && (3.9..=5.1).contains(&p[2])
+                })
+            }),
+            0
+        );
+        assert_eq!(
+            count_quads(|q| {
+                q.iter().all(|p| {
+                    (p[1] - 5.0).abs() < 1e-4
+                        && (3.9..=6.1).contains(&p[0])
+                        && (3.9..=5.1).contains(&p[2])
+                })
+            }),
+            0
+        );
+        assert_eq!(
+            count_quads(|q| {
+                q.iter()
+                    .all(|p| (p[0] - 5.0).abs() < 1e-4 && (3.9..=5.1).contains(&p[2]))
+            }),
+            0
+        );
+        assert_eq!(
+            count_quads(|q| {
+                q.iter().all(|p| {
+                    (p[1] - 6.0).abs() < 1e-4
+                        && (3.9..=6.1).contains(&p[0])
+                        && (3.9..=5.1).contains(&p[2])
+                })
+            }),
+            1
+        );
+
+        // (2) Ice beside water: 0 faces at shared x=9.0 boundary.
+        assert_eq!(
+            count_quads(|q| {
+                q.iter()
+                    .all(|p| (p[0] - 9.0).abs() < 1e-4 && (7.9..=9.1).contains(&p[2]))
+            }),
+            0
+        );
+
+        // (3) Underwater ice: water -Y culled, ice +Y (y=5.0) emitted once.
+        assert_eq!(
+            count_quads(|q| {
+                q.iter().all(|p| {
+                    (p[1] - 5.0).abs() < 1e-4
+                        && (11.9..=13.1).contains(&p[0])
+                        && (11.9..=13.1).contains(&p[2])
+                })
+            }),
+            1
+        );
+
+        // (4) Water vs flowing_water: 0 faces at shared x=3.0 boundary.
+        assert_eq!(
+            count_quads(|q| {
+                q.iter()
+                    .all(|p| (p[0] - 3.0).abs() < 1e-4 && (11.9..=13.1).contains(&p[2]))
+            }),
+            0
+        );
     }
 }

@@ -117,6 +117,7 @@ mod tests {
         assert!(wgsl.contains("vec4<f32>"));
         assert!(wgsl.contains("fract("));
         assert!(wgsl.contains("textureDimensions("));
+        assert!(wgsl.contains("u.sun.z"));
 
         let vert = glsl_vertex_shader();
         assert!(vert.contains("#version 300 es"));
@@ -138,6 +139,7 @@ mod tests {
         assert!(frag.contains("out vec4 fragColor"));
         assert!(frag.contains("fract("));
         assert!(frag.contains("textureSize("));
+        assert!(frag.contains("u_sun.z"));
     }
 
     #[test]

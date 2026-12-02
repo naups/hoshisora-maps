@@ -43,9 +43,17 @@ fn tiled_atlas_uv(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec2<f32> {
 }
 
 fn shade_color(tex: vec4<f32>, tint: vec3<f32>) -> vec4<f32> {
-    let day_factor = clamp((u.sun.w - 0.32) / 0.68, 0.0, 1.0);
+    let fullbright = u.sun.z > 0.5;
+    let ambient = select(u.sun.w, max(u.sun.w, 1.0), fullbright);
+    let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
     let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
-    return vec4<f32>(tex.rgb * tint * u.sun.w * moon_tint, tex.a);
+    var lit_tint = tint;
+    if (fullbright) {
+        let peak = max(tint.r, max(tint.g, tint.b));
+        let boost = clamp(0.8 / max(peak, 0.001), 1.0, 5.0);
+        lit_tint = min(tint * boost, vec3<f32>(1.0));
+    }
+    return vec4<f32>(tex.rgb * lit_tint * ambient * moon_tint, tex.a);
 }
 
 @fragment
@@ -112,8 +120,16 @@ void main() {
     if (tex.a < cutoff) {
         discard;
     }
-    float day_factor = clamp((u_sun.w - 0.32) / 0.68, 0.0, 1.0);
+    bool fullbright = u_sun.z > 0.5;
+    float ambient = fullbright ? max(u_sun.w, 1.0) : u_sun.w;
+    float day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
     vec3 moon_tint = mix(vec3(0.78, 0.85, 1.08), vec3(1.0), day_factor);
-    fragColor = vec4(tex.rgb * v_tint * u_sun.w * moon_tint, tex.a);
+    vec3 lit_tint = v_tint;
+    if (fullbright) {
+        float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
+        float boost = clamp(0.8 / max(peak, 0.001), 1.0, 5.0);
+        lit_tint = min(v_tint * boost, vec3(1.0));
+    }
+    fragColor = vec4(tex.rgb * lit_tint * ambient * moon_tint, tex.a);
 }
 "#;

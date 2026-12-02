@@ -4,20 +4,41 @@ import { initTools } from './tools';
 import type {
   BrowserPlayer,
   CameraState,
+  ControlMode,
   DimensionMeta,
+  FullbrightMode,
   LayerId,
   MapMetaResponse,
   PublicMarker,
+  Settings3D,
   ViewMode,
 } from './types';
-import { formatHash, getBasePath, normalizeDimSlug, parseHash, parseSavedView } from './types';
+import {
+  clamp3dSettingRadius,
+  formatHash,
+  getBasePath,
+  normalizeDimSlug,
+  parse3dSettings,
+  parseHash,
+  parseSavedView,
+} from './types';
 
 interface Bridge3DController {
-  setState(opts: { dim: string; x: number; y: number; z: number; night: boolean }): void;
+  setState(opts: {
+    dim: string;
+    x: number;
+    y: number;
+    z: number;
+    night: boolean;
+    radius?: number;
+    controlMode?: ControlMode;
+    fullbright?: FullbrightMode;
+  }): void;
   destroy(): void;
 }
 
 const VIEW_STORAGE_KEY = 'hoshisora-maps:view:v1';
+const SETTINGS_3D_KEY = 'hoshisora-maps:3d-settings:v1';
 
 const DEFAULT_META: MapMetaResponse = {
   version: '0.1.0',
@@ -59,6 +80,12 @@ const pick3dBtn = document.getElementById('pick-3d-btn') as HTMLButtonElement;
 const pickClose = document.getElementById('pick-close') as HTMLButtonElement;
 const touch3dPad = document.getElementById('touch-3d-pad') as HTMLElement;
 const controls3dHint = document.getElementById('controls-3d-hint') as HTMLElement;
+const settings3dBtn = document.getElementById('settings-3d-btn') as HTMLButtonElement;
+const settings3dPanel = document.getElementById('settings-3d-panel') as HTMLElement;
+const radius3dInput = document.getElementById('settings-3d-radius') as HTMLInputElement;
+const radius3dVal = document.getElementById('settings-3d-radius-val') as HTMLOutputElement;
+const camModeBtns = [...settings3dPanel.querySelectorAll<HTMLButtonElement>('[data-cam-mode]')];
+const fullbrightBtns = [...settings3dPanel.querySelectorAll<HTMLButtonElement>('[data-fullbright]')];
 const toastEl = document.getElementById('toast') as HTMLElement;
 
 let meta: MapMetaResponse = DEFAULT_META;
@@ -73,6 +100,7 @@ let viewSaveTimer: number | null = null;
 let toastTimer: number | null = null;
 let viewYaw = 0.7;
 let viewPitch = 0.55;
+let settings3d: Settings3D = { radius: 2, controlMode: 'orbit', fullbright: 'auto' };
 
 const state: CameraState = {
   dim: 'overworld',
@@ -328,6 +356,41 @@ pick3dBtn.addEventListener('click', () => {
   void setViewMode('3d');
 });
 
+function saveSettings3d(): void {
+  try {
+    localStorage.setItem(SETTINGS_3D_KEY, JSON.stringify(settings3d));
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function updateRadiusReadout(r: number): void {
+  const side = r * 2 + 1;
+  radius3dVal.textContent = `${r} ${r === 1 ? 'chunk' : 'chunks'} (${side}×${side})`;
+  radius3dInput.setAttribute('aria-valuetext', `${r} ${r === 1 ? 'chunk' : 'chunks'}, ${side} by ${side} area`);
+}
+
+function syncSettings3dUi(): void {
+  const maxR = Math.max(1, meta.max_3d_chunk_radius || 2);
+  settings3d.radius = clamp3dSettingRadius(settings3d.radius, maxR);
+  radius3dInput.min = '1';
+  radius3dInput.max = String(maxR);
+  radius3dInput.disabled = maxR <= 1;
+  radius3dInput.value = String(settings3d.radius);
+  updateRadiusReadout(settings3d.radius);
+
+  for (const btn of camModeBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.camMode === settings3d.controlMode));
+  }
+  for (const btn of fullbrightBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.fullbright === settings3d.fullbright));
+  }
+  controls3dHint.textContent =
+    settings3d.controlMode === 'spectate'
+      ? 'Drag: look · WASD: fly · Space/Shift: up/down · Scroll: move'
+      : 'Drag: orbit · Right-drag: pan · WASD: fly · Scroll: zoom';
+}
+
 function applyStateToActiveView(): void {
   syncLayerControls();
   renderDimMenu();
@@ -344,6 +407,9 @@ function applyStateToActiveView(): void {
       y: state.y,
       z: state.z,
       night: state.layer === 1,
+      radius: settings3d.radius,
+      controlMode: settings3d.controlMode,
+      fullbright: settings3d.fullbright,
     });
   }
 }
@@ -365,11 +431,17 @@ function switchDimension(slug: string): void {
   if (slug === state.dim) return;
   stopFollowing();
   clearPicked();
-  withViewTransition(() => {
+  const apply = () => {
     state.dim = slug;
     tools.refreshRuler();
     applyStateToActiveView();
-  }, state.mode === '2d' ? canvas2d : canvas3d);
+  };
+  if (state.mode === '2d') {
+    withViewTransition(apply, canvas2d);
+  } else {
+    apply();
+    canvas3d.focus();
+  }
 }
 
 async function setViewMode(mode: ViewMode): Promise<void> {
@@ -379,6 +451,10 @@ async function setViewMode(mode: ViewMode): Promise<void> {
 
   if (mode === '3d') {
     clearPicked();
+    syncLayerControls();
+    renderDimMenu();
+    updateCoordsReadout(state.x, state.z);
+    syncSettings3dUi();
     viewModeBtn.disabled = true;
     viewModeBtn.textContent = 'Loading 3D…';
     try {
@@ -391,10 +467,12 @@ async function setViewMode(mode: ViewMode): Promise<void> {
       canvas3d.hidden = false;
       controls3dHint.hidden = false;
       touch3dPad.hidden = false;
+      settings3dBtn.hidden = false;
       viewModeBtn.textContent = '2D View';
       viewModeBtn.disabled = false;
       canvas3d.focus();
 
+      const mountSnap = `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}`;
       const ctrl = await mod.mountBridge3D({
         canvas: canvas3d,
         base,
@@ -407,7 +485,10 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         yaw: viewYaw,
         pitch: viewPitch,
         night: state.layer === 1,
-        maxRadius: Math.min(2, meta.max_3d_chunk_radius || 2),
+        maxRadius: meta.max_3d_chunk_radius || 2,
+        radius: settings3d.radius,
+        controlMode: settings3d.controlMode,
+        fullbright: settings3d.fullbright,
         onCanvasReplaced: (next) => {
           canvas3d = next;
         },
@@ -431,6 +512,9 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         return;
       }
       bridge3d = ctrl;
+      if (mountSnap !== `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}`) {
+        applyStateToActiveView();
+      }
     } catch (err) {
       if (seq !== viewModeSeq) return;
       viewModeBtn.disabled = false;
@@ -439,6 +523,8 @@ async function setViewMode(mode: ViewMode): Promise<void> {
       canvas2d.hidden = false;
       controls3dHint.hidden = true;
       touch3dPad.hidden = true;
+      settings3dPanel.hidePopover?.();
+      settings3dBtn.hidden = true;
       state.mode = '2d';
       showToast(err instanceof Error ? err.message : 'Failed to initialize 3D view');
     }
@@ -449,6 +535,8 @@ async function setViewMode(mode: ViewMode): Promise<void> {
     canvas2d.hidden = false;
     controls3dHint.hidden = true;
     touch3dPad.hidden = true;
+    settings3dPanel.hidePopover?.();
+    settings3dBtn.hidden = true;
     viewModeBtn.textContent = '3D View';
     viewModeBtn.disabled = false;
     canvas2d.focus();
@@ -461,6 +549,36 @@ async function setViewMode(mode: ViewMode): Promise<void> {
 viewModeBtn.addEventListener('click', () => {
   void setViewMode(state.mode === '2d' ? '3d' : '2d');
 });
+
+radius3dInput.addEventListener('input', () => {
+  updateRadiusReadout(clamp3dSettingRadius(Number(radius3dInput.value), meta.max_3d_chunk_radius || 2));
+});
+radius3dInput.addEventListener('change', () => {
+  settings3d.radius = clamp3dSettingRadius(Number(radius3dInput.value), meta.max_3d_chunk_radius || 2);
+  syncSettings3dUi();
+  saveSettings3d();
+  applyStateToActiveView();
+});
+for (const btn of camModeBtns) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.camMode as ControlMode | undefined;
+    if (!mode || mode === settings3d.controlMode) return;
+    settings3d.controlMode = mode;
+    syncSettings3dUi();
+    saveSettings3d();
+    applyStateToActiveView();
+  });
+}
+for (const btn of fullbrightBtns) {
+  btn.addEventListener('click', () => {
+    const fb = btn.dataset.fullbright as FullbrightMode | undefined;
+    if (!fb || fb === settings3d.fullbright) return;
+    settings3d.fullbright = fb;
+    syncSettings3dUi();
+    saveSettings3d();
+    applyStateToActiveView();
+  });
+}
 
 layerDayBtn.addEventListener('click', () => {
   state.layer = 0;
@@ -484,6 +602,32 @@ async function fetchMarkers(): Promise<void> {
     map2d.setMarkers(markers);
   } catch {
     // Offline or not served yet
+  }
+}
+
+function applyHash(rawHash: string): void {
+  const next = parseHash(rawHash);
+  if (!next) return;
+  if (hashTimer !== null) {
+    clearTimeout(hashTimer);
+    hashTimer = null;
+  }
+  stopFollowing();
+  clearPicked();
+  const prevDim = state.dim;
+  if (next.dim && meta.dimensions.some((d) => d.slug === next.dim)) {
+    state.dim = next.dim;
+  }
+  if (next.x !== undefined) state.x = next.x;
+  if (next.y !== undefined) state.y = next.y;
+  if (next.z !== undefined) state.z = next.z;
+  if (next.zoom !== undefined) state.zoom = next.zoom;
+  if (state.dim !== prevDim) tools.refreshRuler();
+
+  if (next.mode && next.mode !== state.mode) {
+    void setViewMode(next.mode);
+  } else {
+    applyStateToActiveView();
   }
 }
 
@@ -531,6 +675,13 @@ async function boot(): Promise<void> {
     // Fallback to DEFAULT_META if server offline
   }
 
+  try {
+    settings3d = parse3dSettings(localStorage.getItem(SETTINGS_3D_KEY), meta.max_3d_chunk_radius || 2);
+  } catch {
+    settings3d = parse3dSettings(null, meta.max_3d_chunk_radius || 2);
+  }
+  syncSettings3dUi();
+
   const dm = currentDimMeta();
   map2d.setLimits(dm.min_zoom, dm.max_zoom, meta.world_border);
   renderDimMenu();
@@ -539,6 +690,7 @@ async function boot(): Promise<void> {
   map2d.setView(state.dim, state.x, state.z, state.zoom, state.layer);
   updateCoordsReadout(state.x, state.z);
 
+  window.addEventListener('hashchange', () => applyHash(location.hash));
   live.start();
   void fetchMarkers();
 

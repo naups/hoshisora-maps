@@ -124,6 +124,52 @@
     font-size: 0.86rem;
   }
 
+  .setting-block + .setting-block {
+    margin-block-start: 0.75rem;
+    padding-block-start: 0.7rem;
+    border-block-start: 1px solid var(--border-glass);
+  }
+
+  .setting-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-block-end: 0.35rem;
+  }
+
+  .setting-head .panel-title {
+    margin-block-end: 0;
+  }
+
+  .setting-val {
+    font-size: 0.78rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+
+  .range-input {
+    inline-size: 100%;
+    min-block-size: 2rem;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .range-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .segmented-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .segmented-3 .seg-btn {
+    padding: 0.4rem 0.35rem;
+    font-size: 0.8rem;
+  }
+
   .inline-form {
     display: flex;
     gap: 0.4rem;
