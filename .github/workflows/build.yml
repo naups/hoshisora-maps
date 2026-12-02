@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
 
 jobs:
   ci-and-release:
@@ -27,11 +28,11 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.6"
+          bun-version: "latest"
 
       - name: Install wasm-bindgen-cli & binaryen
         run: |
-          cargo install wasm-bindgen-cli --locked || true
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked || cargo install wasm-bindgen-cli
           sudo apt-get update && sudo apt-get install -y binaryen
 
       - name: Clippy workspace
