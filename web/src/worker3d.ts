@@ -1,12 +1,15 @@
 /// <reference lib="webworker" />
 
+interface ChunkMeshResult {
+  vertices: Float32Array;
+  indices: Uint32Array;
+  opaque_index_count?: number | (() => number);
+  cutout_index_count?: number | (() => number);
+  free?: () => void;
+}
+
 interface MeshEngineInstance {
-  mesh_chunk_zst(bytes: Uint8Array): {
-    vertices: Float32Array;
-    indices: Uint32Array;
-    opaque_index_count?: number;
-    free?: () => void;
-  };
+  mesh_chunk_zst(bytes: Uint8Array): ChunkMeshResult;
   free?: () => void;
 }
 
@@ -20,7 +23,7 @@ interface Wasm3dModule {
 
 type WorkerReq =
   | { type: 'init'; base: string }
-  | { type: 'mesh'; key: string; dim: string; cx: number; cz: number; r: number };
+  | { type: 'mesh'; key: string; areaKey?: string; epoch?: number; dim: string; cx: number; cz: number; r: number };
 
 let base = '';
 let engine: MeshEngineInstance | null = null;
@@ -66,18 +69,26 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
 
       const vertices = new Float32Array(mesh.vertices);
       const indices = new Uint32Array(mesh.indices);
-      const opaqueIndexCount = mesh.opaque_index_count ?? indices.length;
+      const rawOpaque = mesh.opaque_index_count;
+      const opaqueIndexCount =
+        typeof rawOpaque === 'function' ? rawOpaque.call(mesh) : (rawOpaque ?? indices.length);
+      const rawCutout = mesh.cutout_index_count;
+      const cutoutIndexCount =
+        typeof rawCutout === 'function' ? rawCutout.call(mesh) : (rawCutout ?? 0);
       mesh.free?.();
 
       self.postMessage(
         {
           type: 'chunk',
           key: msg.key,
+          areaKey: msg.areaKey,
+          epoch: msg.epoch,
           cx: msg.cx,
           cz: msg.cz,
           vertices,
           indices,
           opaqueIndexCount,
+          cutoutIndexCount,
         },
         [vertices.buffer, indices.buffer],
       );
@@ -85,6 +96,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
       self.postMessage({
         type: 'chunk_error',
         key: msg.key,
+        epoch: msg.epoch,
         message: err instanceof Error ? err.message : String(err),
       });
     }

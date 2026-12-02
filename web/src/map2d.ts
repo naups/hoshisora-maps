@@ -56,6 +56,20 @@ export function blocksPerTile(z: number): number {
   return TILE_PX * 2 ** (-z);
 }
 
+export function snapDeviceRect(
+  x0Css: number,
+  y0Css: number,
+  x1Css: number,
+  y1Css: number,
+  dpr: number,
+): { x: number; y: number; w: number; h: number } {
+  const x0 = Math.floor(x0Css * dpr);
+  const y0 = Math.floor(y0Css * dpr);
+  const x1 = Math.floor(x1Css * dpr);
+  const y1 = Math.floor(y1Css * dpr);
+  return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+}
+
 export class Map2D {
   private ctx: CanvasRenderingContext2D;
   private cache = new LruTileCache(CACHE_LIMIT);
@@ -84,6 +98,7 @@ export class Map2D {
   private markers: PublicMarker[] = [];
   private border: WorldBorderInfo | null = null;
   private rulerPoints: RulerPoint[] = [];
+  private picked: { dim: string; x: number; z: number } | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -93,6 +108,7 @@ export class Map2D {
       onViewChange: (x: number, z: number, zoom: number) => void;
       onHoverCoord: (x: number, z: number) => void;
       onClickWorld: (x: number, z: number) => void;
+      onContextMenu?: (x: number, z: number) => boolean | void;
       onUserInteract: () => void;
     },
   ) {
@@ -133,6 +149,11 @@ export class Map2D {
 
   setRuler(points: RulerPoint[]): void {
     this.rulerPoints = points;
+    this.dirty = true;
+  }
+
+  setPickedLocation(loc: { dim: string; x: number; z: number } | null): void {
+    this.picked = loc ? { dim: normalizeDimSlug(loc.dim), x: loc.x, z: loc.z } : null;
     this.dirty = true;
   }
 
@@ -182,11 +203,13 @@ export class Map2D {
   private bindInput(): void {
     const c = this.canvas;
     c.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       c.setPointerCapture(e.pointerId);
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.pointers.size === 1) {
         this.dragStart = { x: e.clientX, y: e.clientY, moved: false };
       } else if (this.pointers.size === 2) {
+        if (this.dragStart) this.dragStart.moved = true;
         const pts = [...this.pointers.values()];
         this.pinchDist = Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
       }
@@ -240,6 +263,13 @@ export class Map2D {
     };
     c.addEventListener('pointerup', release);
     c.addEventListener('pointercancel', release);
+    c.addEventListener('contextmenu', (e) => {
+      const rect = c.getBoundingClientRect();
+      const w = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      if (this.hooks.onContextMenu?.(w.x, w.z)) {
+        e.preventDefault();
+      }
+    });
 
     c.addEventListener(
       'wheel',
@@ -307,13 +337,17 @@ export class Map2D {
   };
 
   private draw(players: ReturnType<LiveClient['getInterpolatedPlayers']>): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (dpr !== this.dpr) this.resize();
+
     const ctx = this.ctx;
     const now = performance.now();
     let animatingFade = false;
 
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    // Snap tiles to exact physical device pixels so adjacent tiles share identical integer edges.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = this.dim === 'the_nether' ? '#120709' : this.dim === 'the_end' ? '#0b0816' : '#070b14';
-    ctx.fillRect(0, 0, this.width, this.height);
+    ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 
     const scale = 2 ** this.zoom;
     ctx.imageSmoothingEnabled = scale < 1;
@@ -328,11 +362,13 @@ export class Map2D {
     const maxTz = Math.floor(br.z / bpt);
 
     for (let tz = minTz; tz <= maxTz; tz++) {
+      const sy0 = this.height / 2 + (tz * bpt - this.camZ) * scale;
+      const sy1 = this.height / 2 + ((tz + 1) * bpt - this.camZ) * scale;
       for (let tx = minTx; tx <= maxTx; tx++) {
         const entry = this.ensureTile(targetZ, tx, tz, 0);
-        const dx = this.width / 2 + (tx * bpt - this.camX) * scale;
-        const dy = this.height / 2 + (tz * bpt - this.camZ) * scale;
-        const size = bpt * scale;
+        const sx0 = this.width / 2 + (tx * bpt - this.camX) * scale;
+        const sx1 = this.width / 2 + ((tx + 1) * bpt - this.camX) * scale;
+        const rect = snapDeviceRect(sx0, sy0, sx1, sy1, this.dpr);
 
         let alpha = 1;
         if (entry?.status === 'ready' && entry.bitmap) {
@@ -349,12 +385,12 @@ export class Map2D {
 
         // Draw parent fallback while loading or fading in
         if (alpha < 1) {
-          this.drawParentFallback(targetZ, tx, tz, dx, dy, size);
+          this.drawParentFallback(targetZ, tx, tz, rect.x, rect.y, rect.w, rect.h);
         }
 
         if (entry?.status === 'ready' && entry.bitmap) {
           ctx.globalAlpha = alpha;
-          ctx.drawImage(entry.bitmap, dx, dy, size, size);
+          ctx.drawImage(entry.bitmap, rect.x, rect.y, rect.w, rect.h);
           ctx.globalAlpha = 1;
         }
       }
@@ -372,15 +408,17 @@ export class Map2D {
     }
     this.pumpQueue();
 
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.drawBorder(ctx);
     this.drawRuler(ctx);
+    this.drawPickedPin(ctx);
     this.drawMarkers(ctx);
     this.drawPlayers(ctx, players);
 
     this.dirty = animatingFade;
   }
 
-  private drawParentFallback(z: number, tx: number, tz: number, dx: number, dy: number, size: number): void {
+  private drawParentFallback(z: number, tx: number, tz: number, dx: number, dy: number, dw: number, dh: number): void {
     for (let pz = z - 1; pz >= this.minZoom; pz--) {
       const shift = z - pz;
       const ptx = Math.floor(tx / 2 ** shift);
@@ -390,7 +428,7 @@ export class Map2D {
         const sub = TILE_PX / 2 ** shift;
         const sx = (tx - ptx * 2 ** shift) * sub;
         const sy = (tz - ptz * 2 ** shift) * sub;
-        this.ctx.drawImage(parent.bitmap, sx, sy, sub, sub, dx, dy, size, size);
+        this.ctx.drawImage(parent.bitmap, sx, sy, sub, sub, dx, dy, dw, dh);
         return;
       }
     }
@@ -433,6 +471,51 @@ export class Map2D {
       ctx.lineWidth = 2;
       ctx.stroke();
     }
+
+    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 1; i < screenPts.length; i++) {
+      const sa = screenPts[i - 1]!;
+      const sb = screenPts[i]!;
+      if (Math.hypot(sb.x - sa.x, sb.y - sa.y) < 28) continue;
+      const a = this.rulerPoints[i - 1]!;
+      const b = this.rulerPoints[i]!;
+      const label = `${Math.hypot(b.x - a.x, b.z - a.z).toFixed(1)} b`;
+      const mx = (sa.x + sb.x) / 2;
+      const my = (sa.y + sb.y) / 2;
+      const w = ctx.measureText(label).width + 10;
+      ctx.fillStyle = 'rgba(13, 19, 33, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(mx - w / 2, my - 9, w, 18, 5);
+      ctx.fill();
+      ctx.fillStyle = '#bae6fd';
+      ctx.fillText(label, mx, my);
+    }
+    ctx.restore();
+  }
+
+  private drawPickedPin(ctx: CanvasRenderingContext2D): void {
+    if (!this.picked || this.picked.dim !== this.dim) return;
+    const p = this.worldToScreen(this.picked.x, this.picked.z);
+    if (p.x < -40 || p.y < -40 || p.x > this.width + 40 || p.y > this.height + 40) return;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.bezierCurveTo(p.x - 10, p.y - 12, p.x - 10, p.y - 24, p.x, p.y - 24);
+    ctx.bezierCurveTo(p.x + 10, p.y - 24, p.x + 10, p.y - 12, p.x, p.y);
+    ctx.closePath();
+    ctx.fillStyle = '#38bdf8';
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 15, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fill();
     ctx.restore();
   }
 

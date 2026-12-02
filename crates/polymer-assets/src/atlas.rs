@@ -5,7 +5,8 @@ use crate::lut2d::{
 };
 use crate::model::{
     FACE_UP, ResolvedModel, canonicalize_key, is_air_id, is_non_opaque_vanilla,
-    parse_canonical_key, resolve_block_model,
+    is_submerged_plant_id, is_water_fluid_block, is_water_texture, parse_canonical_key,
+    resolve_block_model,
 };
 use crate::pack::{LayeredAssetSource, normalize_namespaced_id, resolve_asset_path};
 use hoshisora_protocol::{
@@ -215,9 +216,17 @@ impl AssetRegistry {
         let mut models: Vec<BlockModelDef> = Vec::new();
 
         // ID 0 = AIR_MODEL_ID
-        key_to_id.insert("minecraft:air".to_string(), AIR_MODEL_ID);
-        key_to_id.insert("minecraft:cave_air".to_string(), AIR_MODEL_ID);
-        key_to_id.insert("minecraft:void_air".to_string(), AIR_MODEL_ID);
+        for air_id in [
+            "minecraft:air",
+            "minecraft:cave_air",
+            "minecraft:void_air",
+            "minecraft:barrier",
+            "minecraft:light",
+            "minecraft:structure_void",
+            "minecraft:moving_piston",
+        ] {
+            key_to_id.insert(air_id.to_string(), AIR_MODEL_ID);
+        }
         lut.push(BlockColorInfo::AIR);
         models.push(BlockModelDef {
             id: AIR_MODEL_ID,
@@ -651,16 +660,26 @@ fn ensure_texture_slot(
 
 fn load_or_synthesize_tile(source: &LayeredAssetSource, norm_tex_id: &str) -> RgbaImage {
     let tex_path = resolve_asset_path("textures", norm_tex_id, "png");
-    if let Some(bytes) = source.read_bytes(&tex_path) {
-        match image::load_from_memory(bytes.as_ref()) {
-            Ok(dyn_img) => return crop_animated_strip(dyn_img.to_rgba8()),
+    let mut img = source
+        .read_bytes(&tex_path)
+        .and_then(|bytes| match image::load_from_memory(bytes.as_ref()) {
+            Ok(dyn_img) => Some(crop_animated_strip(dyn_img.to_rgba8())),
             Err(err) => {
                 tracing::warn!("invalid PNG at {tex_path}: {err}; using fallback color");
+                None
             }
+        })
+        .unwrap_or_else(|| {
+            let rgba = fallback_texture_rgba(norm_tex_id);
+            RgbaImage::from_pixel(TILE_SIZE, TILE_SIZE, Rgba(rgba))
+        });
+
+    if is_water_texture(norm_tex_id) {
+        for px in img.pixels_mut() {
+            px.0[3] = px.0[3].min(178);
         }
     }
-    let rgba = fallback_texture_rgba(norm_tex_id);
-    RgbaImage::from_pixel(TILE_SIZE, TILE_SIZE, Rgba(rgba))
+    img
 }
 
 fn classify_image_pass(img: &RgbaImage) -> RenderPass {
@@ -730,6 +749,18 @@ fn build_model_and_lut(
     let (base_id, props) = parse_canonical_key(canonical_key);
     let base_path = base_id.split_once(':').map_or(base_id, |(_, p)| p);
 
+    let uses_water_tex = resolved
+        .cuboids
+        .iter()
+        .flat_map(|c| c.faces.iter().flatten())
+        .any(|f| is_water_texture(&f.tex_id));
+    let tint = if resolved.tint_hint == TintKind::None && uses_water_tex {
+        TintKind::Water
+    } else {
+        resolved.tint_hint
+    };
+    let is_water_fluid = is_water_fluid_block(base_id, tint, uses_water_tex);
+
     let mut pass = RenderPass::Opaque;
     let mut cuboids = Vec::with_capacity(resolved.cuboids.len());
     let mut is_full_cube = false;
@@ -754,7 +785,7 @@ fn build_model_and_lut(
                 v0: tv0 + (rf.uv[1] / 16.0) * th,
                 u1: tu0 + (rf.uv[2] / 16.0) * tw,
                 v1: tv0 + (rf.uv[3] / 16.0) * th,
-                tint: rf.tint,
+                tint: rf.tint || is_water_fluid,
                 cull_face: rf.cull_face,
             });
         }
@@ -777,12 +808,18 @@ fn build_model_and_lut(
         });
     }
 
-    let tint = resolved.tint_hint;
+    if is_water_fluid {
+        pass = RenderPass::Translucent;
+    }
     let non_opaque_name = base_id.starts_with("minecraft:") && is_non_opaque_vanilla(base_path);
-    let is_opaque = manifest_entry.map_or_else(
-        || is_full_cube && pass == RenderPass::Opaque && !non_opaque_name,
-        |m| m.opaque && is_full_cube && pass == RenderPass::Opaque,
-    );
+    let is_opaque = if is_water_fluid {
+        false
+    } else {
+        manifest_entry.map_or_else(
+            || is_full_cube && pass == RenderPass::Opaque && !non_opaque_name,
+            |m| m.opaque && is_full_cube && pass == RenderPass::Opaque,
+        )
+    };
     let light_emission = manifest_entry
         .map(|m| m.light_emission)
         .unwrap_or_else(|| infer_light_emission(base_id, &props));
@@ -799,21 +836,15 @@ fn build_model_and_lut(
         })
         .map(|t| normalize_namespaced_id(t));
 
-    let rgba = primary_tex
+    let mut rgba = primary_tex
         .as_deref()
         .and_then(|t| tex_to_slot.get(t))
         .map_or([128, 128, 128, 255], |s| s.avg_rgba);
+    if is_water_fluid {
+        rgba[3] = rgba[3].min(178);
+    }
 
-    let is_water = matches!(
-        base_id,
-        "minecraft:water"
-            | "minecraft:flowing_water"
-            | "minecraft:bubble_column"
-            | "minecraft:kelp"
-            | "minecraft:kelp_plant"
-            | "minecraft:seagrass"
-            | "minecraft:tall_seagrass"
-    ) || tint == TintKind::Water;
+    let is_water = is_water_fluid || is_submerged_plant_id(base_id) || tint == TintKind::Water;
 
     let is_translucent = pass == RenderPass::Translucent || is_water;
     let is_foliage = matches!(
@@ -1095,5 +1126,181 @@ mod tests {
             let model = decoded.models.iter().find(|m| m.id == id).unwrap();
             assert!(!model.cuboids.is_empty(), "{key} has empty cuboids");
         }
+    }
+
+    #[test]
+    fn water_air_and_overlay_fallback_in_registry() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_water_air_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let vanilla_dir = tmp_dir.join("vanilla");
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/models/block")).unwrap();
+        std::fs::create_dir_all(vanilla_dir.join("assets/minecraft/textures/block")).unwrap();
+
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/blockstates/water.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/water"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/models/block/water.json"),
+            br#"{"textures":{"particle":"block/water_still"}}"#,
+        )
+        .unwrap();
+        let water_png = RgbaImage::from_pixel(16, 16, Rgba([200, 200, 200, 255]));
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/textures/block/water_still.png"),
+            encode_rgba_png(&water_png),
+        )
+        .unwrap();
+
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/blockstates/kelp.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/kelp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/models/block/kelp.json"),
+            br#"{"parent":"minecraft:block/cross","textures":{"cross":"minecraft:block/kelp"}}"#,
+        )
+        .unwrap();
+        let kelp_png = RgbaImage::from_pixel(16, 16, Rgba([50, 160, 40, 255]));
+        std::fs::write(
+            vanilla_dir.join("assets/minecraft/textures/block/kelp.png"),
+            encode_rgba_png(&kelp_png),
+        )
+        .unwrap();
+
+        let pack_zip = tmp_dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&pack_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            zw.start_file("assets/minecraft/blockstates/kelp.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"variants":{"age=25":[{"model":"polymer:block/empty"}]}}"#)
+                .unwrap();
+
+            zw.start_file("assets/polymer/models/block/empty.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"textures":{"particle":"polymer:block/empty"},"elements":[]}"#)
+                .unwrap();
+
+            zw.start_file("assets/demo/models/block/custom_water.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"textures":{"all":"demo:block/custom_water"}}"#)
+                .unwrap();
+
+            let custom_water_png = RgbaImage::from_pixel(16, 16, Rgba([210, 210, 210, 255]));
+            zw.start_file("assets/demo/textures/block/custom_water.png", opts)
+                .unwrap();
+            zw.write_all(&encode_rgba_png(&custom_water_png)).unwrap();
+
+            zw.finish().unwrap();
+        }
+
+        let mut blocks = BTreeMap::new();
+        blocks.insert(
+            "demo:custom_water".into(),
+            BlockAppearanceEntry {
+                visual_kind: VisualKind::PolymerBlock,
+                client_blockstate: None,
+                model_id: Some("demo:block/custom_water".into()),
+                textures: BTreeMap::new(),
+                tint: TintKind::Water,
+                light_emission: 0,
+                opaque: true,
+                waterlogged: true,
+            },
+        );
+        let manifest = BlockAppearanceManifest {
+            schema_version: 1,
+            mc_version: "26.2".into(),
+            generated_at: 1_796_130_000,
+            blocks,
+        };
+
+        let mut registry =
+            AssetRegistry::build(Some(&vanilla_dir), Some(&pack_zip), Some(&manifest)).unwrap();
+
+        for air_key in [
+            "minecraft:barrier",
+            "minecraft:light[level=15]",
+            "minecraft:structure_void",
+            "minecraft:moving_piston",
+        ] {
+            assert_eq!(registry.lookup_id(air_key), AIR_MODEL_ID, "{air_key}");
+            assert!(registry.lookup_lut(air_key).is_air, "{air_key}");
+        }
+
+        let water_id = registry.lookup_id("minecraft:water");
+        assert_ne!(water_id, AIR_MODEL_ID);
+        let water_model = registry
+            .models()
+            .models
+            .iter()
+            .find(|m| m.id == water_id)
+            .unwrap();
+        assert_eq!(water_model.tint, TintKind::Water);
+        assert_eq!(water_model.pass, RenderPass::Translucent);
+        assert!(!water_model.opaque);
+        for c in &water_model.cuboids {
+            for f in c.faces.iter().flatten() {
+                assert!(f.tint);
+            }
+        }
+        let water_lut = registry.lut_by_id(water_id);
+        assert!(water_lut.is_water);
+        assert!(water_lut.is_translucent);
+        assert!(!water_lut.is_opaque);
+        assert!(water_lut.rgba[3] <= 178, "got alpha {}", water_lut.rgba[3]);
+
+        // Verify water_still atlas tile pixels are clamped to <= 178
+        let face_uv = water_model.cuboids[0].faces[FACE_UP].unwrap();
+        let aw = registry.atlas_rgba().width() as f32;
+        let ah = registry.atlas_rgba().height() as f32;
+        let x0 = (face_uv.u0 * aw).round() as u32;
+        let y0 = (face_uv.v0 * ah).round() as u32;
+        let x1 = (face_uv.u1 * aw).round() as u32;
+        let y1 = (face_uv.v1 * ah).round() as u32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                assert!(
+                    registry.atlas_rgba().get_pixel(px, py).0[3] <= 178,
+                    "water atlas pixel alpha exceeded 178"
+                );
+            }
+        }
+
+        // Custom manifest block with TintKind::Water also forces translucent, non-opaque, tinted, alpha<=178
+        let custom_water_id = registry.lookup_id("demo:custom_water");
+        let custom_model = registry
+            .models()
+            .models
+            .iter()
+            .find(|m| m.id == custom_water_id)
+            .unwrap();
+        assert_eq!(custom_model.pass, RenderPass::Translucent);
+        assert!(!custom_model.opaque);
+        for c in &custom_model.cuboids {
+            for f in c.faces.iter().flatten() {
+                assert!(f.tint);
+            }
+        }
+        assert!(registry.lut_by_id(custom_water_id).rgba[3] <= 178);
+
+        // Partial overlay kelp[age=25 -> empty] still resolves kelp[age=3] via vanilla fallback
+        let kelp_id = registry.resolve_or_fallback("minecraft:kelp[age=3]");
+        assert_ne!(kelp_id, AIR_MODEL_ID);
+        assert_ne!(kelp_id, registry.fallback_model_id);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

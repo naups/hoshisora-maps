@@ -191,6 +191,11 @@
     gap: 0.35rem;
   }
 
+  .ruler-help {
+    margin-block-end: 0.55rem;
+    line-height: 1.35;
+  }
+
   .stats-grid {
     display: grid;
     grid-template-columns: auto 1fr;
@@ -208,11 +213,84 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .follow-pill {
+  .hud-center-bottom {
     grid-row: 2;
     justify-self: center;
     align-self: end;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.45rem;
+    pointer-events: none;
+  }
+
+  .follow-pill,
+  .pick-pill {
     pointer-events: auto;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .accent-btn {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--accent-text);
+    font-weight: 700;
+  }
+
+  .accent-btn:hover:not(:disabled) {
+    background: #7dd3fc;
+    border-color: transparent;
+  }
+
+  .touch-3d-pad {
+    display: none;
+    grid-row: 2;
+    justify-self: start;
+    align-self: end;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 0.35rem;
+    padding: 0.5rem;
+    border-radius: var(--radius-md);
+    pointer-events: auto;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .pad-btn {
+    border: 1px solid var(--border-glass);
+    background: rgba(30, 41, 59, 0.82);
+    border-radius: var(--radius-sm);
+    min-inline-size: 2.25rem;
+    min-block-size: 2.25rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: none;
+  }
+
+  .pad-btn:active {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+  }
+
+  .pad-fwd { grid-column: 2; grid-row: 1; }
+  .pad-left { grid-column: 1; grid-row: 2; }
+  .pad-back { grid-column: 2; grid-row: 2; }
+  .pad-right { grid-column: 3; grid-row: 2; }
+  .pad-up { grid-column: 4; grid-row: 1; }
+  .pad-down { grid-column: 4; grid-row: 2; }
+  .pad-zin { grid-column: 1; grid-row: 1; }
+  .pad-zout { grid-column: 3; grid-row: 1; }
+
+  @media (pointer: coarse) {
+    .touch-3d-pad:not([hidden]) {
+      display: grid;
+    }
+
+    .pad-btn {
+      min-inline-size: 44px;
+      min-block-size: 44px;
+    }
   }
 
   .mini-btn,
@@ -253,6 +331,10 @@
 
     .coords-pill output {
       font-size: 0.74rem;
+    }
+
+    .hud-shell:has(#touch-3d-pad:not([hidden])) .hud-center-bottom {
+      align-self: start;
     }
   }
 }

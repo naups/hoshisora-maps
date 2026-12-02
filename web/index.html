@@ -94,14 +94,35 @@
         <div class="card-actions">
           <button id="ruler-undo" type="button" class="mini-btn">Undo</button>
           <button id="ruler-clear" type="button" class="mini-btn">Clear</button>
+          <button id="ruler-done" type="button" class="mini-btn accent-btn">Done</button>
         </div>
       </div>
+      <p class="ruler-help muted">Click map to add points · Right-click to undo · Esc or Done to finish</p>
       <dl id="ruler-stats" class="stats-grid"></dl>
     </aside>
 
-    <div id="follow-pill" class="glass-pill follow-pill" hidden>
-      <span>Following <strong id="follow-name"></strong></span>
-      <button id="follow-stop" type="button" class="mini-btn" aria-label="Stop following player">✕</button>
+    <div id="touch-3d-pad" class="glass-panel touch-3d-pad" role="group" aria-label="3D touch movement controls" hidden>
+      <button type="button" class="pad-btn pad-zin" data-action="zoom-in" aria-label="Zoom in">+</button>
+      <button type="button" class="pad-btn pad-fwd" data-action="fwd" aria-label="Move forward">▲</button>
+      <button type="button" class="pad-btn pad-zout" data-action="zoom-out" aria-label="Zoom out">−</button>
+      <button type="button" class="pad-btn pad-up" data-action="up" aria-label="Move up">Up</button>
+      <button type="button" class="pad-btn pad-left" data-action="left" aria-label="Strafe left">◀</button>
+      <button type="button" class="pad-btn pad-back" data-action="back" aria-label="Move backward">▼</button>
+      <button type="button" class="pad-btn pad-right" data-action="right" aria-label="Strafe right">▶</button>
+      <button type="button" class="pad-btn pad-down" data-action="down" aria-label="Move down">Dn</button>
+    </div>
+
+    <div class="hud-center-bottom">
+      <div id="pick-pill" class="glass-pill pick-pill" hidden>
+        <span id="pick-coords"></span>
+        <button id="pick-3d-btn" type="button" class="mini-btn accent-btn">3D Here</button>
+        <button id="pick-close" type="button" class="mini-btn" aria-label="Clear picked location">✕</button>
+      </div>
+
+      <div id="follow-pill" class="glass-pill follow-pill" hidden>
+        <span>Following <strong id="follow-name"></strong></span>
+        <button id="follow-stop" type="button" class="mini-btn" aria-label="Stop following player">✕</button>
+      </div>
     </div>
 
     <footer class="hud-bottom">

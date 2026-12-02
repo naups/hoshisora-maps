@@ -86,6 +86,41 @@ export interface CameraState {
   layer: LayerId;
 }
 
+export interface SavedView {
+  dim: string;
+  mode: ViewMode;
+  x: number;
+  y: number;
+  z: number;
+  zoom: number;
+  yaw: number;
+  pitch: number;
+}
+
+export function parseSavedView(raw: string | null): SavedView | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<SavedView>;
+    if (!v || typeof v !== 'object') return null;
+    if (typeof v.dim !== 'string' || !v.dim.trim()) return null;
+    if (v.mode !== '2d' && v.mode !== '3d') return null;
+    const nums = [v.x, v.y, v.z, v.zoom, v.yaw, v.pitch];
+    if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
+    return {
+      dim: normalizeDimSlug(v.dim),
+      mode: v.mode,
+      x: v.x!,
+      y: v.y!,
+      z: v.z!,
+      zoom: v.zoom!,
+      yaw: v.yaw!,
+      pitch: v.pitch!,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getBasePath(doc: Document = document): string {
   const meta = doc.querySelector<HTMLMetaElement>('meta[name="hoshisora-base"]');
   const raw = meta?.content.trim() ?? '';

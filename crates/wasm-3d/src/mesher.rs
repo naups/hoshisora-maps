@@ -4,6 +4,8 @@ use hoshisora_protocol::{
 };
 use std::collections::HashMap;
 
+pub const FLOATS_PER_VERTEX: usize = 12;
+const MAX_WATER_DEPTH: u8 = 12;
 const AO_CURVE: [f32; 4] = [1.0, 0.78, 0.58, 0.42];
 const DEFAULT_GRASS_RGB: [u8; 3] = [0x91, 0xBD, 0x59];
 const DEFAULT_FOLIAGE_RGB: [u8; 3] = [0x77, 0xAB, 0x2F];
@@ -95,13 +97,15 @@ const FACE_SPECS: [FaceSpec; 6] = [
     },
 ];
 
-/// Interleaved mesh buffers (`8 f32` per vertex: `[x, y, z, u, v, r, g, b]`).
+/// Interleaved mesh buffers (`12 f32` per vertex: `[x, y, z, local_u, local_v, u0, v0, du, dv, r, g, b]`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeshBuffers {
     pub vertices: Vec<f32>,
     pub indices: Vec<u32>,
-    /// Number of leading indices belonging to `Opaque` + `Cutout` passes (before `Translucent`).
+    /// Number of leading indices belonging to `Opaque` pass: `[0 .. opaque_index_count)`.
     pub opaque_index_count: u32,
+    /// Number of indices belonging to `Cutout` pass: `[opaque_index_count .. opaque_index_count + cutout_index_count)`.
+    pub cutout_index_count: u32,
 }
 
 impl MeshBuffers {
@@ -109,21 +113,36 @@ impl MeshBuffers {
         &mut self,
         positions: [[f32; 3]; 4],
         face_uv: &FaceUv,
+        uv_scale: [f32; 2],
         tints: [[f32; 3]; 4],
         flip_diag: bool,
     ) {
-        let Ok(base) = u32::try_from(self.vertices.len() / 8) else {
+        let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
-        let uvs = [
-            [face_uv.u0, face_uv.v0],
-            [face_uv.u0, face_uv.v1],
-            [face_uv.u1, face_uv.v1],
-            [face_uv.u1, face_uv.v0],
+        let [w, h] = uv_scale;
+        let local_uvs = [[0.0, 0.0], [0.0, h], [w, h], [w, 0.0]];
+        let tile_rect = [
+            face_uv.u0,
+            face_uv.v0,
+            face_uv.u1 - face_uv.u0,
+            face_uv.v1 - face_uv.v0,
         ];
-        for ((p, uv), t) in positions.iter().zip(&uvs).zip(&tints) {
-            self.vertices
-                .extend_from_slice(&[p[0], p[1], p[2], uv[0], uv[1], t[0], t[1], t[2]]);
+        for ((p, luv), t) in positions.iter().zip(&local_uvs).zip(&tints) {
+            self.vertices.extend_from_slice(&[
+                p[0],
+                p[1],
+                p[2],
+                luv[0],
+                luv[1],
+                tile_rect[0],
+                tile_rect[1],
+                tile_rect[2],
+                tile_rect[3],
+                t[0],
+                t[1],
+                t[2],
+            ]);
         }
         if flip_diag {
             self.indices
@@ -138,7 +157,7 @@ impl MeshBuffers {
         if other.indices.is_empty() {
             return;
         }
-        let Ok(offset) = u32::try_from(self.vertices.len() / 8) else {
+        let Ok(offset) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
         self.vertices.extend_from_slice(&other.vertices);
@@ -163,10 +182,12 @@ impl PassBuckets {
     }
 
     fn into_ordered(mut self) -> MeshBuffers {
+        let opaque_index_count = u32::try_from(self.opaque.indices.len()).unwrap_or(u32::MAX);
+        let cutout_index_count = u32::try_from(self.cutout.indices.len()).unwrap_or(u32::MAX);
         self.opaque.append(&self.cutout);
-        self.opaque.opaque_index_count =
-            u32::try_from(self.opaque.indices.len()).unwrap_or(u32::MAX);
         self.opaque.append(&self.translucent);
+        self.opaque.opaque_index_count = opaque_index_count;
+        self.opaque.cutout_index_count = cutout_index_count;
         self.opaque
     }
 }
@@ -419,6 +440,7 @@ struct GreedyCell {
     sky: [u8; 4],
     block: [u8; 4],
     biome_rgb: [u8; 3],
+    water_depth: u8,
 }
 
 /// Meshes one or more decoded `FilteredChunkShell` chunks into a single `Opaque -> Cutout -> Translucent` mesh.
@@ -495,11 +517,15 @@ fn mesh_section_greedy(
 
                     let (ao, sky, block) =
                         compute_face_ao_and_light(models, hood, spec, wx, wy, wz, model.light_emission);
-                    let biome_rgb = if face_uv.tint {
-                        resolve_biome_rgb(model.tint, sec, lx, ly, lz)
-                    } else {
-                        WHITE_RGB
-                    };
+                    let (biome_rgb, water_depth) = resolve_face_rgb(
+                        models,
+                        hood,
+                        sec,
+                        model,
+                        face_uv,
+                        [wx, wy, wz],
+                        [lx, ly, lz],
+                    );
 
                     mask[iv * 16 + iu] = Some(GreedyCell {
                         model_id,
@@ -508,6 +534,7 @@ fn mesh_section_greedy(
                         sky,
                         block,
                         biome_rgb,
+                        water_depth,
                     });
                     any_cell = true;
                 }
@@ -558,9 +585,13 @@ fn mesh_section_greedy(
                     let positions = box_face_positions(spec.corners, min_pt, max_pt);
                     let tints = corner_tints(cell.biome_rgb, spec.shade, cell.ao, cell.sky, cell.block);
                     let flip = should_flip_diagonal(cell.ao);
-                    buckets
-                        .for_pass_mut(cell.pass)
-                        .push_quad(positions, face_uv, tints, flip);
+                    buckets.for_pass_mut(cell.pass).push_quad(
+                        positions,
+                        face_uv,
+                        [w as f32, h as f32],
+                        tints,
+                        flip,
+                    );
 
                     iu += w;
                 }
@@ -658,6 +689,17 @@ fn emit_custom_cuboid(
                 continue;
             }
         }
+        // Cull interior faces between adjacent custom water cuboids (e.g. 0.875-height water columns).
+        if !has_rot && model.pass == RenderPass::Translucent && model.tint == TintKind::Water {
+            let nbr_id = hood.model_id(
+                wx + spec.normal[0],
+                wy + spec.normal[1],
+                wz + spec.normal[2],
+            );
+            if nbr_id == model.id {
+                continue;
+            }
+        }
 
         let mut positions = box_face_positions(spec.corners, min_pt, max_pt);
         let flush_outer = !has_rot && is_flush_outer_face(face_idx, min_pt, max_pt);
@@ -693,11 +735,15 @@ fn emit_custom_cuboid(
         );
         let sky = s_self.max(s_nbr);
         let block = b_self.max(b_nbr).max(model.light_emission);
-        let biome_rgb = if face_uv.tint {
-            resolve_biome_rgb(model.tint, sec, lx, ly, lz)
-        } else {
-            WHITE_RGB
-        };
+        let (biome_rgb, _) = resolve_face_rgb(
+            models,
+            hood,
+            sec,
+            model,
+            face_uv,
+            [wx, wy, wz],
+            [lx, ly, lz],
+        );
 
         for p in &mut positions {
             if has_rot {
@@ -710,7 +756,7 @@ fn emit_custom_cuboid(
 
         let tints = corner_tints(biome_rgb, shade, ao, [sky; 4], [block; 4]);
         let flip = should_flip_diagonal(ao);
-        out.push_quad(positions, face_uv, tints, flip);
+        out.push_quad(positions, face_uv, [1.0, 1.0], tints, flip);
     }
 }
 
@@ -946,6 +992,76 @@ fn resolve_biome_rgb(
 }
 
 #[inline]
+fn is_water_model(models: &ModelTable<'_>, id: u16) -> bool {
+    models.get(id).is_some_and(|m| m.tint == TintKind::Water)
+}
+
+fn water_column_depth(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> u8 {
+    let mut depth = 1u8;
+    for dy in 1..i32::from(MAX_WATER_DEPTH) {
+        if is_water_model(models, hood.model_id(wx, wy - dy, wz)) {
+            depth += 1;
+        } else {
+            break;
+        }
+    }
+    depth
+}
+
+#[inline]
+fn modulate_water_depth_rgb(base: [u8; 3], depth: u8) -> [u8; 3] {
+    let t = f32::from(depth.clamp(1, MAX_WATER_DEPTH) - 1) / f32::from(MAX_WATER_DEPTH - 1);
+    let r = f32::from(base[0]);
+    let g = f32::from(base[1]);
+    let b = f32::from(base[2]);
+    let shallow = [
+        (r * 1.10).min(255.0),
+        (g * 1.32 + 18.0).min(255.0),
+        (b * 1.08 + 12.0).min(255.0),
+    ];
+    let deep = [r * 0.42, g * 0.48, b * 0.62];
+    [
+        (shallow[0] + (deep[0] - shallow[0]) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (shallow[1] + (deep[1] - shallow[1]) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (shallow[2] + (deep[2] - shallow[2]) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+#[inline]
+fn resolve_face_rgb(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    model: &BlockModelDef,
+    face_uv: &FaceUv,
+    world: [i32; 3],
+    local: [usize; 3],
+) -> ([u8; 3], u8) {
+    if !face_uv.tint {
+        return (WHITE_RGB, 0);
+    }
+    let base = resolve_biome_rgb(model.tint, sec, local[0], local[1], local[2]);
+    if model.tint == TintKind::Water {
+        let depth = water_column_depth(models, hood, world[0], world[1], world[2]);
+        (modulate_water_depth_rgb(base, depth), depth)
+    } else {
+        (base, 0)
+    }
+}
+
+#[inline]
 fn find_unit_cube(model: &BlockModelDef) -> Option<&ModelCuboid> {
     model.cuboids.iter().find(|c| is_unit_cube(c))
 }
@@ -1099,9 +1215,10 @@ mod tests {
             sections: vec![sec],
         };
         let mesh = mesh_chunks(&models, &[chunk]);
-        assert_eq!(mesh.vertices.len(), 4 * 8);
+        assert_eq!(mesh.vertices.len(), 4 * FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.opaque_index_count, 6);
+        assert_eq!(mesh.cutout_index_count, 0);
 
         // Case 2: Pure HIDDEN_SOLID_MODEL_ID chunk emits 0 faces.
         let mut hidden_sec = empty_section(0);
@@ -1116,6 +1233,7 @@ mod tests {
         assert!(hidden_mesh.vertices.is_empty());
         assert!(hidden_mesh.indices.is_empty());
         assert_eq!(hidden_mesh.opaque_index_count, 0);
+        assert_eq!(hidden_mesh.cutout_index_count, 0);
     }
 
     #[test]
@@ -1148,9 +1266,9 @@ mod tests {
         // Crucial check: ZERO vertices lie inside the shared x = 16.0 seam with outward +/-X normal!
         let mut seam_x_faces = 0usize;
         for tri in mesh.indices.chunks_exact(3) {
-            let p0 = &mesh.vertices[tri[0] as usize * 8..][..3];
-            let p1 = &mesh.vertices[tri[1] as usize * 8..][..3];
-            let p2 = &mesh.vertices[tri[2] as usize * 8..][..3];
+            let p0 = &mesh.vertices[tri[0] as usize * FLOATS_PER_VERTEX..][..3];
+            let p1 = &mesh.vertices[tri[1] as usize * FLOATS_PER_VERTEX..][..3];
+            let p2 = &mesh.vertices[tri[2] as usize * FLOATS_PER_VERTEX..][..3];
             if (p0[0] - 16.0).abs() < 1e-4
                 && (p1[0] - 16.0).abs() < 1e-4
                 && (p2[0] - 16.0).abs() < 1e-4
@@ -1159,7 +1277,7 @@ mod tests {
             }
         }
         assert_eq!(seam_x_faces, 0);
-        assert_eq!(mesh.vertices.len(), 10 * 4 * 8);
+        assert_eq!(mesh.vertices.len(), 10 * 4 * FLOATS_PER_VERTEX);
     }
 
     #[test]
@@ -1211,7 +1329,7 @@ mod tests {
         };
 
         let mesh = mesh_chunks(&models, &[chunk]);
-        assert_eq!(mesh.vertices.len(), 4 * 8);
+        assert_eq!(mesh.vertices.len(), 4 * FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 6);
 
         let (sin_a, cos_a) = 22.5f32.to_radians().sin_cos();
@@ -1222,6 +1340,13 @@ mod tests {
         assert!((mesh.vertices[0] - expected_x).abs() < 1e-4);
         assert!((mesh.vertices[1] - expected_y).abs() < 1e-4);
         assert!((mesh.vertices[2] - expected_z).abs() < 1e-4);
+        // Custom face uses 0..1 local_uv and tile_rect (u0, v0, du, dv)
+        let expected_local = [[0.0f32, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+        for (k, exp) in expected_local.iter().enumerate() {
+            let v = &mesh.vertices[k * FLOATS_PER_VERTEX..(k + 1) * FLOATS_PER_VERTEX];
+            assert_eq!(&v[3..5], exp);
+            assert_eq!(&v[5..9], &[0.0, 0.0, 0.125, 0.125]);
+        }
     }
 
     #[test]
@@ -1249,13 +1374,14 @@ mod tests {
         let mesh = mesh_chunks(&models, &[chunk]);
 
         // Locate the +Y top quad of block (4, 0, 4): y == 1.0 and x in 4..=5, z in 4..=5
+        let quad_stride = 4 * FLOATS_PER_VERTEX;
         let mut corner_tint = None;
         let mut open_tint = None;
         let mut top_quad_verts = None;
-        for q in 0..(mesh.vertices.len() / 32) {
-            let base = q * 32;
-            let v0 = &mesh.vertices[base..base + 8];
-            let v2 = &mesh.vertices[base + 16..base + 24];
+        for q in 0..(mesh.vertices.len() / quad_stride) {
+            let base = q * quad_stride;
+            let v0 = &mesh.vertices[base..base + FLOATS_PER_VERTEX];
+            let v2 = &mesh.vertices[base + 2 * FLOATS_PER_VERTEX..base + 3 * FLOATS_PER_VERTEX];
             if (v0[1] - 1.0).abs() < 1e-4
                 && (v2[1] - 1.0).abs() < 1e-4
                 && (v0[0] - 4.0).abs() < 1e-4
@@ -1263,8 +1389,8 @@ mod tests {
                 && (v2[0] - 5.0).abs() < 1e-4
                 && (v2[2] - 5.0).abs() < 1e-4
             {
-                corner_tint = Some(v0[5]);
-                open_tint = Some(v2[5]);
+                corner_tint = Some(v0[9]);
+                open_tint = Some(v2[9]);
                 top_quad_verts = Some(q as u32 * 4);
                 break;
             }
@@ -1314,22 +1440,28 @@ mod tests {
 
         let mesh = mesh_chunks(&models, &[chunk]);
         // Each isolated cube has 6 faces -> 24 verts, 36 indices per block
-        assert_eq!(mesh.vertices.len(), 3 * 24 * 8);
+        assert_eq!(mesh.vertices.len(), 3 * 24 * FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 3 * 36);
-        assert_eq!(mesh.opaque_index_count, 2 * 36);
+        assert_eq!(mesh.opaque_index_count, 36);
+        assert_eq!(mesh.cutout_index_count, 36);
+        let opaque_end = mesh.opaque_index_count as usize;
+        let cutout_end = opaque_end + mesh.cutout_index_count as usize;
         // First 24 vertices belong to Opaque block at x in 9..=10
         assert!((9.0..=10.0).contains(&mesh.vertices[0]));
         // Next 24 vertices belong to Cutout block at x in 5..=6
-        assert!((5.0..=6.0).contains(&mesh.vertices[24 * 8]));
+        assert!((5.0..=6.0).contains(&mesh.vertices[24 * FLOATS_PER_VERTEX]));
         // Last 24 vertices belong to Translucent block at x in 1..=2
-        assert!((1.0..=2.0).contains(&mesh.vertices[48 * 8]));
-        // All opaque+cutout indices reference blocks at x in 5..=10; translucent indices reference x in 1..=2
-        for &idx in &mesh.indices[..mesh.opaque_index_count as usize] {
-            let x = mesh.vertices[idx as usize * 8];
-            assert!((5.0..=10.0).contains(&x));
+        assert!((1.0..=2.0).contains(&mesh.vertices[48 * FLOATS_PER_VERTEX]));
+        for &idx in &mesh.indices[..opaque_end] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
+            assert!((9.0..=10.0).contains(&x));
         }
-        for &idx in &mesh.indices[mesh.opaque_index_count as usize..] {
-            let x = mesh.vertices[idx as usize * 8];
+        for &idx in &mesh.indices[opaque_end..cutout_end] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
+            assert!((5.0..=6.0).contains(&x));
+        }
+        for &idx in &mesh.indices[cutout_end..] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
             assert!((1.0..=2.0).contains(&x));
         }
     }
@@ -1360,7 +1492,7 @@ mod tests {
         assert_ne!(plains, warm);
         assert_ne!(plains, cold);
 
-        // Translucent-only water mesh has opaque_index_count == 0 and carries biome water tint
+        // Translucent-only water mesh has opaque_index_count == 0, cutout_index_count == 0, and carries biome water tint
         let models = AtlasModelsBin {
             atlas_width: 64,
             atlas_height: 64,
@@ -1381,12 +1513,13 @@ mod tests {
         };
         let mesh = mesh_chunks(&models, &[chunk]);
         assert_eq!(mesh.opaque_index_count, 0);
+        assert_eq!(mesh.cutout_index_count, 0);
         assert_eq!(mesh.indices.len(), 36);
-        let top_v = (0..mesh.vertices.len() / 8)
-            .map(|i| &mesh.vertices[i * 8..(i + 1) * 8])
+        let top_v = (0..mesh.vertices.len() / FLOATS_PER_VERTEX)
+            .map(|i| &mesh.vertices[i * FLOATS_PER_VERTEX..(i + 1) * FLOATS_PER_VERTEX])
             .find(|v| (v[1] - 1.0).abs() < 1e-4)
             .expect("water top vertex missing");
-        assert!(top_v[7] > top_v[6] && top_v[6] > top_v[5]);
+        assert!(top_v[11] > top_v[10] && top_v[10] > top_v[9]);
     }
 
     #[test]
@@ -1428,26 +1561,203 @@ mod tests {
         };
         let mesh = mesh_chunks(&models, &[c_left, c_right]);
 
+        let quad_stride = 4 * FLOATS_PER_VERTEX;
         let mut saw_stone_top = false;
         let mut saw_grass_top = false;
-        for q in 0..(mesh.vertices.len() / 32) {
-            let base = q * 32;
-            let v0 = &mesh.vertices[base..base + 8];
-            let v2 = &mesh.vertices[base + 16..base + 24];
+        for q in 0..(mesh.vertices.len() / quad_stride) {
+            let base = q * quad_stride;
+            let v0 = &mesh.vertices[base..base + FLOATS_PER_VERTEX];
+            let v2 = &mesh.vertices[base + 2 * FLOATS_PER_VERTEX..base + 3 * FLOATS_PER_VERTEX];
             if (v0[1] - 1.0).abs() < 1e-4 && (v2[1] - 1.0).abs() < 1e-4 {
                 if v0[0].abs() < 1e-4 && (v0[2] - 4.0).abs() < 1e-4 {
                     // Cross-chunk AO from x=-1 darkens v0 relative to open v2
-                    assert!(v0[5] < v2[5]);
+                    assert!(v0[9] < v2[9]);
                     // Warm blocklight glow: R > G > B on neutral stone
-                    assert!(v2[5] > v2[6] && v2[6] > v2[7]);
+                    assert!(v2[9] > v2[10] && v2[10] > v2[11]);
                     saw_stone_top = true;
                 } else if (v0[0] - 2.0).abs() < 1e-4 && (v0[2] - 2.0).abs() < 1e-4 {
                     // Biome tint [100, 200, 50] => G > R > B
-                    assert!(v2[6] > v2[5] && v2[5] > v2[7]);
+                    assert!(v2[10] > v2[9] && v2[9] > v2[11]);
                     saw_grass_top = true;
                 }
             }
         }
         assert!(saw_stone_top && saw_grass_top);
+    }
+
+    #[test]
+    fn greedy_quad_tiles_local_uv_over_w_by_h_with_single_tile_rect() {
+        let tile_id = 2u16;
+        let mut model = unit_cube_model(tile_id, RenderPass::Opaque, true, TintKind::None);
+        for face in model.cuboids[0].faces.iter_mut().flatten() {
+            face.u0 = 0.25;
+            face.v0 = 0.5;
+            face.u1 = 0.375;
+            face.v1 = 0.625;
+        }
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![model],
+        };
+
+        // Exposed 3x2 top patch encased below and on all 4 sides by HIDDEN_SOLID_MODEL_ID.
+        let mut sec = empty_section(0);
+        for z in 1..=4 {
+            for x in 1..=5 {
+                set_block(&mut sec, x, 0, z, HIDDEN_SOLID_MODEL_ID);
+                if (2..=4).contains(&x) && (2..=3).contains(&z) {
+                    set_block(&mut sec, x, 1, z, tile_id);
+                } else {
+                    set_block(&mut sec, x, 1, z, HIDDEN_SOLID_MODEL_ID);
+                }
+            }
+        }
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.vertices.len(), 4 * FLOATS_PER_VERTEX);
+        assert_eq!(mesh.indices.len(), 6);
+
+        let expected_local = [[0.0f32, 0.0], [0.0, 2.0], [3.0, 2.0], [3.0, 0.0]];
+        for (k, exp) in expected_local.iter().enumerate() {
+            let v = &mesh.vertices[k * FLOATS_PER_VERTEX..(k + 1) * FLOATS_PER_VERTEX];
+            assert_eq!(&v[3..5], exp);
+            assert_eq!(&v[5..9], &[0.25, 0.5, 0.125, 0.125]);
+        }
+    }
+
+    #[test]
+    fn cutout_index_count_separates_opaque_cutout_translucent() {
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                unit_cube_model(2, RenderPass::Opaque, true, TintKind::None),
+                unit_cube_model(3, RenderPass::Cutout, false, TintKind::Foliage),
+                unit_cube_model(4, RenderPass::Translucent, false, TintKind::Water),
+            ],
+        };
+        let mut sec = empty_section(0);
+        // 2 isolated opaque blocks (72 indices), 1 cutout block (36 indices), 3 translucent blocks (108 indices)
+        set_block(&mut sec, 1, 0, 1, 2);
+        set_block(&mut sec, 4, 0, 1, 2);
+        set_block(&mut sec, 7, 0, 7, 3);
+        set_block(&mut sec, 10, 0, 10, 4);
+        set_block(&mut sec, 12, 0, 10, 4);
+        set_block(&mut sec, 14, 0, 10, 4);
+
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.opaque_index_count, 72);
+        assert_eq!(mesh.cutout_index_count, 36);
+        assert_eq!(mesh.indices.len(), 72 + 36 + 108);
+
+        let op_end = mesh.opaque_index_count as usize;
+        let cut_end = op_end + mesh.cutout_index_count as usize;
+        for &idx in &mesh.indices[..op_end] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
+            assert!((1.0..=5.0).contains(&x));
+        }
+        for &idx in &mesh.indices[op_end..cut_end] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
+            assert!((7.0..=8.0).contains(&x));
+        }
+        for &idx in &mesh.indices[cut_end..] {
+            let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
+            assert!((10.0..=15.0).contains(&x));
+        }
+    }
+
+    #[test]
+    fn water_depth_shades_shallow_brighter_than_deep_and_preserves_biome_tint() {
+        let water_id = 4u16;
+        let custom_water_id = 5u16;
+        let mut custom_water = unit_cube_model(custom_water_id, RenderPass::Translucent, false, TintKind::Water);
+        custom_water.is_full_cube = false;
+        custom_water.cuboids[0].to = [1.0, 0.875, 1.0];
+        for face in custom_water.cuboids[0].faces.iter_mut().flatten() {
+            face.tint = true;
+            face.cull_face = 255;
+        }
+
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                unit_cube_model(water_id, RenderPass::Translucent, false, TintKind::Water),
+                custom_water,
+            ],
+        };
+
+        let mut sec = empty_section(0);
+        sec.biome_tints = vec![0x91BD59; 64];
+        // Adjacent shallow (depth 1) at x=4, z=2 and deep (depth 8) at x=5, z=2 -> must not greedy-merge.
+        set_block(&mut sec, 4, 12, 2, water_id);
+        for y in 5..=12 {
+            set_block(&mut sec, 5, y, 2, water_id);
+        }
+        // Very deep (depth 12) at x=8, z=2.
+        for y in 1..=12 {
+            set_block(&mut sec, 8, y, 2, water_id);
+        }
+        // Custom 0.875-height water: shallow (depth 1) vs deep (depth 8).
+        set_block(&mut sec, 4, 12, 8, custom_water_id);
+        for y in 5..=12 {
+            set_block(&mut sec, 5, y, 8, custom_water_id);
+        }
+
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+
+        let quad_stride = 4 * FLOATS_PER_VERTEX;
+        let find_top_tint = |x0: f32, x1: f32, y_top: f32, z0: f32| -> [f32; 3] {
+            for q in 0..(mesh.vertices.len() / quad_stride) {
+                let base = q * quad_stride;
+                let v0 = &mesh.vertices[base..base + FLOATS_PER_VERTEX];
+                let v2 = &mesh.vertices[base + 2 * FLOATS_PER_VERTEX..base + 3 * FLOATS_PER_VERTEX];
+                if (v0[1] - y_top).abs() < 1e-4
+                    && (v2[1] - y_top).abs() < 1e-4
+                    && (v0[0] - x0).abs() < 1e-4
+                    && (v2[0] - x1).abs() < 1e-4
+                    && (v0[2] - z0).abs() < 1e-4
+                {
+                    return [v0[9], v0[10], v0[11]];
+                }
+            }
+            panic!("missing water top quad at x={x0}..{x1}, y={y_top}, z={z0}");
+        };
+
+        let shallow_rgb = find_top_tint(4.0, 5.0, 13.0, 2.0);
+        let deep8_rgb = find_top_tint(5.0, 6.0, 13.0, 2.0);
+        let deep12_rgb = find_top_tint(8.0, 9.0, 13.0, 2.0);
+        assert!(shallow_rgb[2] > shallow_rgb[1] && shallow_rgb[1] > shallow_rgb[0]);
+        assert!(deep8_rgb[2] > deep8_rgb[1] && deep8_rgb[1] > deep8_rgb[0]);
+        assert!(shallow_rgb[0] > deep8_rgb[0] && shallow_rgb[1] > deep8_rgb[1] && shallow_rgb[2] > deep8_rgb[2]);
+        assert!(deep8_rgb[1] > deep12_rgb[1] && deep8_rgb[2] > deep12_rgb[2]);
+
+        let custom_shallow = find_top_tint(4.0, 5.0, 12.875, 8.0);
+        let custom_deep8 = find_top_tint(5.0, 6.0, 12.875, 8.0);
+        assert!(custom_shallow[1] > custom_deep8[1] && custom_shallow[2] > custom_deep8[2]);
+
+        // Biome tint remains distinct under depth modulation (warm vs cold water).
+        let warm = modulate_water_depth_rgb([0x43, 0xA8, 0xD5], 6);
+        let cold = modulate_water_depth_rgb([0x39, 0x5B, 0xC8], 6);
+        assert_ne!(warm, cold);
+        assert!(warm[1] > cold[1]);
     }
 }

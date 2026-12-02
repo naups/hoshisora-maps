@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { clamp3dRadius, computePassRanges } from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
-import { blocksPerTile, LruTileCache } from '../src/map2d';
+import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
-import { formatHash, normalizeDimSlug, parseHash } from '../src/types';
+import { formatHash, normalizeDimSlug, parseHash, parseSavedView } from '../src/types';
 
 describe('hash & dimension helpers', () => {
   test('parses and formats full hash round-trip', () => {
@@ -96,16 +96,50 @@ describe('ruler, coords, and tile cache', () => {
 });
 
 describe('3D radius and pass range helpers', () => {
-  test('caps initial 3D radius to <= 2 and splits opaque vs translucent ranges', () => {
+  test('caps initial 3D radius to <= 2 and splits opaque, cutout, and translucent ranges', () => {
     expect(clamp3dRadius(4)).toBe(2);
     expect(clamp3dRadius(1)).toBe(1);
     expect(clamp3dRadius(-3)).toBe(0);
     expect(clamp3dRadius(Number.NaN)).toBe(2);
 
-    expect(computePassRanges(108, 72)).toEqual({ opaqueCount: 72, translucentCount: 36 });
-    expect(computePassRanges(36, 0)).toEqual({ opaqueCount: 0, translucentCount: 36 });
-    expect(computePassRanges(36, undefined)).toEqual({ opaqueCount: 36, translucentCount: 0 });
-    expect(computePassRanges(36, 999)).toEqual({ opaqueCount: 36, translucentCount: 0 });
-    expect(computePassRanges(36, -4)).toEqual({ opaqueCount: 0, translucentCount: 36 });
+    expect(computePassRanges(108, 72, 24)).toEqual({ opaqueCount: 72, cutoutCount: 24, translucentCount: 12 });
+    expect(computePassRanges(108, 72)).toEqual({ opaqueCount: 72, cutoutCount: 0, translucentCount: 36 });
+    expect(computePassRanges(36, 0, 18)).toEqual({ opaqueCount: 0, cutoutCount: 18, translucentCount: 18 });
+    expect(computePassRanges(36, undefined)).toEqual({ opaqueCount: 36, cutoutCount: 0, translucentCount: 0 });
+    expect(computePassRanges(36, 999, 10)).toEqual({ opaqueCount: 36, cutoutCount: 0, translucentCount: 0 });
+    expect(computePassRanges(36, 10, 999)).toEqual({ opaqueCount: 10, cutoutCount: 26, translucentCount: 0 });
+    expect(computePassRanges(36, -4, -2)).toEqual({ opaqueCount: 0, cutoutCount: 0, translucentCount: 36 });
+  });
+});
+
+describe('2D pixel snapping and saved view persistence', () => {
+  test('snaps adjacent tile boundaries to identical physical device pixels', () => {
+    const dpr = 1.25;
+    const tileCss = 512 * 2 ** (-1.37);
+    const origin = 317.43;
+    const a = snapDeviceRect(origin, origin, origin + tileCss, origin + tileCss, dpr);
+    const b = snapDeviceRect(origin + tileCss, origin + tileCss, origin + 2 * tileCss, origin + 2 * tileCss, dpr);
+    expect(a.x + a.w).toBe(b.x);
+    expect(a.y + a.h).toBe(b.y);
+  });
+
+  test('validates and normalizes persisted localStorage view JSON', () => {
+    expect(
+      parseSavedView(
+        JSON.stringify({ dim: 'minecraft:the_nether', mode: '3d', x: 10, y: 70, z: -20, zoom: -1, yaw: 0.5, pitch: 0.4 }),
+      ),
+    ).toEqual({
+      dim: 'the_nether',
+      mode: '3d',
+      x: 10,
+      y: 70,
+      z: -20,
+      zoom: -1,
+      yaw: 0.5,
+      pitch: 0.4,
+    });
+    expect(parseSavedView('{"dim":"overworld","mode":"invalid","x":0,"y":64,"z":0,"zoom":0,"yaw":0,"pitch":0}')).toBeNull();
+    expect(parseSavedView('{bad json')).toBeNull();
+    expect(parseSavedView(null)).toBeNull();
   });
 });

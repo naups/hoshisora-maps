@@ -127,9 +127,12 @@ fn resolve_block_model_inner(
     // 1. Direct blockstate JSON (vanilla or Polymer pack override like farmersdelight:stove or minecraft:note_block)
     let bs_path = resolve_asset_path("blockstates", block_id, "json");
     if let Some(bs_json) = source.read_json(&bs_path) {
-        for apply in select_blockstate_applies(&bs_json, &props) {
-            resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, &mut cuboids);
-        }
+        apply_blockstate_json(source, &bs_json, &props, &mut cuboids);
+    }
+    if cuboids.is_empty()
+        && let Some(vanilla_json) = source.read_vanilla_json(&bs_path)
+    {
+        apply_blockstate_json(source, &vanilla_json, &props, &mut cuboids);
     }
 
     // 2. Manifest explicit model_id (supports PolymerBlock & DisplayEntity item wrappers)
@@ -250,8 +253,19 @@ fn resolve_model_or_item_ref(
     resolve_model_chain(source, model_ref, 0, 0, out);
 }
 
+fn apply_blockstate_json(
+    source: &LayeredAssetSource,
+    bs_json: &Value,
+    props: &BTreeMap<String, String>,
+    cuboids: &mut Vec<ResolvedCuboid>,
+) {
+    for apply in select_blockstate_applies(bs_json, props) {
+        resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, cuboids);
+    }
+}
+
 fn finalize_resolved_model(
-    cuboids: Vec<ResolvedCuboid>,
+    mut cuboids: Vec<ResolvedCuboid>,
     block_id: &str,
     manifest_tint: Option<TintKind>,
 ) -> ResolvedModel {
@@ -259,6 +273,7 @@ fn finalize_resolved_model(
     let mut top_texture = None;
     let mut primary_texture = None;
     let mut has_tinted_face = false;
+    let mut uses_water_tex = false;
 
     for c in &cuboids {
         if let Some(up) = &c.faces[FACE_UP]
@@ -274,13 +289,26 @@ fn finalize_resolved_model(
             if face.tint {
                 has_tinted_face = true;
             }
+            if is_water_texture(&face.tex_id) {
+                uses_water_tex = true;
+            }
         }
     }
 
-    let tint_hint = match manifest_tint {
+    let mut tint_hint = match manifest_tint {
         Some(t) if t != TintKind::None => t,
         _ => infer_block_tint(block_id, has_tinted_face),
     };
+    if is_water_fluid_block(block_id, tint_hint, uses_water_tex) {
+        if tint_hint == TintKind::None {
+            tint_hint = TintKind::Water;
+        }
+        for c in &mut cuboids {
+            for face in c.faces.iter_mut().flatten() {
+                face.tint = true;
+            }
+        }
+    }
 
     ResolvedModel {
         cuboids,
@@ -305,13 +333,34 @@ fn select_blockstate_applies(
         return Vec::new();
     };
 
-    let mut out = Vec::new();
-    for part in multipart {
-        let matches = part
-            .get("when")
-            .is_none_or(|when| eval_multipart_when(when, props));
-        if matches && let Some(apply) = part.get("apply").and_then(parse_variant_apply) {
-            out.push(apply);
+    let collect_applies = |active_props: &BTreeMap<String, String>| -> Vec<VariantApply> {
+        let mut applies = Vec::new();
+        for part in multipart {
+            let matches = part
+                .get("when")
+                .is_none_or(|when| eval_multipart_when(when, active_props));
+            if matches && let Some(apply) = part.get("apply").and_then(parse_variant_apply) {
+                applies.push(apply);
+            }
+        }
+        applies
+    };
+
+    let mut out = collect_applies(props);
+    if out.is_empty() && props.is_empty() {
+        let mut inferred = BTreeMap::new();
+        for part in multipart {
+            if let Some(when) = part.get("when") {
+                collect_default_when_props(when, &mut inferred);
+            }
+        }
+        out = collect_applies(&inferred);
+        if out.is_empty()
+            && let Some(first) = multipart
+                .iter()
+                .find_map(|part| part.get("apply").and_then(parse_variant_apply))
+        {
+            out.push(first);
         }
     }
     out
@@ -407,6 +456,36 @@ fn eval_multipart_when(when: &Value, props: &BTreeMap<String, String>) -> bool {
         }
     }
     true
+}
+
+fn collect_default_when_props(when: &Value, props: &mut BTreeMap<String, String>) {
+    let Some(obj) = when.as_object() else {
+        return;
+    };
+    if let Some(and_list) = obj.get("AND").and_then(Value::as_array) {
+        for sub in and_list {
+            collect_default_when_props(sub, props);
+        }
+        return;
+    }
+    if let Some(or_list) = obj.get("OR").and_then(Value::as_array) {
+        if let Some(first) = or_list.first() {
+            collect_default_when_props(first, props);
+        }
+        return;
+    }
+    for (k, expected_val) in obj {
+        if props.contains_key(k) {
+            continue;
+        }
+        let val = match expected_val {
+            Value::String(s) => s.split('|').next().unwrap_or(s).to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        props.insert(k.clone(), val);
+    }
 }
 
 fn extract_item_model_refs(item_json: &Value, props: &BTreeMap<String, String>) -> Option<Vec<String>> {
@@ -543,9 +622,11 @@ fn resolve_model_chain(
 
     // Find closest elements array (or built-in parent geometry)
     let mut cuboids = Vec::new();
+    let mut saw_explicit_elements = false;
     for (id, maybe_json) in &chain {
         if let Some(json) = maybe_json {
             if let Some(elements) = json.get("elements").and_then(Value::as_array) {
+                saw_explicit_elements = true;
                 for el in elements {
                     if let Some(c) = parse_element(el, &textures) {
                         cuboids.push(c);
@@ -560,7 +641,7 @@ fn resolve_model_chain(
     }
 
     // Handle `builtin/generated` / `item/generated` (`layer0`) or texture-only block models
-    if cuboids.is_empty() && !textures.is_empty() {
+    if !saw_explicit_elements && cuboids.is_empty() && !textures.is_empty() {
         let is_generated = chain
             .iter()
             .any(|(id, _)| id.ends_with("/generated") || id == "minecraft:builtin/generated");
@@ -826,10 +907,47 @@ fn split_ns(id: &str) -> (&str, &str) {
 
 #[must_use]
 pub fn is_air_id(block_id: &str) -> bool {
+    let (base, _) = parse_canonical_key(block_id);
+    matches!(
+        normalize_namespaced_id(base).as_str(),
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:barrier"
+            | "minecraft:light"
+            | "minecraft:structure_void"
+            | "minecraft:moving_piston"
+    )
+}
+
+pub(crate) fn is_water_texture(tex_id: &str) -> bool {
+    let norm = normalize_namespaced_id(tex_id);
+    let path = norm.split_once(':').map_or(norm.as_str(), |(_, p)| p);
+    let key = path.rsplit('/').next().unwrap_or(path);
+    matches!(key, "water" | "water_still" | "water_flow" | "water_overlay")
+}
+
+pub(crate) fn is_submerged_plant_id(block_id: &str) -> bool {
     matches!(
         normalize_namespaced_id(block_id).as_str(),
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        "minecraft:kelp"
+            | "minecraft:kelp_plant"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
     )
+}
+
+pub(crate) fn is_water_fluid_block(
+    block_id: &str,
+    tint: TintKind,
+    uses_water_tex: bool,
+) -> bool {
+    let norm = normalize_namespaced_id(block_id);
+    matches!(
+        norm.as_str(),
+        "minecraft:water" | "minecraft:flowing_water" | "minecraft:bubble_column"
+    ) || uses_water_tex
+        || (tint == TintKind::Water && !is_submerged_plant_id(&norm))
 }
 
 #[must_use]
@@ -1184,7 +1302,7 @@ fn builtin_block_model(
         | "birch_sapling" | "cobweb" | "dead_bush" | "sweet_berry_bush" => {
             make_cross_cuboids(&tex, tint != TintKind::None)
         }
-        "water" | "flowing_water" => {
+        "water" | "flowing_water" | "bubble_column" => {
             let water = "minecraft:block/water_still";
             vec![make_box(
                 [0.0, 0.0, 0.0],
@@ -1559,5 +1677,222 @@ mod tests {
 
         let bench = resolve_block_model(&src, "demo:bench", None).unwrap();
         assert_eq!(bench.cuboids.len(), 1);
+    }
+
+    #[test]
+    fn is_air_id_treats_invisible_technical_blocks_as_air() {
+        for id in [
+            "minecraft:barrier",
+            "barrier",
+            "minecraft:light",
+            "light",
+            "minecraft:light[level=15]",
+            "minecraft:structure_void",
+            "structure_void",
+            "minecraft:moving_piston",
+            "moving_piston",
+        ] {
+            assert!(is_air_id(id), "{id} should be air");
+        }
+        assert!(!is_air_id("minecraft:stone"));
+        assert!(!is_air_id("stone"));
+
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/blockstates/barrier.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/barrier"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/barrier.json".into(),
+            br#"{"textures":{"particle":"minecraft:item/barrier"}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        assert!(resolve_block_model(&src, "minecraft:barrier", None).is_none());
+        assert!(resolve_block_model(&src, "minecraft:light[level=12]", None).is_none());
+        assert!(resolve_block_model(&src, "minecraft:structure_void", None).is_none());
+        assert!(resolve_block_model(&src, "minecraft:moving_piston", None).is_none());
+    }
+
+    #[test]
+    fn empty_explicit_elements_does_not_synthesize_cube() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/polymer/models/block/empty.json".into(),
+            br#"{"textures":{"particle":"polymer:block/empty"},"elements":[]}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/blockstates/empty_direct.json".into(),
+            br#"{"variants":{"":{"model":"polymer:block/empty"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/blockstates/empty_child.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/empty_child"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/empty_child.json".into(),
+            br#"{"parent":"polymer:block/empty","textures":{"extra":"demo:block/unused"}}"#
+                .to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        assert!(resolve_block_model(&src, "demo:empty_direct", None).is_none());
+        assert!(resolve_block_model(&src, "demo:empty_child", None).is_none());
+    }
+
+    #[test]
+    fn partial_overlay_blockstate_falls_back_to_vanilla_json() {
+        let base = std::env::temp_dir().join(format!(
+            "hoshisora_model_overlay_fallback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(base.join("assets/minecraft/models/block")).unwrap();
+        std::fs::write(
+            base.join("assets/minecraft/blockstates/kelp.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/kelp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("assets/minecraft/models/block/kelp.json"),
+            br#"{"parent":"minecraft:block/cross","textures":{"cross":"minecraft:block/kelp"}}"#,
+        )
+        .unwrap();
+
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/blockstates/kelp.json".into(),
+            br#"{"variants":{"age=25":[{"model":"polymer:block/empty"}]}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/polymer/models/block/empty.json".into(),
+            br#"{"textures":{"particle":"polymer:block/empty"},"elements":[]}"#.to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, Some(&base));
+        for key in ["minecraft:kelp[age=3]", "minecraft:kelp", "minecraft:kelp[age=25]"] {
+            let resolved = resolve_block_model(&src, key, None)
+                .unwrap_or_else(|| panic!("{key} should fall back to vanilla kelp.json"));
+            assert_eq!(resolved.cuboids.len(), 2, "{key} should have cross cuboids");
+            assert_eq!(
+                resolved.primary_texture.as_deref(),
+                Some("minecraft:block/kelp")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multipart_bare_block_resolves_default_applies() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/models/block/template_single_face.json".into(),
+            br##"{
+                "textures":{"particle":"#texture"},
+                "elements":[{"from":[0,0,0],"to":[16,16,0],"faces":{"north":{"texture":"#texture","cullface":"north"}}}]
+            }"##
+            .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/brown_mushroom_block.json".into(),
+            br#"{"parent":"minecraft:block/template_single_face","textures":{"texture":"minecraft:block/brown_mushroom_block"}}"#
+                .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/mushroom_block_inside.json".into(),
+            br#"{"parent":"minecraft:block/template_single_face","textures":{"texture":"minecraft:block/mushroom_block_inside"}}"#
+                .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/blockstates/brown_mushroom_block.json".into(),
+            br#"{
+                "multipart": [
+                    {"when":{"north":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block"}},
+                    {"when":{"east":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block","y":90}},
+                    {"when":{"south":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block","y":180}},
+                    {"when":{"west":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block","y":270}},
+                    {"when":{"up":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block","x":270}},
+                    {"when":{"down":"true"},"apply":{"model":"minecraft:block/brown_mushroom_block","x":90}},
+                    {"when":{"north":"false"},"apply":{"model":"minecraft:block/mushroom_block_inside"}}
+                ]
+            }"#
+            .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/vine.json".into(),
+            br##"{"textures":{"vine":"minecraft:block/vine"},"elements":[{"from":[0,0,0.8],"to":[16,16,0.8],"faces":{"north":{"texture":"#vine","tintindex":0}}}]}"##
+                .to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/blockstates/vine.json".into(),
+            br#"{
+                "multipart": [
+                    {"when":{"north":"true"},"apply":{"model":"minecraft:block/vine"}},
+                    {"when":{"east":"false","north":"false","south":"false","up":"false","west":"false"},"apply":{"model":"minecraft:block/vine"}}
+                ]
+            }"#
+            .to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let shroom = resolve_block_model(&src, "minecraft:brown_mushroom_block", None).unwrap();
+        assert_eq!(shroom.cuboids.len(), 6);
+        assert_eq!(
+            shroom.top_texture.as_deref(),
+            Some("minecraft:block/brown_mushroom_block")
+        );
+
+        let vine = resolve_block_model(&src, "minecraft:vine", None).unwrap();
+        assert!(!vine.cuboids.is_empty());
+        assert_eq!(vine.tint_hint, TintKind::Foliage);
+    }
+
+    #[test]
+    fn water_model_forces_face_tint_and_water_tint_kind() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/blockstates/water.json".into(),
+            br#"{"variants":{"":{"model":"minecraft:block/water"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/water.json".into(),
+            br#"{"textures":{"particle":"block/water_still"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/pool.json".into(),
+            br#"{"textures":{"all":"demo:block/pool"}}"#.to_vec(),
+        );
+
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let water = resolve_block_model(&src, "minecraft:water", None).unwrap();
+        assert_eq!(water.tint_hint, TintKind::Water);
+        assert!(!water.cuboids.is_empty());
+        for c in &water.cuboids {
+            for face in c.faces.iter().flatten() {
+                assert!(face.tint, "water face should force tint=true");
+            }
+        }
+
+        let manifest_water = BlockAppearanceEntry {
+            visual_kind: VisualKind::Vanilla,
+            client_blockstate: None,
+            model_id: Some("demo:block/pool".into()),
+            textures: BTreeMap::new(),
+            tint: TintKind::Water,
+            light_emission: 0,
+            opaque: true,
+            waterlogged: true,
+        };
+        let pool = resolve_block_model(&src, "demo:pool", Some(&manifest_water)).unwrap();
+        assert_eq!(pool.tint_hint, TintKind::Water);
+        for c in &pool.cuboids {
+            for face in c.faces.iter().flatten() {
+                assert!(face.tint, "TintKind::Water face should force tint=true");
+            }
+        }
     }
 }

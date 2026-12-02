@@ -10,12 +10,14 @@ import type {
   PublicMarker,
   ViewMode,
 } from './types';
-import { formatHash, getBasePath, normalizeDimSlug, parseHash } from './types';
+import { formatHash, getBasePath, normalizeDimSlug, parseHash, parseSavedView } from './types';
 
 interface Bridge3DController {
   setState(opts: { dim: string; x: number; y: number; z: number; night: boolean }): void;
   destroy(): void;
 }
+
+const VIEW_STORAGE_KEY = 'hoshisora-maps:view:v1';
 
 const DEFAULT_META: MapMetaResponse = {
   version: '0.1.0',
@@ -50,6 +52,11 @@ const playersPanel = document.getElementById('players-panel') as HTMLElement;
 const followPill = document.getElementById('follow-pill') as HTMLElement;
 const followName = document.getElementById('follow-name') as HTMLElement;
 const followStop = document.getElementById('follow-stop') as HTMLButtonElement;
+const pickPill = document.getElementById('pick-pill') as HTMLElement;
+const pickCoords = document.getElementById('pick-coords') as HTMLElement;
+const pick3dBtn = document.getElementById('pick-3d-btn') as HTMLButtonElement;
+const pickClose = document.getElementById('pick-close') as HTMLButtonElement;
+const touch3dPad = document.getElementById('touch-3d-pad') as HTMLElement;
 const controls3dHint = document.getElementById('controls-3d-hint') as HTMLElement;
 const toastEl = document.getElementById('toast') as HTMLElement;
 
@@ -57,9 +64,13 @@ let meta: MapMetaResponse = DEFAULT_META;
 let markers: PublicMarker[] = [];
 let players: BrowserPlayer[] = [];
 let followUuid: string | null = null;
+let pickedLoc: { dim: string; x: number; z: number } | null = null;
 let bridge3d: Bridge3DController | null = null;
 let hashTimer: number | null = null;
+let viewSaveTimer: number | null = null;
 let toastTimer: number | null = null;
+let viewYaw = 0.7;
+let viewPitch = 0.55;
 
 const state: CameraState = {
   dim: 'overworld',
@@ -94,6 +105,45 @@ function scheduleHashSync(): void {
     hashTimer = null;
     history.replaceState(null, '', formatHash(state));
   }, 220);
+}
+
+function scheduleViewPersist(): void {
+  if (viewSaveTimer !== null) clearTimeout(viewSaveTimer);
+  viewSaveTimer = window.setTimeout(() => {
+    viewSaveTimer = null;
+    try {
+      localStorage.setItem(
+        VIEW_STORAGE_KEY,
+        JSON.stringify({
+          dim: state.dim,
+          mode: state.mode,
+          x: Math.round(state.x * 100) / 100,
+          y: Math.round(state.y * 100) / 100,
+          z: Math.round(state.z * 100) / 100,
+          zoom: Math.round(state.zoom * 100) / 100,
+          yaw: Math.round(viewYaw * 1000) / 1000,
+          pitch: Math.round(viewPitch * 1000) / 1000,
+        }),
+      );
+    } catch {
+      // Ignore storage quota / privacy errors
+    }
+  }, 250);
+}
+
+function clearPicked(): void {
+  pickedLoc = null;
+  pickPill.hidden = true;
+  map2d.setPickedLocation(null);
+}
+
+function setPicked(x: number, z: number): void {
+  const bx = Math.round(x);
+  const bz = Math.round(z);
+  pickedLoc = { dim: state.dim, x: bx, z: bz };
+  pickCoords.textContent = `X ${bx}, Z ${bz}`;
+  pickPill.hidden = false;
+  map2d.setPickedLocation(pickedLoc);
 }
 
 function updateCoordsReadout(x: number, z: number): void {
@@ -178,7 +228,7 @@ function renderPlayersList(): void {
         followUuid = p.uuid;
         followName.textContent = p.name;
         followPill.hidden = false;
-        jumpTo({ dim: p.dimension, x: p.x, y: p.y, z: p.z });
+        jumpTo({ dim: p.dimension, x: p.x, y: p.y, z: p.z }, true);
       });
       li.append(btn);
       return li;
@@ -209,17 +259,24 @@ const live = new LiveClient(base, {
 
 const tools = initTools({
   getState: () => ({ dim: state.dim, x: state.x, y: state.y, z: state.z, zoom: state.zoom }),
+  is3dMode: () => state.mode === '3d',
+  exit3dMode: () => { void setViewMode('2d'); },
+  focusActiveMap: () => (state.mode === '3d' ? canvas3d : canvas2d).focus(),
+  onRulerActivate: () => clearPicked(),
   getMarkers: () => markers,
   getPlayers: () => players,
   jumpTo: (t) => {
     if (t.followUuid) {
-      followUuid = t.followUuid;
       const p = players.find((pl) => pl.uuid === t.followUuid);
-      followName.textContent = p?.name ?? '';
-      followPill.hidden = !p;
-    } else {
-      stopFollowing();
+      if (p) {
+        followUuid = t.followUuid;
+        followName.textContent = p.name;
+        followPill.hidden = false;
+        jumpTo(t, true);
+        return;
+      }
     }
+    stopFollowing();
     jumpTo(t);
   },
   onRulerChange: (pts) => map2d.setRuler(pts),
@@ -232,27 +289,49 @@ const map2d = new Map2D(canvas2d, base, live, {
     state.z = z;
     state.zoom = zoom;
     scheduleHashSync();
+    scheduleViewPersist();
   },
   onHoverCoord: (x, z) => {
     if (state.mode === '2d') updateCoordsReadout(x, z);
   },
   onClickWorld: (x, z) => {
-    if (tools.isRulerActive()) tools.addRulerPoint(x, z);
+    if (tools.isRulerActive()) {
+      tools.addRulerPoint(x, z);
+    } else {
+      setPicked(x, z);
+    }
+  },
+  onContextMenu: () => {
+    if (!tools.isRulerActive()) return false;
+    tools.undoRulerPoint();
+    return true;
   },
   onUserInteract: () => stopFollowing(),
 });
 
 function stopFollowing(): void {
   followUuid = null;
+  followName.textContent = '';
   followPill.hidden = true;
 }
 followStop.addEventListener('click', stopFollowing);
+pickClose.addEventListener('click', clearPicked);
+pick3dBtn.addEventListener('click', () => {
+  if (!pickedLoc) return;
+  const target = pickedLoc;
+  clearPicked();
+  state.dim = target.dim;
+  state.x = target.x;
+  state.z = target.z;
+  void setViewMode('3d');
+});
 
 function applyStateToActiveView(): void {
   syncLayerControls();
   renderDimMenu();
   updateCoordsReadout(state.x, state.z);
   scheduleHashSync();
+  scheduleViewPersist();
 
   if (state.mode === '2d') {
     map2d.setView(state.dim, state.x, state.z, state.zoom, state.layer);
@@ -283,6 +362,7 @@ function jumpTo(
 function switchDimension(slug: string): void {
   if (slug === state.dim) return;
   stopFollowing();
+  clearPicked();
   withViewTransition(() => {
     state.dim = slug;
     tools.refreshRuler();
@@ -295,6 +375,7 @@ async function setViewMode(mode: ViewMode): Promise<void> {
   state.mode = mode;
 
   if (mode === '3d') {
+    clearPicked();
     viewModeBtn.disabled = true;
     viewModeBtn.textContent = 'Loading 3D…';
     try {
@@ -303,6 +384,7 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         canvas2d.hidden = true;
         canvas3d.hidden = false;
         controls3dHint.hidden = false;
+        touch3dPad.hidden = false;
         viewModeBtn.textContent = '2D View';
         viewModeBtn.disabled = false;
       }, canvas3d);
@@ -314,14 +396,19 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         x: state.x,
         y: state.y,
         z: state.z,
+        yaw: viewYaw,
+        pitch: viewPitch,
         night: state.layer === 1,
         maxRadius: Math.min(2, meta.max_3d_chunk_radius || 2),
-        onPositionChange: (x, y, z) => {
+        onPositionChange: (x, y, z, yaw, pitch) => {
           state.x = x;
           state.y = y;
           state.z = z;
+          if (yaw !== undefined) viewYaw = yaw;
+          if (pitch !== undefined) viewPitch = pitch;
           updateCoordsReadout(x, z);
           scheduleHashSync();
+          scheduleViewPersist();
         },
         onError: (err) => {
           showToast(err);
@@ -331,6 +418,10 @@ async function setViewMode(mode: ViewMode): Promise<void> {
     } catch (err) {
       viewModeBtn.disabled = false;
       viewModeBtn.textContent = '3D View';
+      canvas3d.hidden = true;
+      canvas2d.hidden = false;
+      controls3dHint.hidden = true;
+      touch3dPad.hidden = true;
       state.mode = '2d';
       showToast(err instanceof Error ? err.message : 'Failed to initialize 3D view');
     }
@@ -341,11 +432,13 @@ async function setViewMode(mode: ViewMode): Promise<void> {
       canvas3d.hidden = true;
       canvas2d.hidden = false;
       controls3dHint.hidden = true;
+      touch3dPad.hidden = true;
       viewModeBtn.textContent = '3D View';
     }, canvas2d);
     applyStateToActiveView();
   }
   scheduleHashSync();
+  scheduleViewPersist();
 }
 
 viewModeBtn.addEventListener('click', () => {
@@ -379,17 +472,39 @@ async function fetchMarkers(): Promise<void> {
 
 async function boot(): Promise<void> {
   const initialHash = parseHash(location.hash);
-  if (initialHash?.dim) state.dim = initialHash.dim;
-  if (initialHash?.x !== undefined) state.x = initialHash.x;
-  if (initialHash?.y !== undefined) state.y = initialHash.y;
-  if (initialHash?.z !== undefined) state.z = initialHash.z;
-  if (initialHash?.zoom !== undefined) state.zoom = initialHash.zoom;
+  let savedView: ReturnType<typeof parseSavedView> = null;
+  if (!initialHash) {
+    try {
+      savedView = parseSavedView(localStorage.getItem(VIEW_STORAGE_KEY));
+    } catch {
+      savedView = null;
+    }
+  }
+
+  if (initialHash) {
+    if (initialHash.dim) state.dim = initialHash.dim;
+    if (initialHash.x !== undefined) state.x = initialHash.x;
+    if (initialHash.y !== undefined) state.y = initialHash.y;
+    if (initialHash.z !== undefined) state.z = initialHash.z;
+    if (initialHash.zoom !== undefined) state.zoom = initialHash.zoom;
+  } else if (savedView) {
+    state.dim = savedView.dim;
+    state.x = savedView.x;
+    state.y = savedView.y;
+    state.z = savedView.z;
+    state.zoom = savedView.zoom;
+    viewYaw = savedView.yaw;
+    viewPitch = savedView.pitch;
+  }
 
   try {
     const res = await fetch(`${base}/api/v1/meta`);
     if (res.ok) {
       meta = (await res.json()) as MapMetaResponse;
-      if (!initialHash) {
+      if (!meta.dimensions.some((d) => d.slug === state.dim)) {
+        state.dim = meta.dimensions[0]!.slug;
+      }
+      if (!initialHash && !savedView) {
         state.x = meta.spawn.x;
         state.y = meta.spawn.y;
         state.z = meta.spawn.z;
@@ -410,7 +525,8 @@ async function boot(): Promise<void> {
   live.start();
   void fetchMarkers();
 
-  if (initialHash?.mode === '3d') {
+  const initialMode = initialHash?.mode ?? savedView?.mode ?? '2d';
+  if (initialMode === '3d') {
     await setViewMode('3d');
   }
 }

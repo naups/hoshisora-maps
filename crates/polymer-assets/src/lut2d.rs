@@ -1,7 +1,6 @@
 use crate::pack::{LayeredAssetSource, normalize_namespaced_id};
 use hoshisora_protocol::TintKind;
 use image::RgbaImage;
-use xxhash_rust::xxh3::xxh3_64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockColorInfo {
@@ -402,7 +401,7 @@ pub fn fallback_texture_rgba(tex_id: &str) -> [u8; 4] {
         "red_sand" | "red_sandstone" => [190, 102, 33, 255],
         "gravel" => [131, 127, 126, 255],
         "clay" => [160, 166, 179, 255],
-        "water_still" | "water_flow" => [63, 118, 228, 180],
+        "water_still" | "water_flow" => [63, 118, 228, 178],
         "lava_still" | "lava_flow" => [212, 90, 18, 255],
         "bedrock" => [85, 85, 85, 255],
         "obsidian" => [20, 18, 30, 255],
@@ -436,13 +435,9 @@ pub fn fallback_texture_rgba(tex_id: &str) -> [u8; 4] {
             if key.contains("leaves") {
                 [160, 160, 160, 255]
             } else if key.contains("water") {
-                [63, 118, 228, 180]
+                [63, 118, 228, 178]
             } else {
-                let h = xxh3_64(norm.as_bytes());
-                let r = 80 + ((h & 0x7F) as u8);
-                let g = 80 + (((h >> 8) & 0x7F) as u8);
-                let b = 80 + (((h >> 16) & 0x7F) as u8);
-                [r, g, b, 255]
+                [126, 128, 132, 255]
             }
         }
     }
@@ -506,5 +501,18 @@ mod tests {
         assert_eq!(maps.sample_tint("minecraft:cherry_grove", TintKind::Foliage), [0xB6, 0xDB, 0x61]);
         assert_eq!(maps.sample_tint("minecraft:warm_ocean", TintKind::Water), [0x43, 0xD5, 0xEE]);
         assert_eq!(maps.sample_tint("plains", TintKind::Constant(0x112233)), [0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn fallback_texture_rgba_returns_muted_neutral_gray_for_unknown() {
+        assert_eq!(
+            fallback_texture_rgba("demo:block/missing_custom_texture"),
+            [126, 128, 132, 255]
+        );
+        assert_eq!(
+            fallback_texture_rgba("minecraft:block/some_unmapped_block"),
+            [126, 128, 132, 255]
+        );
+        assert!(fallback_texture_rgba("minecraft:block/water_still")[3] <= 178);
     }
 }

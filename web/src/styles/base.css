@@ -41,6 +41,10 @@
   canvas {
     display: block;
   }
+
+  [hidden] {
+    display: none !important;
+  }
 }
 
 @layer tokens {
@@ -93,10 +97,6 @@
 
   .map-canvas:active {
     cursor: grabbing;
-  }
-
-  .map-canvas[hidden] {
-    display: none;
   }
 
   .hud-shell {

@@ -98,6 +98,10 @@ export function saveBookmarks(items: Bookmark[]): void {
 
 export interface ToolsDeps {
   getState: () => { dim: string; x: number; y: number; z: number; zoom: number };
+  is3dMode: () => boolean;
+  exit3dMode: () => void;
+  focusActiveMap: () => void;
+  onRulerActivate?: () => void;
   getMarkers: () => PublicMarker[];
   getPlayers: () => BrowserPlayer[];
   jumpTo: (target: { dim?: string; x: number; y?: number; z: number; zoom?: number; followUuid?: string }) => void;
@@ -108,6 +112,7 @@ export interface ToolsDeps {
 export function initTools(deps: ToolsDeps): {
   isRulerActive: () => boolean;
   addRulerPoint: (x: number, z: number) => void;
+  undoRulerPoint: () => void;
   refreshRuler: () => void;
 } {
   let rulerActive = false;
@@ -119,6 +124,7 @@ export function initTools(deps: ToolsDeps): {
   const rulerStats = document.getElementById('ruler-stats') as HTMLElement;
   const rulerUndo = document.getElementById('ruler-undo') as HTMLButtonElement;
   const rulerClear = document.getElementById('ruler-clear') as HTMLButtonElement;
+  const rulerDone = document.getElementById('ruler-done') as HTMLButtonElement;
 
   const renderRuler = () => {
     deps.onRulerChange(rulerPoints);
@@ -129,7 +135,7 @@ export function initTools(deps: ToolsDeps): {
     rulerCard.hidden = false;
     const m = calcRulerMetrics(rulerPoints, deps.getState().dim);
     const rows: Array<[string, string]> = [
-      ['Points', `${m.points} (click map)`],
+      ['Points', String(m.points)],
       ['Euclidean', `${m.euclidean.toFixed(1)} b`],
       ['Manhattan', `${Math.round(m.manhattan)} b`],
       ['Area', `${Math.round(m.areaBlocks)} b² (${m.areaChunks.toFixed(1)} ch²)`],
@@ -146,18 +152,37 @@ export function initTools(deps: ToolsDeps): {
     );
   };
 
-  rulerBtn.addEventListener('click', () => {
-    rulerActive = !rulerActive;
+  const setRulerActive = (active: boolean) => {
+    if (rulerActive === active) return;
+    rulerActive = active;
     rulerBtn.setAttribute('aria-pressed', String(rulerActive));
+    if (rulerActive) {
+      deps.onRulerActivate?.();
+      if (deps.is3dMode()) {
+        deps.exit3dMode();
+        deps.showToast('Switched to 2D mode for Ruler');
+      }
+    }
     renderRuler();
-  });
-  rulerUndo.addEventListener('click', () => {
+  };
+
+  const undoRulerPoint = () => {
+    if (rulerPoints.length === 0) return;
     rulerPoints.pop();
     renderRuler();
+  };
+
+  rulerBtn.addEventListener('click', () => {
+    setRulerActive(!rulerActive);
   });
+  rulerUndo.addEventListener('click', undoRulerPoint);
   rulerClear.addEventListener('click', () => {
     rulerPoints = [];
     renderRuler();
+  });
+  rulerDone.addEventListener('click', () => {
+    setRulerActive(false);
+    deps.focusActiveMap();
   });
 
   // Bookmarks
@@ -250,7 +275,24 @@ export function initTools(deps: ToolsDeps): {
       if (outsideDown && isOutside(e)) dialog.close();
     });
   }
-  dialog.addEventListener('close', () => { dialog.returnValue = ''; });
+  const releaseSearchFocus = () => {
+    searchInput.blur();
+    searchBtn.blur();
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+      document.activeElement.blur();
+    }
+    deps.focusActiveMap();
+  };
+
+  dialog.addEventListener('close', () => {
+    dialog.returnValue = '';
+    releaseSearchFocus();
+    queueMicrotask(() => {
+      if (!dialog.open) releaseSearchFocus();
+    });
+  });
+
+  let topSearchAction: (() => void) | null = null;
 
   const renderSearch = () => {
     const q = searchInput.value.trim().toLowerCase();
@@ -296,6 +338,8 @@ export function initTools(deps: ToolsDeps): {
       }
     }
 
+    topSearchAction = items[0]?.run ?? null;
+
     if (items.length === 0) {
       const li = document.createElement('li');
       li.className = 'muted';
@@ -335,10 +379,32 @@ export function initTools(deps: ToolsDeps): {
 
   searchBtn.addEventListener('click', openSearch);
   searchInput.addEventListener('input', renderSearch);
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && topSearchAction) {
+      e.preventDefault();
+      const action = topSearchAction;
+      dialog.close();
+      action();
+    }
+  });
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openSearch();
+      return;
+    }
+    if (e.key === 'Escape' && rulerActive && !dialog.open) {
+      let hasPopover = false;
+      try {
+        hasPopover = document.querySelector('[popover]:popover-open') !== null;
+      } catch {
+        hasPopover = false;
+      }
+      if (!hasPopover) {
+        e.preventDefault();
+        setRulerActive(false);
+        deps.focusActiveMap();
+      }
     }
   });
 
@@ -348,6 +414,7 @@ export function initTools(deps: ToolsDeps): {
       rulerPoints.push({ x: Math.round(x), z: Math.round(z) });
       renderRuler();
     },
+    undoRulerPoint,
     refreshRuler: renderRuler,
   };
 }

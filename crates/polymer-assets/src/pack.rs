@@ -69,6 +69,15 @@ impl LayeredAssetSource {
         serde_json::from_slice(bytes.as_ref()).ok()
     }
 
+    /// Reads JSON directly from the base vanilla directory, bypassing any overlay pack.
+    #[must_use]
+    pub fn read_vanilla_json(&self, rel_path: &str) -> Option<serde_json::Value> {
+        let clean = sanitize_rel_path(rel_path)?;
+        let dir = self.vanilla_dir.as_ref()?;
+        let bytes = std::fs::read(dir.join(clean)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
     #[must_use]
     pub fn contains(&self, rel_path: &str) -> bool {
         let Some(clean) = sanitize_rel_path(rel_path) else {
@@ -202,6 +211,11 @@ mod tests {
             .unwrap();
         assert_eq!(stone["source"], "overlay");
 
+        let stone_vanilla = src
+            .read_vanilla_json("assets/minecraft/models/block/stone.json")
+            .unwrap();
+        assert_eq!(stone_vanilla["source"], "vanilla");
+
         let dirt = src
             .read_json("assets/minecraft/models/block/dirt.json")
             .unwrap();
@@ -209,6 +223,8 @@ mod tests {
 
         assert!(src.read_bytes("../secret").is_none());
         assert!(src.read_bytes("/etc/passwd").is_none());
+        assert!(src.read_vanilla_json("../secret").is_none());
+        assert!(src.read_vanilla_json("/etc/passwd").is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

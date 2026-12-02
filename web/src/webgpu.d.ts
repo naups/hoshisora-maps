@@ -41,6 +41,9 @@ interface GPURenderPipelineDescriptor {
     topology?: string;
     cullMode?: 'none' | 'front' | 'back';
   };
+  multisample?: {
+    count?: number;
+  };
   depthStencil?: {
     format: string;
     depthWriteEnabled?: boolean;
@@ -77,7 +80,7 @@ interface GPUDevice {
   queue: GPUQueue;
   createShaderModule(desc: { code: string }): GPUShaderModule;
   createBuffer(desc: { size: number; usage: number }): GPUBuffer;
-  createTexture(desc: { size: [number, number, number]; format: string; usage: number }): GPUTexture;
+  createTexture(desc: { size: [number, number, number]; format: string; usage: number; sampleCount?: number }): GPUTexture;
   createSampler(desc: { magFilter: string; minFilter: string }): GPUSampler;
   createBindGroupLayout(desc: { entries: unknown[] }): GPUBindGroupLayout;
   createPipelineLayout(desc: { bindGroupLayouts: GPUBindGroupLayout[] }): GPUPipelineLayout;

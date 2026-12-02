@@ -28,6 +28,11 @@ impl ChunkMesh {
     pub fn opaque_index_count(&self) -> u32 {
         self.buffers.opaque_index_count
     }
+
+    #[wasm_bindgen(getter)]
+    pub fn cutout_index_count(&self) -> u32 {
+        self.buffers.cutout_index_count
+    }
 }
 
 #[wasm_bindgen]
@@ -106,16 +111,22 @@ mod tests {
         assert!(wgsl.contains("@location(0)"));
         assert!(wgsl.contains("@location(1)"));
         assert!(wgsl.contains("@location(2)"));
+        assert!(wgsl.contains("@location(3)"));
         assert!(wgsl.contains("vec3<f32>"));
         assert!(wgsl.contains("vec2<f32>"));
+        assert!(wgsl.contains("vec4<f32>"));
+        assert!(wgsl.contains("fract("));
+        assert!(wgsl.contains("textureDimensions("));
 
         let vert = glsl_vertex_shader();
         assert!(vert.contains("#version 300 es"));
         assert!(vert.contains("location=0"));
         assert!(vert.contains("a_pos"));
         assert!(vert.contains("location=1"));
-        assert!(vert.contains("a_uv"));
+        assert!(vert.contains("a_local_uv"));
         assert!(vert.contains("location=2"));
+        assert!(vert.contains("a_tile_rect"));
+        assert!(vert.contains("location=3"));
         assert!(vert.contains("a_tint"));
         assert!(vert.contains("uniform mat4 u_viewProj"));
 
@@ -125,6 +136,8 @@ mod tests {
         assert!(frag.contains("uniform vec4 u_sun"));
         assert!(frag.contains("uniform float u_translucent"));
         assert!(frag.contains("out vec4 fragColor"));
+        assert!(frag.contains("fract("));
+        assert!(frag.contains("textureSize("));
     }
 
     #[test]
@@ -182,8 +195,9 @@ mod tests {
         let zst = wrap_zstd_raw_frame(&encode_h3db(&[chunk]));
         let mesh = engine.mesh_chunk_zst_buffers(&zst).unwrap();
         // 2x1x1 stone prism merges into 6 quads (24 verts, 36 indices)
-        assert_eq!(mesh.vertices.len(), 24 * 8);
+        assert_eq!(mesh.vertices.len(), 24 * mesher::FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 36);
         assert_eq!(mesh.opaque_index_count, 36);
+        assert_eq!(mesh.cutout_index_count, 0);
     }
 }
