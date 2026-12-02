@@ -193,7 +193,7 @@ Uji langsung di browser nyata melalui `https://map.gapin.my.id/` (Chrome/Edge We
 
 ## 5. Checklist Definition of Done (`PLAN2.md`) & Rollback Aman
 
-- [ ] **Staging & Polish (Tahap 7–8):** `--region-range` aktif, `CompressionLayer` aktif (`models.bin` wire `< 1 MB`), 3D translucent water/glass pass akurat, preview HTTPS lolos QA desktop & mobile.
+- [ ] **Staging & Polish (Tahap 7–8):** `--region-range` aktif, `CompressionLayer` aktif (`models.bin` wire `335 KB` br / `630 KB` gzip), 3D translucent water/glass pass aktif, preview HTTPS `https://map.gapin.my.id/` aktif (menunggu QA browser desktop & mobile user sebelum lanjut Tahap 9).
 - [ ] **Companion Mod Live (Tahap 9):** `hoshisora-maps-companion.jar` aktif di MC 26.2 tanpa error, `hoshisora-maps-manifest.json` terekspor, 5 filter privasi + skin Mojang/`SkinRestorer`/`Ely.by` + `/map marker` + WS/SSE fallback terverifikasi nyata.
 - [ ] **Produksi & Full Render (Tahap 10):** `cargo clean` membebaskan `1.2 GB`, `hoshisora-maps.service` aktif (`RSS ≤ 256 MB`), `map.gapin.my.id` berjalan di balik SafeLine WAF `:19008` (Zero-502 fallback aktif), seluruh `14.026` region ter-render aman tanpa drop TPS MC.
 
