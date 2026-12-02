@@ -46,7 +46,7 @@ jobs:
           cargo build -p wasm-3d --target wasm32-unknown-unknown --release
           mkdir -p web/public/wasm
           wasm-bindgen --target web --out-dir web/public/wasm target/wasm32-unknown-unknown/release/wasm_3d.wasm
-          wasm-opt -Oz -o web/public/wasm/wasm_3d_bg.wasm web/public/wasm/wasm_3d_bg.wasm
+          wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals -o web/public/wasm/wasm_3d_bg.wasm web/public/wasm/wasm_3d_bg.wasm
           ls -lh web/public/wasm/wasm_3d_bg.wasm
           WASM_SIZE=$(wc -c < web/public/wasm/wasm_3d_bg.wasm)
           test "$WASM_SIZE" -lt 256000
