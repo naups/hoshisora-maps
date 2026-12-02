@@ -1,0 +1,14 @@
+[package]
+name = "wasm-3d"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hoshisora-protocol = { path = "../hoshisora-protocol", default-features = false }
+ruzstd = { workspace = true }
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+thiserror = { workspace = true }

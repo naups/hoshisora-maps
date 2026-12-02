@@ -1,0 +1,15 @@
+[package]
+name = "hoshisora-protocol"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["config"]
+config = ["dep:toml"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+toml = { workspace = true, optional = true }

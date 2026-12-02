@@ -1,0 +1,171 @@
+use crate::{DimensionId, HiddenZone, ProtocolError, PublicMarker};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub minecraft: MinecraftConfig,
+    #[serde(default)]
+    pub render: RenderConfig,
+    #[serde(default)]
+    pub privacy: PrivacyConfig,
+    #[serde(default)]
+    pub markers: Vec<PublicMarker>,
+}
+
+impl AppConfig {
+    pub fn from_toml_str(s: &str) -> Result<Self, ProtocolError> {
+        Ok(toml::from_str(s)?)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_base_path")]
+    pub base_path: String,
+    #[serde(default = "default_trusted_proxies")]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_web_dir")]
+    pub web_dir: PathBuf,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    #[serde(default = "default_assets_cache_dir")]
+    pub assets_cache_dir: PathBuf,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            base_path: default_base_path(),
+            trusted_proxies: default_trusted_proxies(),
+            web_dir: default_web_dir(),
+            data_dir: default_data_dir(),
+            assets_cache_dir: default_assets_cache_dir(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MinecraftConfig {
+    #[serde(default = "default_world_dir")]
+    pub world_dir: PathBuf,
+    #[serde(default = "default_polymer_pack")]
+    pub polymer_pack: PathBuf,
+    #[serde(default = "default_manifest_path")]
+    pub manifest_path: PathBuf,
+    #[serde(default = "default_live_socket")]
+    pub live_socket: PathBuf,
+    #[serde(default = "default_dimensions")]
+    pub dimensions: Vec<DimensionId>,
+}
+
+impl Default for MinecraftConfig {
+    fn default() -> Self {
+        Self {
+            world_dir: default_world_dir(),
+            polymer_pack: default_polymer_pack(),
+            manifest_path: default_manifest_path(),
+            live_socket: default_live_socket(),
+            dimensions: default_dimensions(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderConfig {
+    #[serde(default = "default_worker_threads")]
+    pub worker_threads: usize,
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval_secs: u64,
+    #[serde(default = "default_chunk3d_cache_mb")]
+    pub chunk3d_cache_mb: usize,
+    #[serde(default = "default_max_3d_radius")]
+    pub max_3d_chunk_radius: u8,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            worker_threads: default_worker_threads(),
+            scan_interval_secs: default_scan_interval(),
+            chunk3d_cache_mb: default_chunk3d_cache_mb(),
+            max_3d_chunk_radius: default_max_3d_radius(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrivacyConfig {
+    #[serde(default)]
+    pub hidden_zones: Vec<HiddenZone>,
+}
+
+fn default_bind() -> String {
+    "127.0.0.1:8125".into()
+}
+fn default_base_path() -> String {
+    "/".into()
+}
+fn default_trusted_proxies() -> Vec<String> {
+    vec!["127.0.0.1/32".into(), "::1/128".into()]
+}
+fn default_web_dir() -> PathBuf {
+    PathBuf::from("web/dist")
+}
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("data")
+}
+fn default_assets_cache_dir() -> PathBuf {
+    PathBuf::from("assets-cache")
+}
+fn default_world_dir() -> PathBuf {
+    PathBuf::from("/home/nnaup/Server/Game/Hoshisora_26.2/world")
+}
+fn default_polymer_pack() -> PathBuf {
+    PathBuf::from("/srv/https/cdn/files/game/minecraft/polymer/resources+pack.zip")
+}
+fn default_manifest_path() -> PathBuf {
+    PathBuf::from("/home/nnaup/Server/Game/Hoshisora_26.2/world/hoshisora-maps-manifest.json")
+}
+fn default_live_socket() -> PathBuf {
+    PathBuf::from("/run/user/1000/hoshisora-maps.sock")
+}
+fn default_dimensions() -> Vec<DimensionId> {
+    vec![
+        DimensionId::Overworld,
+        DimensionId::TheNether,
+        DimensionId::TheEnd,
+    ]
+}
+fn default_worker_threads() -> usize {
+    2
+}
+fn default_scan_interval() -> u64 {
+    300
+}
+fn default_chunk3d_cache_mb() -> usize {
+    64
+}
+fn default_max_3d_radius() -> u8 {
+    4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_example_config() {
+        let raw = include_str!("../../../config.example.toml");
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.server.bind, "127.0.0.1:8125");
+        assert_eq!(cfg.render.worker_threads, 2);
+        assert_eq!(cfg.minecraft.dimensions.len(), 3);
+    }
+}

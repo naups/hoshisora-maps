@@ -1,0 +1,12 @@
+[package]
+name = "mc-anvil"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hoshisora-protocol = { workspace = true }
+fastnbt = { workspace = true }
+flate2 = { workspace = true }
+lz4_flex = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

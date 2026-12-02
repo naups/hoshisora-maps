@@ -1,0 +1,538 @@
+use clap::{Parser, Subcommand};
+use hoshisora_cli::live_ingest::{LiveStateInner, spawn_uds_listener};
+use hoshisora_cli::proxy_gen::{ProxyOptions, ProxyTarget, generate_proxy_config};
+use hoshisora_cli::server::{AppState, build_router};
+use hoshisora_protocol::{AppConfig, BlockAppearanceManifest, DimensionId};
+use polymer_assets::{AssetRegistry, ensure_vanilla_assets};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tile_engine::{RenderOptions, db_path_for_dimension, render_dimension};
+use tokio::time::MissedTickBehavior;
+use tracing_subscriber::EnvFilter;
+
+type DynError = Box<dyn std::error::Error + Send + Sync>;
+
+const MC_VERSION: &str = "26.2";
+
+#[derive(Parser)]
+#[command(
+    name = "hoshisora-maps",
+    version,
+    about = "Hoshisora Maps 2D/3D Minecraft map daemon and CLI"
+)]
+struct Cli {
+    /// Path to TOML configuration file (falls back to defaults if config.toml is absent)
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Download/cache vanilla 26.2 assets and build Polymer atlas.webp & models.bin
+    SetupAssets,
+    /// Render 2D map tiles for configured dimensions
+    Render {
+        /// Re-render all regions ignoring stored timestamps
+        #[arg(long)]
+        full: bool,
+        /// Render only a single dimension (e.g. overworld, minecraft:the_nether)
+        #[arg(long)]
+        dim: Option<String>,
+        /// Render only a single region (rx,rz)
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            value_parser = parse_region_coords,
+            value_name = "RX,RZ"
+        )]
+        region: Option<(i32, i32)>,
+    },
+    /// Start the HTTP/WS/SSE server, UDS live listener, and periodic incremental renderer
+    Serve,
+    /// Generate reverse proxy or WAF configuration for Caddy, Nginx, or SafeLine
+    ProxyConfig {
+        #[arg(long, value_enum)]
+        target: ProxyTarget,
+        #[arg(long)]
+        domain: String,
+        #[arg(long, default_value_t = 8125)]
+        port: u16,
+        #[arg(long)]
+        waf_port: Option<u16>,
+        #[arg(long, default_value = "/")]
+        base_path: String,
+        #[arg(long)]
+        safeline: bool,
+    },
+    /// Inspect world directories, asset caches, tile DBs, live socket, and available RAM
+    Doctor,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), DynError> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+
+    if let Commands::ProxyConfig {
+        target,
+        domain,
+        port,
+        waf_port,
+        base_path,
+        safeline,
+    } = cli.command
+    {
+        let out = generate_proxy_config(&ProxyOptions {
+            target,
+            domain,
+            port,
+            waf_port,
+            base_path,
+            safeline_zone1: safeline,
+        });
+        print!("{out}");
+        return Ok(());
+    }
+
+    let cfg = load_config(cli.config.as_deref())?;
+
+    match cli.command {
+        Commands::SetupAssets => cmd_setup_assets(&cfg).await,
+        Commands::Render { full, dim, region } => cmd_render(&cfg, full, dim, region).await,
+        Commands::Serve => cmd_serve(cfg).await,
+        Commands::Doctor => {
+            cmd_doctor(&cfg);
+            Ok(())
+        }
+        Commands::ProxyConfig { .. } => unreachable!(),
+    }
+}
+
+fn load_config(explicit_path: Option<&Path>) -> Result<AppConfig, DynError> {
+    let path = match explicit_path {
+        Some(p) => p,
+        None => {
+            let default_path = Path::new("config.toml");
+            if !default_path.is_file() {
+                return Ok(AppConfig::from_toml_str("")?);
+            }
+            default_path
+        }
+    };
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    let cfg = AppConfig::from_toml_str(&raw)
+        .map_err(|e| format!("failed to parse config {}: {e}", path.display()))?;
+    Ok(cfg)
+}
+
+fn build_asset_registry(cfg: &AppConfig, vanilla_override: Option<&Path>) -> Result<AssetRegistry, DynError> {
+    let default_vanilla = cfg.server.assets_cache_dir.join(MC_VERSION);
+    let vanilla_dir = vanilla_override
+        .map(Path::to_path_buf)
+        .or_else(|| default_vanilla.join("assets").is_dir().then_some(default_vanilla));
+
+    let pack_opt = cfg
+        .minecraft
+        .polymer_pack
+        .is_file()
+        .then_some(cfg.minecraft.polymer_pack.as_path());
+
+    let manifest: Option<BlockAppearanceManifest> = if cfg.minecraft.manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&cfg.minecraft.manifest_path).map_err(|e| {
+            format!(
+                "failed to read manifest {}: {e}",
+                cfg.minecraft.manifest_path.display()
+            )
+        })?;
+        Some(serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse manifest {}: {e}",
+                cfg.minecraft.manifest_path.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
+    Ok(AssetRegistry::build(
+        vanilla_dir.as_deref(),
+        pack_opt,
+        manifest.as_ref(),
+    )?)
+}
+
+async fn cmd_setup_assets(cfg: &AppConfig) -> Result<(), DynError> {
+    let vanilla_dir = ensure_vanilla_assets(&cfg.server.assets_cache_dir, MC_VERSION).await?;
+    let cfg_clone = cfg.clone();
+    let registry = tokio::task::spawn_blocking(move || {
+        build_asset_registry(&cfg_clone, Some(&vanilla_dir))
+    })
+    .await??;
+
+    let out_dir = cfg.server.data_dir.join("assets");
+    tokio::fs::create_dir_all(&out_dir).await?;
+    let atlas_path = out_dir.join("atlas.webp");
+    let models_path = out_dir.join("models.bin");
+    tokio::fs::write(&atlas_path, registry.atlas_webp()).await?;
+    tokio::fs::write(&models_path, registry.models_bin()).await?;
+
+    println!(
+        "Assets ready (rev {}): {} models -> {} ({} B), {} ({} B)",
+        registry.revision_hash(),
+        registry.models().models.len(),
+        atlas_path.display(),
+        registry.atlas_webp().len(),
+        models_path.display(),
+        registry.models_bin().len(),
+    );
+    Ok(())
+}
+
+async fn cmd_render(
+    cfg: &AppConfig,
+    full: bool,
+    dim_filter: Option<String>,
+    region_filter: Option<(i32, i32)>,
+) -> Result<(), DynError> {
+    let cfg_clone = cfg.clone();
+    let registry =
+        Arc::new(tokio::task::spawn_blocking(move || build_asset_registry(&cfg_clone, None)).await??);
+
+    let dims: Vec<DimensionId> = match dim_filter {
+        Some(d) => vec![DimensionId::from_str_loose(&d)],
+        None => cfg.minecraft.dimensions.clone(),
+    };
+
+    let opts = RenderOptions {
+        worker_threads: cfg.render.worker_threads,
+        full,
+        region_filter,
+    };
+
+    for dim in dims {
+        let world_dir = cfg.minecraft.world_dir.clone();
+        let data_dir = cfg.server.data_dir.clone();
+        let assets = Arc::clone(&registry);
+        let hidden_zones = cfg.privacy.hidden_zones.clone();
+        let opts_clone = opts.clone();
+        let dim_clone = dim.clone();
+
+        let stats = tokio::task::spawn_blocking(move || {
+            render_dimension(
+                &world_dir,
+                &data_dir,
+                &dim_clone,
+                &assets,
+                &hidden_zones,
+                &opts_clone,
+            )
+        })
+        .await??;
+
+        println!(
+            "{}: scanned={} rendered={} tiles_written={}",
+            dim.as_id(),
+            stats.regions_scanned,
+            stats.regions_rendered,
+            stats.tiles_written,
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_serve(cfg: AppConfig) -> Result<(), DynError> {
+    let cfg_clone = cfg.clone();
+    let assets =
+        Arc::new(tokio::task::spawn_blocking(move || build_asset_registry(&cfg_clone, None)).await??);
+    let live = LiveStateInner::new_shared();
+
+    let uds_handle = match spawn_uds_listener(cfg.minecraft.live_socket.clone(), Arc::clone(&live))
+    {
+        Ok(h) => {
+            tracing::info!(
+                "listening for live companion frames on {}",
+                cfg.minecraft.live_socket.display()
+            );
+            Some(h)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "failed to bind live UDS socket {}: {e}; live player updates disabled",
+                cfg.minecraft.live_socket.display()
+            );
+            None
+        }
+    };
+
+    let state = Arc::new(AppState::new(cfg.clone(), Arc::clone(&assets), live));
+
+    let render_handle = if cfg.render.scan_interval_secs > 0 {
+        let r_cfg = cfg.clone();
+        let r_assets = Arc::clone(&assets);
+        Some(tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_secs(r_cfg.render.scan_interval_secs));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            ticker.tick().await; // skip immediate tick at t=0
+            loop {
+                ticker.tick().await;
+                let opts = RenderOptions {
+                    worker_threads: r_cfg.render.worker_threads,
+                    full: false,
+                    region_filter: None,
+                };
+                for dim in &r_cfg.minecraft.dimensions {
+                    let world_dir = r_cfg.minecraft.world_dir.clone();
+                    let data_dir = r_cfg.server.data_dir.clone();
+                    let assets = Arc::clone(&r_assets);
+                    let zones = r_cfg.privacy.hidden_zones.clone();
+                    let opts_c = opts.clone();
+                    let dim_c = dim.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        render_dimension(&world_dir, &data_dir, &dim_c, &assets, &zones, &opts_c)
+                    })
+                    .await
+                    {
+                        Ok(Ok(stats)) if stats.regions_rendered > 0 => {
+                            tracing::info!(
+                                "incremental render {}: {} regions, {} tiles",
+                                dim.as_id(),
+                                stats.regions_rendered,
+                                stats.tiles_written
+                            );
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!("incremental render {} failed: {e}", dim.as_id());
+                        }
+                        Err(e) => {
+                            tracing::warn!("incremental render {} join error: {e}", dim.as_id());
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let listener = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
+    let base_display = if state.base_path.is_empty() {
+        "/"
+    } else {
+        state.base_path.as_str()
+    };
+    tracing::info!(
+        "hoshisora-maps serving on http://{}{} (rev {})",
+        cfg.server.bind,
+        base_display,
+        assets.revision_hash()
+    );
+
+    let router = build_router(state);
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    if let Some(h) = render_handle {
+        h.abort();
+    }
+    if let Some(h) = uds_handle {
+        h.abort();
+        let _ = std::fs::remove_file(&cfg.minecraft.live_socket);
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+fn cmd_doctor(cfg: &AppConfig) {
+    println!("Hoshisora Maps Doctor");
+    println!(
+        "  bind={} base_path={}",
+        cfg.server.bind, cfg.server.base_path
+    );
+    print_path_check("world_dir", &cfg.minecraft.world_dir, true);
+
+    for dim in &cfg.minecraft.dimensions {
+        let rdir = dim.region_dir(&cfg.minecraft.world_dir);
+        let count = mc_anvil::list_regions(&cfg.minecraft.world_dir, dim)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let tag = if rdir.is_dir() { "OK" } else { "MISSING" };
+        println!(
+            "  [{tag}] region {} ({}): {count} .mca files",
+            dim.as_id(),
+            rdir.display()
+        );
+    }
+
+    print_path_check("polymer_pack", &cfg.minecraft.polymer_pack, false);
+
+    if cfg.minecraft.manifest_path.is_file() {
+        let detail = match std::fs::read_to_string(&cfg.minecraft.manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<BlockAppearanceManifest>(&s).ok())
+        {
+            Some(m) => format!("{} blocks (mc {})", m.blocks.len(), m.mc_version),
+            None => "invalid JSON".to_string(),
+        };
+        println!(
+            "  [OK] manifest_path: {} ({detail})",
+            cfg.minecraft.manifest_path.display()
+        );
+    } else {
+        println!(
+            "  [WARN] manifest_path: {} (missing)",
+            cfg.minecraft.manifest_path.display()
+        );
+    }
+
+    let vanilla_26_2 = cfg.server.assets_cache_dir.join(MC_VERSION);
+    let vanilla_ok = vanilla_26_2.join(".complete").is_file() || vanilla_26_2.join("assets").is_dir();
+    println!(
+        "  [{}] assets-cache/{MC_VERSION}: {}",
+        if vanilla_ok { "OK" } else { "WARN" },
+        vanilla_26_2.display()
+    );
+
+    print_path_check("data_dir", &cfg.server.data_dir, true);
+    for dim in &cfg.minecraft.dimensions {
+        let db = db_path_for_dimension(&cfg.server.data_dir, dim);
+        if let Ok(meta) = std::fs::metadata(&db) {
+            println!(
+                "  [OK] tile db {}: {} ({:.2} MiB)",
+                dim.slug(),
+                db.display(),
+                meta.len() as f64 / (1024.0 * 1024.0)
+            );
+        } else {
+            println!("  [WARN] tile db {}: {} (not rendered yet)", dim.slug(), db.display());
+        }
+    }
+
+    let sock_parent_ok = cfg
+        .minecraft
+        .live_socket
+        .parent()
+        .is_some_and(Path::is_dir);
+    println!(
+        "  [{}] live_socket parent: {} (socket exists: {})",
+        if sock_parent_ok { "OK" } else { "WARN" },
+        cfg.minecraft.live_socket.display(),
+        cfg.minecraft.live_socket.exists()
+    );
+
+    if let Some((avail_mib, total_mib)) = read_meminfo_mib() {
+        println!("  [INFO] system memory: {avail_mib} MiB available / {total_mib} MiB total");
+    } else {
+        println!("  [WARN] /proc/meminfo unavailable");
+    }
+}
+
+fn print_path_check(label: &str, path: &Path, expect_dir: bool) {
+    let ok = if expect_dir {
+        path.is_dir()
+    } else {
+        path.is_file()
+    };
+    let size_note = if !expect_dir && ok {
+        std::fs::metadata(path)
+            .map(|m| format!(" ({:.2} MiB)", m.len() as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    println!(
+        "  [{}] {label}: {}{size_note}",
+        if ok { "OK" } else { "WARN" },
+        path.display()
+    );
+}
+
+fn read_meminfo_mib() -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut avail_kb = None;
+    let mut total_kb = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    Some((avail_kb? / 1024, total_kb.unwrap_or(0) / 1024))
+}
+
+fn parse_region_coords(s: &str) -> Result<(i32, i32), String> {
+    let (x, z) = s
+        .split_once(',')
+        .ok_or_else(|| format!("expected rx,rz (e.g. 0,0 or -1,2), got '{s}'"))?;
+    let rx = x
+        .trim()
+        .parse::<i32>()
+        .map_err(|e| format!("invalid rx '{x}': {e}"))?;
+    let rz = z
+        .trim()
+        .parse::<i32>()
+        .map_err(|e| format!("invalid rz '{z}': {e}"))?;
+    Ok((rx, rz))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_positive_and_negative_region_coords() {
+        assert_eq!(parse_region_coords("0,0").unwrap(), (0, 0));
+        assert_eq!(parse_region_coords("-12, 34").unwrap(), (-12, 34));
+        assert!(parse_region_coords("12").is_err());
+        assert!(parse_region_coords("a,1").is_err());
+    }
+
+    #[test]
+    fn explicit_missing_config_fails_while_absent_default_succeeds() {
+        let missing = Path::new("/tmp/hoshisora_definitely_missing_config_12345.toml");
+        assert!(load_config(Some(missing)).is_err());
+        let cfg = load_config(None).unwrap();
+        assert_eq!(cfg.server.bind, "127.0.0.1:8125");
+    }
+}

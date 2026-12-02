@@ -1,0 +1,115 @@
+@layer reset, tokens, layout, components, overlays;
+
+@layer reset {
+  html {
+    box-sizing: border-box;
+    color-scheme: dark;
+    block-size: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body, header, main, aside, footer, nav, section, div,
+  h1, h2, p, ul, ol, dl, dt, dd, dialog, form, button, input, canvas {
+    box-sizing: inherit;
+  }
+
+  body {
+    margin: 0;
+    block-size: 100dvb;
+    inline-size: 100%;
+    overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg-void);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, p, ul, dl, dd {
+    margin: 0;
+    padding: 0;
+  }
+
+  ul {
+    list-style: none;
+  }
+
+  button, input {
+    font: inherit;
+    color: inherit;
+  }
+
+  canvas {
+    display: block;
+  }
+}
+
+@layer tokens {
+  :root {
+    --bg-void: #070b14;
+    --surface-glass: rgba(13, 19, 33, 0.84);
+    --surface-elevated: rgba(20, 29, 49, 0.94);
+    --surface-hover: rgba(56, 189, 248, 0.16);
+    --border-glass: rgba(148, 163, 184, 0.24);
+    --border-strong: rgba(148, 163, 184, 0.42);
+    --text-primary: #f1f5f9;
+    --text-muted: #a9b7cc;
+    --accent: #38bdf8;
+    --accent-text: #061826;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --off: #94a3b8;
+    --danger: #f87171;
+    --radius-sm: 0.5rem;
+    --radius-md: 0.75rem;
+    --radius-pill: 999px;
+    --shadow-glass: 0 12px 32px rgba(0, 0, 0, 0.48);
+    --blur-glass: blur(14px) saturate(1.2);
+    --gap-sm: 0.5rem;
+    --gap-md: 0.75rem;
+    --scrollbar-track: #0d1321;
+    --scrollbar-thumb: #475569;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    accent-color: var(--accent);
+  }
+}
+
+@layer layout {
+  .viewport {
+    position: fixed;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100dvb;
+    background: var(--bg-void);
+    view-transition-name: map-stage;
+  }
+
+  .map-canvas {
+    inline-size: 100%;
+    block-size: 100%;
+    touch-action: none;
+    cursor: grab;
+    outline: none;
+  }
+
+  .map-canvas:active {
+    cursor: grabbing;
+  }
+
+  .map-canvas[hidden] {
+    display: none;
+  }
+
+  .hud-shell {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    padding: max(0.75rem, env(safe-area-inset-top))
+      max(0.75rem, env(safe-area-inset-right))
+      max(0.75rem, env(safe-area-inset-bottom))
+      max(0.75rem, env(safe-area-inset-left));
+    gap: var(--gap-sm);
+    container: hud / inline-size;
+  }
+}

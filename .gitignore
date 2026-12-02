@@ -5,6 +5,7 @@
 # Web / Bun / Node
 /web/dist/
 /web/node_modules/
+/web/public/wasm/
 node_modules/
 
 # Companion Fabric Mod (Java / Gradle)
@@ -24,3 +25,6 @@ node_modules/
 .env.*
 !.env.example
 .DS_Store
+dist-ci/
+config.local.toml
+

@@ -1,0 +1,20 @@
+[package]
+name = "tile-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hoshisora-protocol = { workspace = true }
+mc-anvil = { workspace = true }
+polymer-assets = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[dev-dependencies]
+fastnbt = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }

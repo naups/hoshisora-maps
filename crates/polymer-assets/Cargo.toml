@@ -1,0 +1,16 @@
+[package]
+name = "polymer-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hoshisora-protocol = { workspace = true }
+image = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+xxhash-rust = { workspace = true }
+zip = { workspace = true }

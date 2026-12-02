@@ -1,0 +1,44 @@
+# Caddy Zona 1 + SafeLine WAF Zero-502 Fallback Example for Hoshisora Maps
+# Matches /etc/caddy/Caddyfile snippets: (cf_origin_tls) and (waf_proxy_settings).
+# Generate tailored variants with:
+#   hoshisora-maps proxy-config --target caddy --domain map.gapin.my.id --port 8125 --waf-port 19008 --safeline-zone1
+
+# Reference snippets (already defined in /etc/caddy/Caddyfile):
+# (waf_proxy_settings) {
+# 	lb_policy first
+# 	lb_retries 1
+# 	fail_duration 10s
+# 	unhealthy_status 502 503 504
+# 	header_up Host {host}
+# 	header_up X-Real-IP {client_ip}
+# 	header_up CF-Connecting-IP {client_ip}
+# 	header_up X-Forwarded-For {client_ip}
+# 	header_up X-Forwarded-Proto {scheme}
+# }
+# (cf_origin_tls) {
+# 	tls /etc/caddy/certs/origin.crt /etc/caddy/certs/origin.key
+# }
+
+# Root domain deployment: https://map.gapin.my.id
+map.gapin.my.id {
+	import cf_origin_tls
+	reverse_proxy 127.0.0.1:19008 127.0.0.1:8125 {
+		import waf_proxy_settings
+		health_uri /healthz
+		health_interval 10s
+		health_timeout 2s
+	}
+}
+
+# Subpath deployment example (requires [server].base_path = "/map" in config.toml):
+# gapin.my.id {
+# 	import cf_origin_tls
+# 	handle /map* {
+# 		reverse_proxy 127.0.0.1:19008 127.0.0.1:8125 {
+# 			import waf_proxy_settings
+# 			health_uri /map/healthz
+# 			health_interval 10s
+# 			health_timeout 2s
+# 		}
+# 	}
+# }

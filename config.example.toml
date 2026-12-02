@@ -1,0 +1,36 @@
+[server]
+bind = "127.0.0.1:8125"
+base_path = "/"
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+web_dir = "web/dist"
+data_dir = "data"
+assets_cache_dir = "assets-cache"
+
+[minecraft]
+world_dir = "/home/nnaup/Server/Game/Hoshisora_26.2/world"
+polymer_pack = "/srv/https/cdn/files/game/minecraft/polymer/resources+pack.zip"
+manifest_path = "/home/nnaup/Server/Game/Hoshisora_26.2/world/hoshisora-maps-manifest.json"
+live_socket = "/run/user/1000/hoshisora-maps.sock"
+dimensions = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+
+[render]
+worker_threads = 2
+scan_interval_secs = 300
+chunk3d_cache_mb = 64
+max_3d_chunk_radius = 4
+
+# [[markers]]
+# id = "spawn"
+# label = "Spawn"
+# dimension = "minecraft:overworld"
+# x = 0.0
+# y = 64.0
+# z = 0.0
+# kind = "spawn"
+
+# [[privacy.hidden_zones]]
+# dimension = "minecraft:overworld"
+# min_x = 10000
+# max_x = 10500
+# min_z = -5000
+# max_z = -4500

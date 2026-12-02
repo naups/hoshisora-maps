@@ -1,0 +1,37 @@
+[package]
+name = "hoshisora-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hoshisora-maps"
+path = "src/main.rs"
+
+[dependencies]
+hoshisora-protocol = { workspace = true }
+mc-anvil = { workspace = true }
+polymer-assets = { workspace = true }
+tile-engine = { workspace = true }
+chunk-slicer = { workspace = true }
+
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+image = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+zstd = { workspace = true }

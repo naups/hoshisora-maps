@@ -1,0 +1,95 @@
+import { describe, expect, test } from 'bun:test';
+import { decodeLiveBinary } from '../src/live';
+import { blocksPerTile, LruTileCache } from '../src/map2d';
+import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
+import { formatHash, normalizeDimSlug, parseHash } from '../src/types';
+
+describe('hash & dimension helpers', () => {
+  test('parses and formats full hash round-trip', () => {
+    const parsed = parseHash('#overworld:576:67:-787:-2:3d');
+    expect(parsed).toEqual({ dim: 'overworld', x: 576, y: 67, z: -787, zoom: -2, mode: '3d' });
+    expect(formatHash({ dim: 'the_nether', x: 72.4, y: 64, z: -98.6, zoom: 0, mode: '2d' })).toBe(
+      '#the_nether:72:64:-99:0:2d',
+    );
+    expect(normalizeDimSlug('minecraft:the_nether')).toBe('the_nether');
+    expect(normalizeDimSlug('DIM1')).toBe('the_end');
+  });
+});
+
+describe('binary live frame decoder', () => {
+  test('decodes BrowserLiveEvent wire layout matching Rust protocol', () => {
+    const name = new TextEncoder().encode('Nnaup');
+    const hash = new TextEncoder().encode('deadbeef');
+    const buf = new ArrayBuffer(19 + 33 + 1 + name.length + 1 + hash.length);
+    const bytes = new Uint8Array(buf);
+    const dv = new DataView(buf);
+
+    bytes[0] = 0x01;
+    dv.setBigUint64(1, 12345n, true);
+    dv.setBigUint64(9, 3n, true);
+    dv.setUint16(17, 1, true);
+
+    // UUID 0x11223344-5566-7788-9900-aabbccddeeff
+    bytes.set([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff], 19);
+    bytes[35] = 1; // the_nether
+    dv.setFloat32(36, 123.5, true);
+    dv.setFloat32(40, 64.0, true);
+    dv.setFloat32(44, -456.25, true);
+    dv.setInt16(48, 16384, true); // ~180 deg
+    dv.setInt16(50, -5461, true); // ~-15 deg
+    bytes[52] = name.length;
+    bytes.set(name, 53);
+    bytes[53 + name.length] = hash.length;
+    bytes.set(hash, 54 + name.length);
+
+    const ev = decodeLiveBinary(buf);
+    expect(ev.tick).toBe(12345);
+    expect(ev.markers_revision).toBe(3);
+    expect(ev.players).toHaveLength(1);
+    expect(ev.players[0]!.uuid).toBe('11223344-5566-7788-9900-aabbccddeeff');
+    expect(ev.players[0]!.dimension).toBe('the_nether');
+    expect(ev.players[0]!.x).toBeCloseTo(123.5);
+    expect(ev.players[0]!.z).toBeCloseTo(-456.25);
+    expect(ev.players[0]!.name).toBe('Nnaup');
+    expect(ev.players[0]!.skin_hash).toBe('deadbeef');
+  });
+});
+
+describe('ruler, coords, and tile cache', () => {
+  test('computes shoelace area and Nether portal conversion', () => {
+    const m = calcRulerMetrics(
+      [
+        { x: 0, z: 0 },
+        { x: 16, z: 0 },
+        { x: 16, z: 16 },
+        { x: 0, z: 16 },
+      ],
+      'overworld',
+    );
+    expect(m.euclidean).toBe(48);
+    expect(m.manhattan).toBe(48);
+    expect(m.areaBlocks).toBe(256);
+    expect(m.areaChunks).toBe(1);
+    expect(m.portalLabel).toBe('Nether (÷8)');
+    expect(m.portalX).toBe(0);
+    expect(m.portalZ).toBe(2);
+
+    expect(parseCoordQuery('576 67 -787')).toEqual({ x: 576, y: 67, z: -787 });
+    expect(parseCoordQuery('100 -200')).toEqual({ x: 100, z: -200 });
+  });
+
+  test('LRU cache evicts oldest entry and scales tile block sizes', () => {
+    expect(blocksPerTile(0)).toBe(512);
+    expect(blocksPerTile(-6)).toBe(32768);
+
+    const cache = new LruTileCache(2);
+    cache.set('a', { status: 'missing', bitmap: null, loadedAt: 0 });
+    cache.set('b', { status: 'missing', bitmap: null, loadedAt: 0 });
+    cache.get('a'); // touch 'a'
+    cache.set('c', { status: 'missing', bitmap: null, loadedAt: 0 });
+    expect(cache.size).toBe(2);
+    expect(cache.get('b')).toBeUndefined();
+    expect(cache.get('a')).toBeDefined();
+    expect(cache.get('c')).toBeDefined();
+  });
+});

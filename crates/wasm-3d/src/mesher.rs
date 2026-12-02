@@ -1,0 +1,1366 @@
+use hoshisora_protocol::{
+    AIR_MODEL_ID, AtlasModelsBin, BlockModelDef, FaceUv, FilteredChunkShell, FilteredSection,
+    HIDDEN_SOLID_MODEL_ID, ModelCuboid, RenderPass, TintKind,
+};
+use std::collections::HashMap;
+
+const AO_CURVE: [f32; 4] = [1.0, 0.78, 0.58, 0.42];
+const DEFAULT_GRASS_RGB: [u8; 3] = [0x91, 0xBD, 0x59];
+const DEFAULT_FOLIAGE_RGB: [u8; 3] = [0x77, 0xAB, 0x2F];
+const DEFAULT_DRY_FOLIAGE_RGB: [u8; 3] = [0xA3, 0x93, 0x6B];
+const DEFAULT_WATER_RGB: [u8; 3] = [0x3F, 0x76, 0xE4];
+const WHITE_RGB: [u8; 3] = [255, 255, 255];
+
+struct FaceSpec {
+    normal: [i32; 3],
+    shade: f32,
+    corners: [[u8; 3]; 4],
+    ao_tangents: [([i32; 3], [i32; 3]); 4],
+}
+
+/// Cardinal face table ordered `-Y, +Y, -Z, +Z, -X, +X` (down, up, north, south, west, east)
+/// with CCW outward winding and matching per-corner AO tangent pairs.
+const FACE_SPECS: [FaceSpec; 6] = [
+    // 0: -Y (Down)
+    FaceSpec {
+        normal: [0, -1, 0],
+        shade: 0.5,
+        corners: [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]],
+        ao_tangents: [
+            ([-1, 0, 0], [0, 0, 1]),
+            ([-1, 0, 0], [0, 0, -1]),
+            ([1, 0, 0], [0, 0, -1]),
+            ([1, 0, 0], [0, 0, 1]),
+        ],
+    },
+    // 1: +Y (Up)
+    FaceSpec {
+        normal: [0, 1, 0],
+        shade: 1.0,
+        corners: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],
+        ao_tangents: [
+            ([-1, 0, 0], [0, 0, -1]),
+            ([-1, 0, 0], [0, 0, 1]),
+            ([1, 0, 0], [0, 0, 1]),
+            ([1, 0, 0], [0, 0, -1]),
+        ],
+    },
+    // 2: -Z (North)
+    FaceSpec {
+        normal: [0, 0, -1],
+        shade: 0.8,
+        corners: [[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 1, 0]],
+        ao_tangents: [
+            ([1, 0, 0], [0, 1, 0]),
+            ([1, 0, 0], [0, -1, 0]),
+            ([-1, 0, 0], [0, -1, 0]),
+            ([-1, 0, 0], [0, 1, 0]),
+        ],
+    },
+    // 3: +Z (South)
+    FaceSpec {
+        normal: [0, 0, 1],
+        shade: 0.8,
+        corners: [[0, 1, 1], [0, 0, 1], [1, 0, 1], [1, 1, 1]],
+        ao_tangents: [
+            ([-1, 0, 0], [0, 1, 0]),
+            ([-1, 0, 0], [0, -1, 0]),
+            ([1, 0, 0], [0, -1, 0]),
+            ([1, 0, 0], [0, 1, 0]),
+        ],
+    },
+    // 4: -X (West)
+    FaceSpec {
+        normal: [-1, 0, 0],
+        shade: 0.6,
+        corners: [[0, 1, 0], [0, 0, 0], [0, 0, 1], [0, 1, 1]],
+        ao_tangents: [
+            ([0, 0, -1], [0, 1, 0]),
+            ([0, 0, -1], [0, -1, 0]),
+            ([0, 0, 1], [0, -1, 0]),
+            ([0, 0, 1], [0, 1, 0]),
+        ],
+    },
+    // 5: +X (East)
+    FaceSpec {
+        normal: [1, 0, 0],
+        shade: 0.6,
+        corners: [[1, 1, 1], [1, 0, 1], [1, 0, 0], [1, 1, 0]],
+        ao_tangents: [
+            ([0, 0, 1], [0, 1, 0]),
+            ([0, 0, 1], [0, -1, 0]),
+            ([0, 0, -1], [0, -1, 0]),
+            ([0, 0, -1], [0, 1, 0]),
+        ],
+    },
+];
+
+/// Interleaved mesh buffers (`8 f32` per vertex: `[x, y, z, u, v, r, g, b]`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeshBuffers {
+    pub vertices: Vec<f32>,
+    pub indices: Vec<u32>,
+}
+
+impl MeshBuffers {
+    fn push_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        face_uv: &FaceUv,
+        tints: [[f32; 3]; 4],
+        flip_diag: bool,
+    ) {
+        let Ok(base) = u32::try_from(self.vertices.len() / 8) else {
+            return;
+        };
+        let uvs = [
+            [face_uv.u0, face_uv.v0],
+            [face_uv.u0, face_uv.v1],
+            [face_uv.u1, face_uv.v1],
+            [face_uv.u1, face_uv.v0],
+        ];
+        for ((p, uv), t) in positions.iter().zip(&uvs).zip(&tints) {
+            self.vertices
+                .extend_from_slice(&[p[0], p[1], p[2], uv[0], uv[1], t[0], t[1], t[2]]);
+        }
+        if flip_diag {
+            self.indices
+                .extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
+        } else {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    fn append(&mut self, other: &MeshBuffers) {
+        if other.indices.is_empty() {
+            return;
+        }
+        let Ok(offset) = u32::try_from(self.vertices.len() / 8) else {
+            return;
+        };
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices.extend(other.indices.iter().map(|&i| i + offset));
+    }
+}
+
+#[derive(Default)]
+struct PassBuckets {
+    opaque: MeshBuffers,
+    cutout: MeshBuffers,
+    translucent: MeshBuffers,
+}
+
+impl PassBuckets {
+    fn for_pass_mut(&mut self, pass: RenderPass) -> &mut MeshBuffers {
+        match pass {
+            RenderPass::Opaque => &mut self.opaque,
+            RenderPass::Cutout => &mut self.cutout,
+            RenderPass::Translucent => &mut self.translucent,
+        }
+    }
+
+    fn into_ordered(mut self) -> MeshBuffers {
+        self.opaque.append(&self.cutout);
+        self.opaque.append(&self.translucent);
+        self.opaque
+    }
+}
+
+struct ModelTable<'a> {
+    models: &'a [BlockModelDef],
+    by_id: Vec<u32>,
+}
+
+impl<'a> ModelTable<'a> {
+    fn new(models: &'a [BlockModelDef]) -> Self {
+        let max_id = models
+            .iter()
+            .map(|m| m.id)
+            .filter(|&id| id != HIDDEN_SOLID_MODEL_ID)
+            .max()
+            .unwrap_or(0) as usize;
+        let mut by_id = vec![u32::MAX; max_id + 1];
+        for (idx, m) in models.iter().enumerate() {
+            if let Some(slot) = by_id.get_mut(usize::from(m.id)) {
+                *slot = idx as u32;
+            }
+        }
+        Self { models, by_id }
+    }
+
+    #[inline]
+    fn get(&self, id: u16) -> Option<&'a BlockModelDef> {
+        if id == AIR_MODEL_ID || id == HIDDEN_SOLID_MODEL_ID {
+            return None;
+        }
+        let idx = *self.by_id.get(usize::from(id))?;
+        if idx == u32::MAX {
+            None
+        } else {
+            self.models.get(idx as usize)
+        }
+    }
+
+    #[inline]
+    fn is_opaque_occluder(&self, id: u16) -> bool {
+        if id == HIDDEN_SOLID_MODEL_ID {
+            return true;
+        }
+        self.get(id).is_some_and(|m| m.opaque && m.is_full_cube)
+    }
+}
+
+struct ChunkMeta<'a> {
+    shell: &'a FilteredChunkShell,
+    world_min_sec_y: i8,
+    sec_min_y: i8,
+    sec_map: Vec<u16>,
+    has_skylight: bool,
+}
+
+impl<'a> ChunkMeta<'a> {
+    fn new(shell: &'a FilteredChunkShell) -> Self {
+        if shell.sections.is_empty() {
+            return Self {
+                shell,
+                world_min_sec_y: shell.min_section,
+                sec_min_y: 0,
+                sec_map: Vec::new(),
+                has_skylight: false,
+            };
+        }
+        let sec_min_y = shell.sections.iter().map(|s| s.y).min().unwrap_or(0);
+        let max_sec_y = shell.sections.iter().map(|s| s.y).max().unwrap_or(0);
+        let span = (i16::from(max_sec_y) - i16::from(sec_min_y) + 1).max(0) as usize;
+        let mut sec_map = vec![u16::MAX; span];
+        for (idx, sec) in shell.sections.iter().enumerate() {
+            let slot = (i16::from(sec.y) - i16::from(sec_min_y)) as usize;
+            if let Some(entry) = sec_map.get_mut(slot) {
+                *entry = idx as u16;
+            }
+        }
+        let has_skylight = shell.sections.iter().any(|s| !s.skylight.is_empty());
+        Self {
+            shell,
+            world_min_sec_y: sec_min_y.min(shell.min_section),
+            sec_min_y,
+            sec_map,
+            has_skylight,
+        }
+    }
+
+    fn section(&self, sy: i32) -> Option<&'a FilteredSection> {
+        if self.sec_map.is_empty() {
+            return None;
+        }
+        let offset = sy - i32::from(self.sec_min_y);
+        if offset < 0 {
+            return None;
+        }
+        let idx = *self.sec_map.get(offset as usize)?;
+        if idx == u16::MAX {
+            None
+        } else {
+            self.shell.sections.get(usize::from(idx))
+        }
+    }
+}
+
+struct ChunkIndex<'a> {
+    metas: Vec<ChunkMeta<'a>>,
+    by_coord: HashMap<(i32, i32), usize>,
+}
+
+impl<'a> ChunkIndex<'a> {
+    fn new(chunks: &'a [FilteredChunkShell]) -> Self {
+        let mut metas = Vec::with_capacity(chunks.len());
+        let mut by_coord = HashMap::with_capacity(chunks.len());
+        for (i, shell) in chunks.iter().enumerate() {
+            metas.push(ChunkMeta::new(shell));
+            by_coord.insert((shell.cx, shell.cz), i);
+        }
+        Self { metas, by_coord }
+    }
+
+    fn build_hood(&self, center_meta: &ChunkMeta<'a>, cy: i32) -> SectionHood<'a> {
+        let cx = center_meta.shell.cx;
+        let cz = center_meta.shell.cz;
+        let mut sections = [None; 27];
+        let mut has_skylight = [center_meta.has_skylight; 9];
+        let mut min_sec_y = [center_meta.world_min_sec_y; 9];
+
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let col_idx = ((dz + 1) * 3 + (dx + 1)) as usize;
+                let meta = self
+                    .by_coord
+                    .get(&(cx + dx, cz + dz))
+                    .and_then(|&i| self.metas.get(i));
+                if let Some(m) = meta {
+                    has_skylight[col_idx] = m.has_skylight;
+                    min_sec_y[col_idx] = m.world_min_sec_y;
+                    for dy in -1..=1 {
+                        let sec_idx = ((dy + 1) * 9 + col_idx as i32) as usize;
+                        sections[sec_idx] = m.section(cy + dy);
+                    }
+                }
+            }
+        }
+
+        SectionHood {
+            cx,
+            cy,
+            cz,
+            sections,
+            has_skylight,
+            min_sec_y,
+        }
+    }
+}
+
+struct SectionHood<'a> {
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    sections: [Option<&'a FilteredSection>; 27],
+    has_skylight: [bool; 9],
+    min_sec_y: [i8; 9],
+}
+
+impl<'a> SectionHood<'a> {
+    #[inline]
+    fn locate(&self, wx: i32, wy: i32, wz: i32) -> (Option<&'a FilteredSection>, usize, bool, bool) {
+        let ncx = wx >> 4;
+        let ncy = wy >> 4;
+        let ncz = wz >> 4;
+        let dx = ncx - self.cx;
+        let dy = ncy - self.cy;
+        let dz = ncz - self.cz;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dy) || !(-1..=1).contains(&dz) {
+            return (None, 0, false, false);
+        }
+        let col_idx = ((dz + 1) * 3 + (dx + 1)) as usize;
+        let sec_idx = ((dy + 1) * 9 + col_idx as i32) as usize;
+        let lx = (wx & 15) as usize;
+        let ly = (wy & 15) as usize;
+        let lz = (wz & 15) as usize;
+        let voxel_idx = ly * 256 + lz * 16 + lx;
+        let below_min = ncy < i32::from(self.min_sec_y[col_idx]);
+        (
+            self.sections[sec_idx],
+            voxel_idx,
+            self.has_skylight[col_idx],
+            below_min,
+        )
+    }
+
+    #[inline]
+    fn model_id(&self, wx: i32, wy: i32, wz: i32) -> u16 {
+        let (Some(sec), idx, _, _) = self.locate(wx, wy, wz) else {
+            return AIR_MODEL_ID;
+        };
+        section_model_id(sec, idx)
+    }
+
+    #[inline]
+    fn light_at(&self, wx: i32, wy: i32, wz: i32) -> (u8, u8) {
+        let (sec_opt, idx, has_sky, below_min) = self.locate(wx, wy, wz);
+        match sec_opt {
+            Some(sec) => (
+                read_nibble(&sec.skylight, idx),
+                read_nibble(&sec.blocklight, idx),
+            ),
+            None => {
+                if has_sky && !below_min {
+                    (15, 0)
+                } else {
+                    (0, 0)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn section_model_id(sec: &FilteredSection, idx: usize) -> u16 {
+    if sec.block_indices.len() == 4096 {
+        let pal_idx = usize::from(sec.block_indices[idx]);
+        sec.palette.get(pal_idx).copied().unwrap_or(AIR_MODEL_ID)
+    } else if sec.palette.len() == 1 {
+        sec.palette[0]
+    } else {
+        AIR_MODEL_ID
+    }
+}
+
+#[inline]
+fn read_nibble(nibbles: &[u8], idx: usize) -> u8 {
+    if nibbles.len() != 2048 {
+        return 0;
+    }
+    let byte = nibbles[idx >> 1];
+    if idx & 1 == 0 {
+        byte & 0x0F
+    } else {
+        (byte >> 4) & 0x0F
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GreedyCell {
+    model_id: u16,
+    pass: RenderPass,
+    ao: [u8; 4],
+    sky: [u8; 4],
+    block: [u8; 4],
+    biome_rgb: [u8; 3],
+}
+
+/// Meshes one or more decoded `FilteredChunkShell` chunks into a single `Opaque -> Cutout -> Translucent` mesh.
+#[must_use]
+pub fn mesh_chunks(models: &AtlasModelsBin, chunks: &[FilteredChunkShell]) -> MeshBuffers {
+    if chunks.is_empty() {
+        return MeshBuffers::default();
+    }
+    let table = ModelTable::new(&models.models);
+    let index = ChunkIndex::new(chunks);
+    let mut buckets = PassBuckets::default();
+
+    for meta in &index.metas {
+        let wx_sec = meta.shell.cx * 16;
+        let wz_sec = meta.shell.cz * 16;
+        for sec in &meta.shell.sections {
+            let cy = i32::from(sec.y);
+            let wy_sec = cy * 16;
+            let hood = index.build_hood(meta, cy);
+            mesh_section_greedy(&table, &hood, sec, wx_sec, wy_sec, wz_sec, &mut buckets);
+            mesh_section_custom(&table, &hood, sec, wx_sec, wy_sec, wz_sec, &mut buckets);
+        }
+    }
+
+    buckets.into_ordered()
+}
+
+fn mesh_section_greedy(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    wx_sec: i32,
+    wy_sec: i32,
+    wz_sec: i32,
+    buckets: &mut PassBuckets,
+) {
+    for (face_idx, spec) in FACE_SPECS.iter().enumerate() {
+        for slice in 0..16usize {
+            let mut mask: [Option<GreedyCell>; 256] = [None; 256];
+            let mut any_cell = false;
+
+            for iv in 0..16usize {
+                for iu in 0..16usize {
+                    let (lx, ly, lz) = slice_to_local(face_idx, slice, iu, iv);
+                    let idx = ly * 256 + lz * 16 + lx;
+                    let model_id = section_model_id(sec, idx);
+                    let Some(model) = models.get(model_id) else {
+                        continue;
+                    };
+                    if !model.is_full_cube {
+                        continue;
+                    }
+                    let Some(cuboid) = find_unit_cube(model) else {
+                        continue;
+                    };
+                    let Some(face_uv) = cuboid.faces[face_idx].as_ref() else {
+                        continue;
+                    };
+
+                    let wx = wx_sec + lx as i32;
+                    let wy = wy_sec + ly as i32;
+                    let wz = wz_sec + lz as i32;
+                    let nx = wx + spec.normal[0];
+                    let ny = wy + spec.normal[1];
+                    let nz = wz + spec.normal[2];
+                    let neighbor_id = hood.model_id(nx, ny, nz);
+
+                    if models.is_opaque_occluder(neighbor_id) {
+                        continue;
+                    }
+                    if model.pass == RenderPass::Translucent && neighbor_id == model_id {
+                        continue;
+                    }
+
+                    let (ao, sky, block) =
+                        compute_face_ao_and_light(models, hood, spec, wx, wy, wz, model.light_emission);
+                    let biome_rgb = if face_uv.tint {
+                        resolve_biome_rgb(model.tint, sec, lx, ly, lz)
+                    } else {
+                        WHITE_RGB
+                    };
+
+                    mask[iv * 16 + iu] = Some(GreedyCell {
+                        model_id,
+                        pass: model.pass,
+                        ao,
+                        sky,
+                        block,
+                        biome_rgb,
+                    });
+                    any_cell = true;
+                }
+            }
+
+            if !any_cell {
+                continue;
+            }
+
+            for iv in 0..16usize {
+                let mut iu = 0usize;
+                while iu < 16 {
+                    let Some(cell) = mask[iv * 16 + iu] else {
+                        iu += 1;
+                        continue;
+                    };
+                    let mut w = 1usize;
+                    while iu + w < 16 && mask[iv * 16 + iu + w] == Some(cell) {
+                        w += 1;
+                    }
+                    let mut h = 1usize;
+                    while iv + h < 16
+                        && mask[(iv + h) * 16 + iu..][..w]
+                            .iter()
+                            .all(|&m| m == Some(cell))
+                    {
+                        h += 1;
+                    }
+                    for dy in 0..h {
+                        mask[(iv + dy) * 16 + iu..][..w].fill(None);
+                    }
+
+                    let Some(model) = models.get(cell.model_id) else {
+                        iu += w;
+                        continue;
+                    };
+                    let Some(cuboid) = find_unit_cube(model) else {
+                        iu += w;
+                        continue;
+                    };
+                    let Some(face_uv) = cuboid.faces[face_idx].as_ref() else {
+                        iu += w;
+                        continue;
+                    };
+
+                    let (min_pt, max_pt) =
+                        greedy_bounds(face_idx, slice, iu, iv, w, h, wx_sec, wy_sec, wz_sec);
+                    let positions = box_face_positions(spec.corners, min_pt, max_pt);
+                    let tints = corner_tints(cell.biome_rgb, spec.shade, cell.ao, cell.sky, cell.block);
+                    let flip = should_flip_diagonal(cell.ao);
+                    buckets
+                        .for_pass_mut(cell.pass)
+                        .push_quad(positions, face_uv, tints, flip);
+
+                    iu += w;
+                }
+            }
+        }
+    }
+}
+
+fn mesh_section_custom(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    wx_sec: i32,
+    wy_sec: i32,
+    wz_sec: i32,
+    buckets: &mut PassBuckets,
+) {
+    for ly in 0..16usize {
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let idx = ly * 256 + lz * 16 + lx;
+                let model_id = section_model_id(sec, idx);
+                let Some(model) = models.get(model_id) else {
+                    continue;
+                };
+                if model.is_full_cube && model.cuboids.len() <= 1 {
+                    continue;
+                }
+
+                let wx = wx_sec + lx as i32;
+                let wy = wy_sec + ly as i32;
+                let wz = wz_sec + lz as i32;
+
+                for cuboid in &model.cuboids {
+                    if model.is_full_cube && is_unit_cube(cuboid) {
+                        continue;
+                    }
+                    emit_custom_cuboid(
+                        models,
+                        hood,
+                        sec,
+                        model,
+                        cuboid,
+                        [wx, wy, wz],
+                        [lx, ly, lz],
+                        buckets.for_pass_mut(model.pass),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_custom_cuboid(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    model: &BlockModelDef,
+    cuboid: &ModelCuboid,
+    world: [i32; 3],
+    local: [usize; 3],
+    out: &mut MeshBuffers,
+) {
+    let [wx, wy, wz] = world;
+    let [lx, ly, lz] = local;
+    let min_pt = [
+        cuboid.from[0].min(cuboid.to[0]),
+        cuboid.from[1].min(cuboid.to[1]),
+        cuboid.from[2].min(cuboid.to[2]),
+    ];
+    let max_pt = [
+        cuboid.from[0].max(cuboid.to[0]),
+        cuboid.from[1].max(cuboid.to[1]),
+        cuboid.from[2].max(cuboid.to[2]),
+    ];
+    let has_rot = cuboid.rot_axis != 0 && cuboid.rot_angle.abs() > 1e-5;
+    let (sin_a, cos_a) = if has_rot {
+        cuboid.rot_angle.to_radians().sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+
+    for (face_idx, spec) in FACE_SPECS.iter().enumerate() {
+        let Some(face_uv) = cuboid.faces[face_idx].as_ref() else {
+            continue;
+        };
+        if face_has_zero_area(face_idx, min_pt, max_pt) {
+            continue;
+        }
+        if face_uv.cull_face < 6 {
+            let cull_n = FACE_SPECS[usize::from(face_uv.cull_face)].normal;
+            let nbr_id = hood.model_id(wx + cull_n[0], wy + cull_n[1], wz + cull_n[2]);
+            if models.is_opaque_occluder(nbr_id) {
+                continue;
+            }
+        }
+
+        let mut positions = box_face_positions(spec.corners, min_pt, max_pt);
+        let flush_outer = !has_rot && is_flush_outer_face(face_idx, min_pt, max_pt);
+
+        let mut ao = [0u8; 4];
+        if flush_outer {
+            let (base_ao, _, _) =
+                compute_face_ao_and_light(models, hood, spec, wx, wy, wz, model.light_emission);
+            for (k, corner_pos) in positions.iter().enumerate() {
+                if is_unit_corner(*corner_pos) {
+                    ao[k] = base_ao[k];
+                }
+            }
+        }
+
+        let shade = if has_rot {
+            let n = [
+                spec.normal[0] as f32,
+                spec.normal[1] as f32,
+                spec.normal[2] as f32,
+            ];
+            let rn = rotate_vec(n, cuboid.rot_axis, sin_a, cos_a);
+            normal_shade(rn)
+        } else {
+            spec.shade
+        };
+
+        let (s_self, b_self) = hood.light_at(wx, wy, wz);
+        let (s_nbr, b_nbr) = hood.light_at(
+            wx + spec.normal[0],
+            wy + spec.normal[1],
+            wz + spec.normal[2],
+        );
+        let sky = s_self.max(s_nbr);
+        let block = b_self.max(b_nbr).max(model.light_emission);
+        let biome_rgb = if face_uv.tint {
+            resolve_biome_rgb(model.tint, sec, lx, ly, lz)
+        } else {
+            WHITE_RGB
+        };
+
+        for p in &mut positions {
+            if has_rot {
+                *p = rotate_point(*p, cuboid.rot_origin, cuboid.rot_axis, sin_a, cos_a);
+            }
+            p[0] += wx as f32;
+            p[1] += wy as f32;
+            p[2] += wz as f32;
+        }
+
+        let tints = corner_tints(biome_rgb, shade, ao, [sky; 4], [block; 4]);
+        let flip = should_flip_diagonal(ao);
+        out.push_quad(positions, face_uv, tints, flip);
+    }
+}
+
+#[inline]
+fn slice_to_local(face_idx: usize, slice: usize, iu: usize, iv: usize) -> (usize, usize, usize) {
+    match face_idx {
+        0 | 1 => (iu, slice, iv),
+        2 | 3 => (iu, iv, slice),
+        _ => (slice, iv, iu),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn greedy_bounds(
+    face_idx: usize,
+    slice: usize,
+    iu: usize,
+    iv: usize,
+    w: usize,
+    h: usize,
+    wx_sec: i32,
+    wy_sec: i32,
+    wz_sec: i32,
+) -> ([f32; 3], [f32; 3]) {
+    match face_idx {
+        0 | 1 => {
+            let x0 = (wx_sec + iu as i32) as f32;
+            let y0 = (wy_sec + slice as i32) as f32;
+            let z0 = (wz_sec + iv as i32) as f32;
+            ([x0, y0, z0], [x0 + w as f32, y0 + 1.0, z0 + h as f32])
+        }
+        2 | 3 => {
+            let x0 = (wx_sec + iu as i32) as f32;
+            let y0 = (wy_sec + iv as i32) as f32;
+            let z0 = (wz_sec + slice as i32) as f32;
+            ([x0, y0, z0], [x0 + w as f32, y0 + h as f32, z0 + 1.0])
+        }
+        _ => {
+            let x0 = (wx_sec + slice as i32) as f32;
+            let y0 = (wy_sec + iv as i32) as f32;
+            let z0 = (wz_sec + iu as i32) as f32;
+            ([x0, y0, z0], [x0 + 1.0, y0 + h as f32, z0 + w as f32])
+        }
+    }
+}
+
+#[inline]
+fn box_face_positions(corners: [[u8; 3]; 4], min_pt: [f32; 3], max_pt: [f32; 3]) -> [[f32; 3]; 4] {
+    corners.map(|c| {
+        [
+            if c[0] == 0 { min_pt[0] } else { max_pt[0] },
+            if c[1] == 0 { min_pt[1] } else { max_pt[1] },
+            if c[2] == 0 { min_pt[2] } else { max_pt[2] },
+        ]
+    })
+}
+
+fn compute_face_ao_and_light(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    spec: &FaceSpec,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    self_emission: u8,
+) -> ([u8; 4], [u8; 4], [u8; 4]) {
+    let bx = wx + spec.normal[0];
+    let by = wy + spec.normal[1];
+    let bz = wz + spec.normal[2];
+    let (base_sky, base_blk) = hood.light_at(bx, by, bz);
+
+    let mut ao = [0u8; 4];
+    let mut sky = [0u8; 4];
+    let mut blk = [0u8; 4];
+
+    for (k, &(t1, t2)) in spec.ao_tangents.iter().enumerate() {
+        let s1x = bx + t1[0];
+        let s1y = by + t1[1];
+        let s1z = bz + t1[2];
+        let s2x = bx + t2[0];
+        let s2y = by + t2[1];
+        let s2z = bz + t2[2];
+        let cx = bx + t1[0] + t2[0];
+        let cy = by + t1[1] + t2[1];
+        let cz = bz + t1[2] + t2[2];
+
+        let occ1 = models.is_opaque_occluder(hood.model_id(s1x, s1y, s1z));
+        let occ2 = models.is_opaque_occluder(hood.model_id(s2x, s2y, s2z));
+        let occ_c = models.is_opaque_occluder(hood.model_id(cx, cy, cz));
+
+        ao[k] = if occ1 && occ2 {
+            3
+        } else {
+            u8::from(occ1) + u8::from(occ2) + u8::from(occ_c)
+        };
+
+        let mut sky_sum = u16::from(base_sky);
+        let mut blk_sum = u16::from(base_blk);
+        let mut count = 1u16;
+
+        if !occ1 {
+            let (s, b) = hood.light_at(s1x, s1y, s1z);
+            sky_sum += u16::from(s);
+            blk_sum += u16::from(b);
+            count += 1;
+        }
+        if !occ2 {
+            let (s, b) = hood.light_at(s2x, s2y, s2z);
+            sky_sum += u16::from(s);
+            blk_sum += u16::from(b);
+            count += 1;
+        }
+        if (!occ1 || !occ2) && !occ_c {
+            let (s, b) = hood.light_at(cx, cy, cz);
+            sky_sum += u16::from(s);
+            blk_sum += u16::from(b);
+            count += 1;
+        }
+
+        sky[k] = ((sky_sum + count / 2) / count).min(15) as u8;
+        blk[k] = (((blk_sum + count / 2) / count).min(15) as u8).max(self_emission);
+    }
+
+    (ao, sky, blk)
+}
+
+#[inline]
+fn should_flip_diagonal(ao: [u8; 4]) -> bool {
+    let f0 = AO_CURVE[usize::from(ao[0])];
+    let f1 = AO_CURVE[usize::from(ao[1])];
+    let f2 = AO_CURVE[usize::from(ao[2])];
+    let f3 = AO_CURVE[usize::from(ao[3])];
+    f0 + f2 < f1 + f3
+}
+
+#[inline]
+fn light_level_curve(level: u8) -> f32 {
+    let l = f32::from(level.min(15)) / 15.0;
+    0.16 + 0.84 * (l / (2.2 - 1.2 * l))
+}
+
+#[inline]
+fn light_rgb(sky: u8, block: u8) -> [f32; 3] {
+    let sky_v = light_level_curve(sky);
+    let blk_v = light_level_curve(block);
+    let total = sky_v.max(blk_v);
+    let warm_mix = if block > 0 {
+        ((blk_v - sky_v * 0.5).max(0.0) / total.max(0.001)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let r = total;
+    let g = total * (1.0 - 0.14 * warm_mix);
+    let b = total * (1.0 - 0.34 * warm_mix);
+    [r, g, b]
+}
+
+#[inline]
+fn corner_tints(
+    biome_rgb: [u8; 3],
+    shade: f32,
+    ao: [u8; 4],
+    sky: [u8; 4],
+    block: [u8; 4],
+) -> [[f32; 3]; 4] {
+    let br = f32::from(biome_rgb[0]) / 255.0;
+    let bg = f32::from(biome_rgb[1]) / 255.0;
+    let bb = f32::from(biome_rgb[2]) / 255.0;
+    let mut out = [[0.0f32; 3]; 4];
+    for k in 0..4 {
+        let ao_f = AO_CURVE[usize::from(ao[k])];
+        let l = light_rgb(sky[k], block[k]);
+        let factor = shade * ao_f;
+        out[k] = [br * factor * l[0], bg * factor * l[1], bb * factor * l[2]];
+    }
+    out
+}
+
+fn resolve_biome_rgb(
+    tint: TintKind,
+    sec: &FilteredSection,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+) -> [u8; 3] {
+    let sample_cell = || -> Option<[u8; 3]> {
+        if sec.biome_tints.len() != 64 {
+            return None;
+        }
+        let cell = ((ly >> 2) << 4) | ((lz >> 2) << 2) | (lx >> 2);
+        let rgb = sec.biome_tints[cell];
+        Some([
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        ])
+    };
+
+    match tint {
+        TintKind::None => sample_cell().unwrap_or(WHITE_RGB),
+        TintKind::Constant(rgb) => [
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        ],
+        TintKind::Grass => sample_cell().unwrap_or(DEFAULT_GRASS_RGB),
+        TintKind::Foliage => sample_cell().map_or(DEFAULT_FOLIAGE_RGB, |[r, g, b]| {
+            [
+                ((u16::from(r) * 85) / 100) as u8,
+                ((u16::from(g) * 92) / 100) as u8,
+                ((u16::from(b) * 65) / 100) as u8,
+            ]
+        }),
+        TintKind::DryFoliage => DEFAULT_DRY_FOLIAGE_RGB,
+        TintKind::Water => DEFAULT_WATER_RGB,
+    }
+}
+
+#[inline]
+fn find_unit_cube(model: &BlockModelDef) -> Option<&ModelCuboid> {
+    model.cuboids.iter().find(|c| is_unit_cube(c))
+}
+
+#[inline]
+fn is_unit_cube(c: &ModelCuboid) -> bool {
+    c.rot_axis == 0
+        && approx_eq3(c.from, [0.0, 0.0, 0.0])
+        && approx_eq3(c.to, [1.0, 1.0, 1.0])
+}
+
+#[inline]
+fn approx_eq3(a: [f32; 3], b: [f32; 3]) -> bool {
+    (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4 && (a[2] - b[2]).abs() < 1e-4
+}
+
+#[inline]
+fn face_has_zero_area(face_idx: usize, min_pt: [f32; 3], max_pt: [f32; 3]) -> bool {
+    let dx = (max_pt[0] - min_pt[0]).abs();
+    let dy = (max_pt[1] - min_pt[1]).abs();
+    let dz = (max_pt[2] - min_pt[2]).abs();
+    match face_idx {
+        0 | 1 => dx < 1e-6 || dz < 1e-6,
+        2 | 3 => dx < 1e-6 || dy < 1e-6,
+        _ => dz < 1e-6 || dy < 1e-6,
+    }
+}
+
+#[inline]
+fn is_flush_outer_face(face_idx: usize, min_pt: [f32; 3], max_pt: [f32; 3]) -> bool {
+    match face_idx {
+        0 => min_pt[1].abs() < 1e-4,
+        1 => (max_pt[1] - 1.0).abs() < 1e-4,
+        2 => min_pt[2].abs() < 1e-4,
+        3 => (max_pt[2] - 1.0).abs() < 1e-4,
+        4 => min_pt[0].abs() < 1e-4,
+        _ => (max_pt[0] - 1.0).abs() < 1e-4,
+    }
+}
+
+#[inline]
+fn is_unit_corner(p: [f32; 3]) -> bool {
+    p.iter()
+        .all(|&v| v.abs() < 1e-4 || (v - 1.0).abs() < 1e-4)
+}
+
+#[inline]
+fn rotate_vec(v: [f32; 3], axis: u8, sin_a: f32, cos_a: f32) -> [f32; 3] {
+    match axis {
+        1 => [v[0], v[1] * cos_a - v[2] * sin_a, v[1] * sin_a + v[2] * cos_a],
+        2 => [v[0] * cos_a + v[2] * sin_a, v[1], -v[0] * sin_a + v[2] * cos_a],
+        3 => [v[0] * cos_a - v[1] * sin_a, v[0] * sin_a + v[1] * cos_a, v[2]],
+        _ => v,
+    }
+}
+
+#[inline]
+fn rotate_point(p: [f32; 3], origin: [f32; 3], axis: u8, sin_a: f32, cos_a: f32) -> [f32; 3] {
+    let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+    let rot = rotate_vec(rel, axis, sin_a, cos_a);
+    [origin[0] + rot[0], origin[1] + rot[1], origin[2] + rot[2]]
+}
+
+#[inline]
+fn normal_shade(n: [f32; 3]) -> f32 {
+    let up = n[1].max(0.0);
+    let down = (-n[1]).max(0.0);
+    n[0] * n[0] * 0.6 + n[2] * n[2] * 0.8 + up * up + down * down * 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_cube_model(id: u16, pass: RenderPass, opaque: bool, tint: TintKind) -> BlockModelDef {
+        let face = |idx: usize| {
+            Some(FaceUv {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 0.25,
+                v1: 0.25,
+                tint: tint != TintKind::None && idx == 1,
+                cull_face: idx as u8,
+            })
+        };
+        BlockModelDef {
+            id,
+            pass,
+            is_full_cube: true,
+            opaque,
+            light_emission: 0,
+            tint,
+            cuboids: vec![ModelCuboid {
+                from: [0.0, 0.0, 0.0],
+                to: [1.0, 1.0, 1.0],
+                faces: std::array::from_fn(face),
+                rot_axis: 0,
+                rot_angle: 0.0,
+                rot_origin: [0.5, 0.5, 0.5],
+            }],
+        }
+    }
+
+    fn empty_section(y: i8) -> FilteredSection {
+        FilteredSection {
+            y,
+            palette: vec![AIR_MODEL_ID],
+            block_indices: vec![0; 4096],
+            skylight: vec![0xFF; 2048],
+            blocklight: Vec::new(),
+            biome_tints: Vec::new(),
+        }
+    }
+
+    fn set_block(sec: &mut FilteredSection, lx: usize, ly: usize, lz: usize, model_id: u16) {
+        let pal_idx = if let Some(pos) = sec.palette.iter().position(|&id| id == model_id) {
+            pos as u16
+        } else {
+            sec.palette.push(model_id);
+            (sec.palette.len() - 1) as u16
+        };
+        sec.block_indices[ly * 256 + lz * 16 + lx] = pal_idx;
+    }
+
+    #[test]
+    fn greedy_merges_2x2_flat_stone_and_culls_hidden_solid() {
+        let stone_id = 2u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+        };
+
+        // Case 1: 2x2 stone surrounded below and on all 4 sides by HIDDEN_SOLID_MODEL_ID
+        // -> only the top 2x2 face is exposed, merging into 1 quad (4 verts, 6 indices).
+        let mut sec = empty_section(0);
+        for z in 1..=4 {
+            for x in 1..=4 {
+                set_block(&mut sec, x, 0, z, HIDDEN_SOLID_MODEL_ID);
+                if (2..=3).contains(&x) && (2..=3).contains(&z) {
+                    set_block(&mut sec, x, 1, z, stone_id);
+                } else {
+                    set_block(&mut sec, x, 1, z, HIDDEN_SOLID_MODEL_ID);
+                }
+            }
+        }
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.vertices.len(), 4 * 8);
+        assert_eq!(mesh.indices.len(), 6);
+
+        // Case 2: Pure HIDDEN_SOLID_MODEL_ID chunk emits 0 faces.
+        let mut hidden_sec = empty_section(0);
+        hidden_sec.palette = vec![HIDDEN_SOLID_MODEL_ID];
+        let hidden_chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![hidden_sec],
+        };
+        let hidden_mesh = mesh_chunks(&models, &[hidden_chunk]);
+        assert!(hidden_mesh.vertices.is_empty());
+        assert!(hidden_mesh.indices.is_empty());
+    }
+
+    #[test]
+    fn cross_chunk_culling_removes_seam_faces() {
+        let stone_id = 2u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+        };
+        let mut sec0 = empty_section(0);
+        let mut sec1 = empty_section(0);
+        set_block(&mut sec0, 15, 0, 5, stone_id);
+        set_block(&mut sec1, 0, 0, 5, stone_id);
+        let c0 = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec0],
+        };
+        let c1 = FilteredChunkShell {
+            cx: 1,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec1],
+        };
+        let mesh = mesh_chunks(&models, &[c0, c1]);
+        // Two touching cubes form a 2x1x1 prism -> 6 merged outer quads (24 verts, 36 indices),
+        // or 10 faces without cross-chunk merge (top/bottom/sides split across chunk seam = 10 quads = 40 verts).
+        // Crucial check: ZERO vertices lie inside the shared x = 16.0 seam with outward +/-X normal!
+        let mut seam_x_faces = 0usize;
+        for tri in mesh.indices.chunks_exact(3) {
+            let p0 = &mesh.vertices[tri[0] as usize * 8..][..3];
+            let p1 = &mesh.vertices[tri[1] as usize * 8..][..3];
+            let p2 = &mesh.vertices[tri[2] as usize * 8..][..3];
+            if (p0[0] - 16.0).abs() < 1e-4
+                && (p1[0] - 16.0).abs() < 1e-4
+                && (p2[0] - 16.0).abs() < 1e-4
+            {
+                seam_x_faces += 1;
+            }
+        }
+        assert_eq!(seam_x_faces, 0);
+        assert_eq!(mesh.vertices.len(), 10 * 4 * 8);
+    }
+
+    #[test]
+    fn custom_rotated_cuboid_polydecorations_bench() {
+        let bench_id = 10u16;
+        // Rotated backrest element from `polydecorations:block/base_bench` (22.5 deg around X at origin [0,0,0])
+        let bench_model = BlockModelDef {
+            id: bench_id,
+            pass: RenderPass::Opaque,
+            is_full_cube: false,
+            opaque: false,
+            light_emission: 0,
+            tint: TintKind::None,
+            cuboids: vec![ModelCuboid {
+                from: [0.75, 0.6875, 0.5],
+                to: [0.875, 1.1875, 0.625],
+                faces: [
+                    None,
+                    Some(FaceUv {
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 0.125,
+                        v1: 0.125,
+                        tint: false,
+                        cull_face: 255,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+                rot_axis: 1,
+                rot_angle: 22.5,
+                rot_origin: [0.0, 0.0, 0.0],
+            }],
+        };
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![bench_model],
+        };
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, bench_id);
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.vertices.len(), 4 * 8);
+        assert_eq!(mesh.indices.len(), 6);
+
+        let (sin_a, cos_a) = 22.5f32.to_radians().sin_cos();
+        // Corner v0 of +Y face is [0.75, 1.1875, 0.5] before rotation
+        let expected_x = 4.0 + 0.75;
+        let expected_y = 2.0 + (1.1875 * cos_a - 0.5 * sin_a);
+        let expected_z = 7.0 + (1.1875 * sin_a + 0.5 * cos_a);
+        assert!((mesh.vertices[0] - expected_x).abs() < 1e-4);
+        assert!((mesh.vertices[1] - expected_y).abs() < 1e-4);
+        assert!((mesh.vertices[2] - expected_z).abs() < 1e-4);
+    }
+
+    #[test]
+    fn concave_ao_darkens_corner_vertex_and_flips_diagonal() {
+        let stone_id = 2u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+        };
+
+        let mut sec = empty_section(0);
+        // Floor block under test at (4, 0, 4)
+        set_block(&mut sec, 4, 0, 4, stone_id);
+        // Two walls at y=1 adjacent to the NW (-X, -Z) corner (4.0, 1.0, 4.0) -> occ = 3 (ao = 0.42)
+        set_block(&mut sec, 3, 1, 4, stone_id);
+        set_block(&mut sec, 4, 1, 3, stone_id);
+
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+
+        // Locate the +Y top quad of block (4, 0, 4): y == 1.0 and x in 4..=5, z in 4..=5
+        let mut corner_tint = None;
+        let mut open_tint = None;
+        let mut top_quad_verts = None;
+        for q in 0..(mesh.vertices.len() / 32) {
+            let base = q * 32;
+            let v0 = &mesh.vertices[base..base + 8];
+            let v2 = &mesh.vertices[base + 16..base + 24];
+            if (v0[1] - 1.0).abs() < 1e-4
+                && (v2[1] - 1.0).abs() < 1e-4
+                && (v0[0] - 4.0).abs() < 1e-4
+                && (v0[2] - 4.0).abs() < 1e-4
+                && (v2[0] - 5.0).abs() < 1e-4
+                && (v2[2] - 5.0).abs() < 1e-4
+            {
+                corner_tint = Some(v0[5]);
+                open_tint = Some(v2[5]);
+                top_quad_verts = Some(q as u32 * 4);
+                break;
+            }
+        }
+
+        let c_t = corner_tint.expect("top face of (4,0,4) missing");
+        let o_t = open_tint.unwrap();
+        assert!(
+            c_t < o_t * 0.5,
+            "expected concave corner tint ({c_t}) to be much darker than open vertex ({o_t})"
+        );
+        // Verify diagonal flip occurred (ao0=3 -> 0.42, ao2=0 -> 1.0, ao1=1 -> 0.78, ao3=1 -> 0.78)
+        let v_base = top_quad_verts.unwrap();
+        let quad_idx = mesh
+            .indices
+            .chunks_exact(6)
+            .find(|w| w.iter().all(|&i| i >= v_base && i < v_base + 4))
+            .expect("top quad indices missing");
+        assert_eq!(
+            quad_idx,
+            &[v_base + 1, v_base + 2, v_base + 3, v_base + 1, v_base + 3, v_base]
+        );
+    }
+
+    #[test]
+    fn emits_geometry_in_opaque_cutout_translucent_order() {
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                unit_cube_model(2, RenderPass::Opaque, true, TintKind::None),
+                unit_cube_model(3, RenderPass::Cutout, false, TintKind::Foliage),
+                unit_cube_model(4, RenderPass::Translucent, false, TintKind::Water),
+            ],
+        };
+        let mut sec = empty_section(0);
+        // Place in reverse pass order in the grid to prove pass sorting
+        set_block(&mut sec, 1, 0, 1, 4);
+        set_block(&mut sec, 5, 0, 5, 3);
+        set_block(&mut sec, 9, 0, 9, 2);
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+
+        let mesh = mesh_chunks(&models, &[chunk]);
+        // Each isolated cube has 6 faces -> 24 verts per block
+        assert_eq!(mesh.vertices.len(), 3 * 24 * 8);
+        // First 24 vertices belong to Opaque block at x in 9..=10
+        assert!((9.0..=10.0).contains(&mesh.vertices[0]));
+        // Next 24 vertices belong to Cutout block at x in 5..=6
+        assert!((5.0..=6.0).contains(&mesh.vertices[24 * 8]));
+        // Last 24 vertices belong to Translucent block at x in 1..=2
+        assert!((1.0..=2.0).contains(&mesh.vertices[48 * 8]));
+    }
+
+    #[test]
+    fn cross_chunk_ao_warm_blocklight_and_biome_tint() {
+        let stone_id = 2u16;
+        let grass_id = 5u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None),
+                unit_cube_model(grass_id, RenderPass::Opaque, true, TintKind::Grass),
+            ],
+        };
+
+        let mut left_sec = empty_section(0);
+        left_sec.skylight.clear();
+        left_sec.blocklight = vec![0xFF; 2048];
+        set_block(&mut left_sec, 15, 1, 4, stone_id);
+
+        let mut right_sec = empty_section(0);
+        right_sec.skylight.clear();
+        right_sec.blocklight = vec![0xFF; 2048];
+        right_sec.biome_tints = vec![0x64C832; 64]; // R=100, G=200, B=50
+        set_block(&mut right_sec, 0, 0, 4, stone_id);
+        set_block(&mut right_sec, 2, 0, 2, grass_id);
+
+        let c_left = FilteredChunkShell {
+            cx: -1,
+            cz: 0,
+            min_section: 0,
+            sections: vec![left_sec],
+        };
+        let c_right = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![right_sec],
+        };
+        let mesh = mesh_chunks(&models, &[c_left, c_right]);
+
+        let mut saw_stone_top = false;
+        let mut saw_grass_top = false;
+        for q in 0..(mesh.vertices.len() / 32) {
+            let base = q * 32;
+            let v0 = &mesh.vertices[base..base + 8];
+            let v2 = &mesh.vertices[base + 16..base + 24];
+            if (v0[1] - 1.0).abs() < 1e-4 && (v2[1] - 1.0).abs() < 1e-4 {
+                if v0[0].abs() < 1e-4 && (v0[2] - 4.0).abs() < 1e-4 {
+                    // Cross-chunk AO from x=-1 darkens v0 relative to open v2
+                    assert!(v0[5] < v2[5]);
+                    // Warm blocklight glow: R > G > B on neutral stone
+                    assert!(v2[5] > v2[6] && v2[6] > v2[7]);
+                    saw_stone_top = true;
+                } else if (v0[0] - 2.0).abs() < 1e-4 && (v0[2] - 2.0).abs() < 1e-4 {
+                    // Biome tint [100, 200, 50] => G > R > B
+                    assert!(v2[6] > v2[5] && v2[5] > v2[7]);
+                    saw_grass_top = true;
+                }
+            }
+        }
+        assert!(saw_stone_top && saw_grass_top);
+    }
+}

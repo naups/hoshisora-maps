@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "hoshisora-maps-companion",
+  "version": "0.1.0",
+  "name": "Hoshisora Maps Companion",
+  "description": "Lightweight server companion for Hoshisora Maps: Polymer manifest export, 1 Hz live player snapshots with privacy filters, and /map commands.",
+  "authors": ["Hoshisora"],
+  "license": "MIT",
+  "environment": "server",
+  "entrypoints": {
+    "server": [
+      "id.hoshisora.maps.HoshisoraMapsMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~26.2",
+    "java": ">=25"
+  }
+}

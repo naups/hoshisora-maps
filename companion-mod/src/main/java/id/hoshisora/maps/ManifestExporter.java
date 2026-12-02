@@ -1,0 +1,293 @@
+package id.hoshisora.maps;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.mojang.datafixers.util.Either;
+import eu.pb4.polymer.blocks.api.MultiPolymerBlockModel;
+import eu.pb4.polymer.blocks.api.PolymerBlockModel;
+import eu.pb4.polymer.blocks.impl.PolymerBlocksInternal;
+import eu.pb4.polymer.core.api.block.PolymerBlock;
+import eu.pb4.polymer.core.api.block.PolymerBlockUtils;
+import eu.pb4.polymer.virtualentity.api.BlockWithElementHolder;
+import eu.pb4.polymer.virtualentity.api.ElementHolder;
+import eu.pb4.polymer.virtualentity.api.elements.ItemDisplayElement;
+import eu.pb4.polymer.virtualentity.api.elements.VirtualElement;
+import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.storage.LevelResource;
+import org.slf4j.Logger;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Exports {@code world/hoshisora-maps-manifest.json} matching {@code BlockAppearanceManifest}.
+ */
+public final class ManifestExporter {
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+    private static final int VANILLA_STATE_THRESHOLD = 64;
+    private static final int VANILLA_STATE_SAMPLE_CAP = 16;
+
+    private ManifestExporter() {}
+
+    public static void export(MinecraftServer server, Logger logger) {
+        long startNs = System.nanoTime();
+        Path worldRoot = server.getWorldPath(LevelResource.ROOT);
+        Path target = worldRoot.resolve("hoshisora-maps-manifest.json");
+        Path temp = worldRoot.resolve("hoshisora-maps-manifest.json.tmp");
+
+        ServerLevel overworld = server.overworld();
+        PacketContext ctx = PacketContext.get();
+        Map<BlockState, Either<PolymerBlockModel[], MultiPolymerBlockModel>> polymerModels = PolymerBlocksInternal.modelMap;
+
+        JsonObject blocksJson = new JsonObject();
+        int blockCount = 0;
+        int stateCount = 0;
+
+        for (Block block : BuiltInRegistries.BLOCK) {
+            Identifier blockId = BuiltInRegistries.BLOCK.getKey(block);
+            boolean isVanilla = "minecraft".equals(blockId.getNamespace());
+            List<BlockState> states = selectStates(block, isVanilla);
+            blockCount++;
+
+            for (BlockState state : states) {
+                String canonicalKey = formatStateKey(blockId, state);
+                JsonObject entry = buildEntry(block, blockId, state, overworld, ctx, polymerModels);
+                blocksJson.add(canonicalKey, entry);
+                stateCount++;
+            }
+        }
+
+        JsonObject root = new JsonObject();
+        root.addProperty("schema_version", 1);
+        root.addProperty("mc_version", "26.2");
+        root.addProperty("generated_at", Instant.now().getEpochSecond());
+        root.add("blocks", blocksJson);
+
+        try {
+            Files.createDirectories(worldRoot);
+            try (BufferedWriter writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                GSON.toJson(root, writer);
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException ignored) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            logger.info("[hoshisora-maps] Exported {} blockstates across {} blocks to {} in {} ms",
+                stateCount, blockCount, target, elapsedMs);
+        } catch (IOException e) {
+            logger.error("[hoshisora-maps] Failed to write block appearance manifest to {}", target, e);
+        }
+    }
+
+    private static List<BlockState> selectStates(Block block, boolean isVanilla) {
+        List<BlockState> all = block.getStateDefinition().getPossibleStates();
+        if (!isVanilla || all.size() <= VANILLA_STATE_THRESHOLD) {
+            return all;
+        }
+        List<BlockState> selected = new ArrayList<>(VANILLA_STATE_SAMPLE_CAP + 1);
+        BlockState def = block.defaultBlockState();
+        selected.add(def);
+        int added = 0;
+        for (BlockState candidate : all) {
+            if (candidate == def) {
+                continue;
+            }
+            selected.add(candidate);
+            if (++added >= VANILLA_STATE_SAMPLE_CAP) {
+                break;
+            }
+        }
+        return selected;
+    }
+
+    private static JsonObject buildEntry(
+        Block block,
+        Identifier blockId,
+        BlockState state,
+        ServerLevel overworld,
+        PacketContext ctx,
+        Map<BlockState, Either<PolymerBlockModel[], MultiPolymerBlockModel>> polymerModels
+    ) {
+        BlockState clientState = state;
+        try {
+            BlockState mapped = PolymerBlockUtils.getPolymerBlockState(state, ctx);
+            if (mapped != null) {
+                clientState = mapped;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        BlockWithElementHolder holderProvider = null;
+        try {
+            holderProvider = BlockWithElementHolder.get(state);
+        } catch (Throwable ignored) {
+        }
+
+        Identifier clientBlockId = BuiltInRegistries.BLOCK.getKey(clientState.getBlock());
+        String polymerModelId = extractPolymerModelId(clientState, polymerModels);
+
+        String visualKind;
+        String modelId = polymerModelId;
+        if (holderProvider != null) {
+            visualKind = "display_entity";
+            if (modelId == null) {
+                modelId = extractDisplayEntityModel(holderProvider, overworld, state);
+            }
+        } else if (block instanceof PolymerBlock || polymerModelId != null || !clientBlockId.equals(blockId)) {
+            visualKind = "polymer_block";
+        } else {
+            visualKind = "vanilla";
+        }
+
+        if (modelId == null && !"vanilla".equals(visualKind)) {
+            modelId = blockId.getNamespace() + ":block/" + blockId.getPath();
+        }
+
+        JsonObject entry = new JsonObject();
+        entry.addProperty("visual_kind", visualKind);
+        entry.addProperty("client_blockstate", formatStateKey(clientBlockId, clientState));
+        if (modelId != null) {
+            entry.addProperty("model_id", modelId);
+        } else {
+            entry.add("model_id", com.google.gson.JsonNull.INSTANCE);
+        }
+        entry.add("textures", new JsonObject());
+        entry.addProperty("tint", detectTint(blockId));
+        entry.addProperty("light_emission", Math.clamp(state.getLightEmission(), 0, 15));
+        entry.addProperty("opaque", state.canOcclude());
+        entry.addProperty(
+            "waterlogged",
+            state.hasProperty(BlockStateProperties.WATERLOGGED)
+                && state.getValue(BlockStateProperties.WATERLOGGED)
+        );
+        return entry;
+    }
+
+    private static String extractPolymerModelId(
+        BlockState clientState,
+        Map<BlockState, Either<PolymerBlockModel[], MultiPolymerBlockModel>> polymerModels
+    ) {
+        if (polymerModels == null) {
+            return null;
+        }
+        Either<PolymerBlockModel[], MultiPolymerBlockModel> either = polymerModels.get(clientState);
+        if (either == null) {
+            return null;
+        }
+        if (either.left().isPresent()) {
+            PolymerBlockModel[] models = either.left().get();
+            if (models.length > 0 && models[0] != null) {
+                return models[0].model().toString();
+            }
+        }
+        if (either.right().isPresent()) {
+            MultiPolymerBlockModel multi = either.right().get();
+            for (PolymerBlockModel[] arr : multi.models()) {
+                if (arr.length > 0 && arr[0] != null) {
+                    return arr[0].model().toString();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String extractDisplayEntityModel(
+        BlockWithElementHolder provider,
+        ServerLevel overworld,
+        BlockState state
+    ) {
+        if (overworld == null) {
+            return null;
+        }
+        ElementHolder holder = null;
+        try {
+            holder = provider.createStaticElementHolder(overworld, BlockPos.ZERO, state, null);
+            if (holder == null) {
+                holder = provider.createElementHolder(overworld, BlockPos.ZERO, state);
+            }
+            if (holder == null) {
+                return null;
+            }
+            for (VirtualElement el : holder.getElements()) {
+                if (el instanceof ItemDisplayElement itemEl) {
+                    ItemStack stack = itemEl.getItem();
+                    if (stack != null && !stack.isEmpty()) {
+                        Identifier model = stack.get(DataComponents.ITEM_MODEL);
+                        if (model != null) {
+                            return model.toString();
+                        }
+                        return BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (holder != null) {
+                try {
+                    holder.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    static String formatStateKey(Identifier blockId, BlockState state) {
+        List<Property.Value<?>> values = state.getValues()
+            .sorted(Comparator.comparing(v -> v.property().getName()))
+            .toList();
+        if (values.isEmpty()) {
+            return blockId.toString();
+        }
+        StringBuilder sb = new StringBuilder(blockId.toString()).append('[');
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            Property.Value<?> v = values.get(i);
+            sb.append(v.property().getName()).append('=').append(v.valueName());
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String detectTint(Identifier blockId) {
+        if (!"minecraft".equals(blockId.getNamespace())) {
+            return "none";
+        }
+        return switch (blockId.getPath()) {
+            case "grass_block", "short_grass", "tall_grass", "fern", "large_fern",
+                 "sugar_cane", "potted_fern", "pink_petals", "wildflowers", "bush" -> "grass";
+            case "oak_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves",
+                 "mangrove_leaves", "vine", "lily_pad" -> "foliage";
+            case "spruce_leaves" -> "constant:#619961";
+            case "birch_leaves" -> "constant:#80A755";
+            case "leaf_litter" -> "dry_foliage";
+            case "water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass" -> "water";
+            default -> "none";
+        };
+    }
+}

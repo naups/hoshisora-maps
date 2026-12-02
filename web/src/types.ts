@@ -1,0 +1,143 @@
+export type LayerId = 0 | 1 | 2;
+export type ViewMode = '2d' | '3d';
+export type ConnectionMode = 'ws' | 'sse' | 'offline';
+
+export interface DimensionMeta {
+  id: string;
+  slug: string;
+  name: string;
+  has_nether_roof: boolean;
+  min_zoom: number;
+  max_zoom: number;
+}
+
+export interface SpawnPos {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface WorldBorderInfo {
+  center_x: number;
+  center_z: number;
+  size: number;
+}
+
+export interface MapMetaResponse {
+  version: string;
+  base_path: string;
+  dimensions: DimensionMeta[];
+  spawn: SpawnPos;
+  world_border: WorldBorderInfo;
+  assets_revision: string;
+  max_3d_chunk_radius: number;
+}
+
+export interface PublicMarker {
+  id: string;
+  label: string;
+  dimension: string;
+  x: number;
+  y: number;
+  z: number;
+  kind: string;
+}
+
+export interface BrowserPlayer {
+  uuid: string;
+  name: string;
+  dimension: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  skin_hash: string | null;
+}
+
+export interface BrowserLiveEvent {
+  tick: number;
+  markers_revision: number;
+  players: BrowserPlayer[];
+}
+
+export interface Bookmark {
+  id: string;
+  label: string;
+  dim: string;
+  x: number;
+  y: number;
+  z: number;
+  zoom: number;
+}
+
+export interface RulerPoint {
+  x: number;
+  z: number;
+}
+
+export interface CameraState {
+  dim: string;
+  x: number;
+  y: number;
+  z: number;
+  zoom: number;
+  mode: ViewMode;
+  layer: LayerId;
+}
+
+export function getBasePath(doc: Document = document): string {
+  const meta = doc.querySelector<HTMLMetaElement>('meta[name="hoshisora-base"]');
+  const raw = meta?.content.trim() ?? '';
+  if (!raw || raw === '/') return '';
+  return raw.endsWith('/') ? raw.slice(0, -1) : raw;
+}
+
+export function normalizeDimSlug(raw: string): string {
+  const s = raw.trim();
+  switch (s) {
+    case 'minecraft:overworld':
+    case 'overworld':
+      return 'overworld';
+    case 'minecraft:the_nether':
+    case 'the_nether':
+    case 'nether':
+    case 'DIM-1':
+      return 'the_nether';
+    case 'minecraft:the_end':
+    case 'the_end':
+    case 'end':
+    case 'DIM1':
+      return 'the_end';
+    default:
+      return s.replace(/[:/]/g, '_');
+  }
+}
+
+export function parseHash(hash: string): Partial<CameraState> | null {
+  const clean = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!clean) return null;
+  const parts = clean.split(':');
+  if (parts.length < 3 || !parts[0]) return null;
+
+  const out: Partial<CameraState> = { dim: normalizeDimSlug(parts[0]) };
+  const nums = parts.slice(1, 5).map(Number);
+
+  // Support #dim:x:y:z:zoom:mode as well as short #dim:x:z
+  if (parts.length >= 4 && Number.isFinite(nums[0]) && Number.isFinite(nums[1]) && Number.isFinite(nums[2])) {
+    out.x = nums[0];
+    out.y = nums[1];
+    out.z = nums[2];
+    if (Number.isFinite(nums[3])) out.zoom = nums[3];
+    if (parts[5] === '3d' || parts[5] === '2d') out.mode = parts[5];
+  } else if (Number.isFinite(nums[0]) && Number.isFinite(nums[1])) {
+    out.x = nums[0];
+    out.z = nums[1];
+  }
+  return out;
+}
+
+export function formatHash(s: Pick<CameraState, 'dim' | 'x' | 'y' | 'z' | 'zoom' | 'mode'>): string {
+  const zoom = Math.round(s.zoom * 100) / 100;
+  return `#${s.dim}:${Math.round(s.x)}:${Math.round(s.y)}:${Math.round(s.z)}:${zoom}:${s.mode}`;
+}

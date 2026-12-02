@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="hoshisora-base" content="">
+  <meta name="color-scheme" content="dark">
+  <title>Hoshisora Maps</title>
+  <link rel="stylesheet" href="styles/base.css">
+  <link rel="stylesheet" href="styles/hud.css">
+  <link rel="stylesheet" href="styles/overlays.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <main class="viewport" tabindex="-1">
+    <canvas id="map-2d" class="map-canvas" tabindex="0" aria-label="Interactive 2D world map"></canvas>
+    <canvas id="map-3d" class="map-canvas" tabindex="0" aria-label="Interactive 3D world view" hidden></canvas>
+  </main>
+
+  <div class="hud-shell">
+    <header class="hud-top">
+      <div class="hud-group hud-top-left">
+        <div class="brand glass-pill">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <polygon points="12 2 15.1 8.6 22 9.3 17 14 18.2 21 12 17.3 5.8 21 7 14 2 9.3 8.9 8.6 12 2"/>
+          </svg>
+          <h1>Hoshisora</h1>
+        </div>
+
+        <button id="dim-btn" type="button" class="hud-btn" popovertarget="dim-menu">
+          <span id="dim-label">Overworld</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="dim-menu" popover="auto" class="glass-panel popover-panel" aria-label="Select dimension">
+          <p class="panel-title">Dimension</p>
+          <div id="dim-list" class="stack-list"></div>
+        </div>
+
+        <button id="layer-btn" type="button" class="hud-btn" popovertarget="layer-menu">
+          <span>Layers</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div id="layer-menu" popover="auto" class="glass-panel popover-panel" aria-label="Map layers">
+          <p class="panel-title">Lighting</p>
+          <div class="segmented" role="group" aria-label="Day or Night lighting">
+            <button id="layer-day" type="button" class="seg-btn" aria-pressed="true">Day</button>
+            <button id="layer-night" type="button" class="seg-btn" aria-pressed="false">Night</button>
+          </div>
+          <div id="nether-roof-row" class="switch-row" hidden>
+            <label for="nether-roof-toggle">Nether Roof</label>
+            <input id="nether-roof-toggle" type="checkbox">
+          </div>
+        </div>
+      </div>
+
+      <nav class="hud-group hud-top-right" aria-label="Map tools">
+        <button id="search-btn" type="button" class="hud-btn" aria-label="Search locations, players, and markers">
+          <span>Search</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+        <button id="ruler-btn" type="button" class="hud-btn" aria-pressed="false">
+          <span>Ruler</span>
+        </button>
+
+        <button id="bookmarks-btn" type="button" class="hud-btn" popovertarget="bookmarks-panel">
+          <span>Bookmarks</span>
+        </button>
+        <section id="bookmarks-panel" popover="auto" class="glass-panel popover-panel popover-end" aria-label="Saved bookmarks">
+          <p class="panel-title">Local Bookmarks</p>
+          <form id="bookmark-form" class="inline-form">
+            <input id="bookmark-name" type="text" maxlength="48" placeholder="Label current spot…" aria-label="Bookmark label" required>
+            <button type="submit" class="action-btn">Save</button>
+          </form>
+          <ul id="bookmarks-list" class="item-list"></ul>
+        </section>
+
+        <button id="players-btn" type="button" class="hud-btn" popovertarget="players-panel">
+          <span>Players</span>
+          <span id="players-count" class="count-pill">0</span>
+        </button>
+        <section id="players-panel" popover="auto" class="glass-panel popover-panel popover-end" aria-label="Online players">
+          <p class="panel-title">Online Players</p>
+          <ul id="players-list" class="item-list"></ul>
+        </section>
+
+        <button id="share-btn" type="button" class="hud-btn">Share</button>
+        <button id="view-mode-btn" type="button" class="hud-btn primary">3D View</button>
+      </nav>
+    </header>
+
+    <aside id="ruler-card" class="glass-panel ruler-card" aria-label="Distance and area measurement" hidden>
+      <div class="card-head">
+        <strong>Ruler</strong>
+        <div class="card-actions">
+          <button id="ruler-undo" type="button" class="mini-btn">Undo</button>
+          <button id="ruler-clear" type="button" class="mini-btn">Clear</button>
+        </div>
+      </div>
+      <dl id="ruler-stats" class="stats-grid"></dl>
+    </aside>
+
+    <div id="follow-pill" class="glass-pill follow-pill" hidden>
+      <span>Following <strong id="follow-name"></strong></span>
+      <button id="follow-stop" type="button" class="mini-btn" aria-label="Stop following player">✕</button>
+    </div>
+
+    <footer class="hud-bottom">
+      <div class="glass-pill coords-pill">
+        <output id="coords-readout">X 0 · Z 0 · Chunk 0, 0 · r.0.0</output>
+        <span id="conn-badge" class="status-badge" data-state="offline">Offline</span>
+      </div>
+      <div id="controls-3d-hint" class="glass-pill hint-pill" hidden>
+        Drag: orbit · Right-drag: pan · WASD: fly · Scroll: zoom
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast" class="glass-pill toast" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="search-dialog" closedby="any" aria-labelledby="search-title">
+    <div class="dialog-head">
+      <h1 id="search-title">Jump to Location</h1>
+      <form method="dialog">
+        <button type="submit" class="mini-btn" aria-label="Close search">✕</button>
+      </form>
+    </div>
+    <search>
+      <input
+        id="search-input"
+        type="search"
+        placeholder="Enter X Z, X Y Z, player, marker, or bookmark…"
+        autocomplete="off"
+        autofocus
+      >
+    </search>
+    <ul id="search-results" class="search-results" aria-label="Matching locations"></ul>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,34 @@
+[Unit]
+Description=Hoshisora Maps 2D/3D Minecraft Map Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nnaup
+Group=nnaup
+WorkingDirectory=/home/nnaup/Agentic/hoshisora-maps
+ExecStart=/usr/local/bin/hoshisora-maps serve --config /etc/hoshisora-maps/config.toml
+Restart=on-failure
+RestartSec=5s
+
+# Protect Minecraft JVM TPS (lowest IO priority, low CPU niceness, strict memory ceiling)
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=150%
+MemoryMax=600M
+MemoryHigh=450M
+
+# Security hardening
+ProtectSystem=strict
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/home/nnaup/Server/Game/Hoshisora_26.2/world
+ReadWritePaths=/home/nnaup/Agentic/hoshisora-maps/data /run/user/1000
+
+[Install]
+WantedBy=multi-user.target
