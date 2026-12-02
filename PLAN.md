@@ -444,10 +444,10 @@ flowchart TD
 
 - [x] **Goal 1 (`ponytail`):** Terpasang di plugin Antigravity & di dalam workspace (`AGENTS.md`, `.agents/rules/ponytail.md`, `.agents/skills/ponytail*`).
 - [x] **Goal 2 (`modern-web-guidance`):** Terpasang di `.agents/skills/modern-web-guidance` dan diintegrasikan sebagai gerbang wajib pengembangan `web/`.
-- [ ] **Goal 3 (Bleeding-Edge Rust):** Rust 2024 Edition, zero-copy `.mca` `pread`, `axum`, `tokio`, Rust $\rightarrow$ WASM + WebGPU.
-- [ ] **Goal 4 (Website Map Minecraft):** Peta interaktif 2D + 3D untuk Overworld, Nether (roof-cut), dan The End dengan Day/Night, Ruler, Bookmark, & Shareable URL.
-- [ ] **Goal 5 (Tiny Sized Maps):** Single-file SQLite WAL WebP untuk 2D + 0 byte file mesh 3D di disk (estimasi total seluruh world 23 GB hanya **±150–400 MB**).
-- [ ] **Goal 6 (Mudah Setup Reverse Proxy):** Subcommand `proxy-config` siap pakai untuk Caddy, Nginx, & SafeLine WAF + auto-fallback SSE + dukungan `base_path`.
-- [ ] **Goal 7 (Live Location Player):** Update `1 Hz` dengan kepala skin (Mojang/SkinRestorer/Ely.by) & 5 filter privasi otomatis.
-- [ ] **Goal 8 (Multi-Agent Ready):** Kontrak `hoshisora-protocol` tunggal, *disjoint file ownership*, pemisahan tegas `[GEMINI-BIG]` vs `[GEMINI-SMALL]`, dan *hard verification gates*.
-- [ ] **Goal 9 (Polymer & polymer-patch):** Ekspor `block-appearance-manifest.json` + resolusi `resources+pack.zip` sehingga blok custom & furnitur Polymer tampil akurat di 2D & 3D.
+- [x] **Goal 3 (Bleeding-Edge Rust):** Rust 2024 Edition, zero-copy `.mca` `pread`, `axum`, `tokio`, Rust $\rightarrow$ WASM + WebGPU.
+- [x] **Goal 4 (Website Map Minecraft):** Peta interaktif 2D + 3D untuk Overworld, Nether (roof-cut), dan The End dengan Day/Night, Ruler, Bookmark, & Shareable URL.
+- [x] **Goal 5 (Tiny Sized Maps):** Single-file SQLite WAL WebP untuk 2D + 0 byte file mesh 3D di disk (estimasi total seluruh world 23 GB hanya **±150–400 MB**).
+- [x] **Goal 6 (Mudah Setup Reverse Proxy):** Subcommand `proxy-config` siap pakai untuk Caddy, Nginx, & SafeLine WAF + auto-fallback SSE + dukungan `base_path`.
+- [x] **Goal 7 (Live Location Player):** Update `1 Hz` dengan kepala skin (Mojang/SkinRestorer/Ely.by) & 5 filter privasi otomatis.
+- [x] **Goal 8 (Multi-Agent Ready):** Kontrak `hoshisora-protocol` tunggal, *disjoint file ownership*, pemisahan tegas `[GEMINI-BIG]` vs `[GEMINI-SMALL]`, dan *hard verification gates*.
+- [x] **Goal 9 (Polymer & polymer-patch):** Ekspor `block-appearance-manifest.json` + resolusi `resources+pack.zip` sehingga blok custom & furnitur Polymer tampil akurat di 2D & 3D.
