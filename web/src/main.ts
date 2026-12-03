@@ -55,7 +55,7 @@ const DEFAULT_META: MapMetaResponse = {
   spawn: { x: 0, y: 64, z: 0 },
   world_border: { center_x: 0, center_z: 0, size: 0 },
   assets_revision: '0',
-  max_3d_chunk_radius: 2,
+  max_3d_chunk_radius: 8,
   enable_3d_lod: false,
   max_3d_lod_level: 0,
 };
@@ -390,8 +390,12 @@ function updateRadiusReadout(r: number): void {
   radius3dInput.setAttribute('aria-valuetext', `${r} ${r === 1 ? 'chunk' : 'chunks'}, ${side} by ${side} area`);
 }
 
+function max3dRadius(): number {
+  return Math.max(1, meta.max_3d_chunk_radius || 8);
+}
+
 function syncSettings3dUi(): void {
-  const maxR = Math.max(1, meta.max_3d_chunk_radius || 2);
+  const maxR = max3dRadius();
   settings3d.radius = clamp3dSettingRadius(settings3d.radius, maxR);
   radius3dInput.min = '1';
   radius3dInput.max = String(maxR);
@@ -514,7 +518,7 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         yaw: viewYaw,
         pitch: viewPitch,
         night: state.layer === 1,
-        maxRadius: meta.max_3d_chunk_radius || 2,
+        maxRadius: max3dRadius(),
         radius: settings3d.radius,
         controlMode: settings3d.controlMode,
         fullbright: settings3d.fullbright,
@@ -582,10 +586,10 @@ viewModeBtn.addEventListener('click', () => {
 });
 
 radius3dInput.addEventListener('input', () => {
-  updateRadiusReadout(clamp3dSettingRadius(Number(radius3dInput.value), meta.max_3d_chunk_radius || 2));
+  updateRadiusReadout(clamp3dSettingRadius(Number(radius3dInput.value), max3dRadius()));
 });
 radius3dInput.addEventListener('change', () => {
-  settings3d.radius = clamp3dSettingRadius(Number(radius3dInput.value), meta.max_3d_chunk_radius || 2);
+  settings3d.radius = clamp3dSettingRadius(Number(radius3dInput.value), max3dRadius());
   syncSettings3dUi();
   saveSettings3d();
   applyStateToActiveView();
@@ -722,9 +726,9 @@ async function boot(): Promise<void> {
   }
 
   try {
-    settings3d = parse3dSettings(localStorage.getItem(SETTINGS_3D_KEY), meta.max_3d_chunk_radius || 2);
+    settings3d = parse3dSettings(localStorage.getItem(SETTINGS_3D_KEY), max3dRadius());
   } catch {
-    settings3d = parse3dSettings(null, meta.max_3d_chunk_radius || 2);
+    settings3d = parse3dSettings(null, max3dRadius());
   }
   syncSettings3dUi();
 

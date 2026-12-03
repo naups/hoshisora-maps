@@ -110,7 +110,7 @@ export interface SavedView {
 }
 
 export function clamp3dSettingRadius(radius: number, maxRadius: number): number {
-  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 2;
+  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 8;
   if (!Number.isFinite(radius)) return Math.min(2, cap);
   return Math.min(cap, Math.max(1, Math.trunc(radius)));
 }
@@ -128,7 +128,7 @@ export function clampLodPreset(preset: LodPreset, maxLodLevel: number): LodPrese
 }
 
 export function parse3dSettings(raw: string | null, maxRadius: number): Settings3D {
-  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 2;
+  const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 8;
   const defaults: Settings3D = {
     radius: Math.min(2, cap),
     controlMode: 'orbit',

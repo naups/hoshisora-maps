@@ -10,13 +10,16 @@ interface ChunkMeshResult {
 
 interface MeshEngineInstance {
   mesh_chunk_zst(bytes: Uint8Array): ChunkMeshResult;
-  mesh_lod_zst?(
+  mesh_chunk_tile_zst?(
     bytes: Uint8Array,
-    clipMinX: number,
-    clipMaxX: number,
-    clipMinZ: number,
-    clipMaxZ: number,
+    minCx: number,
+    maxCx: number,
+    minCz: number,
+    maxCz: number,
   ): ChunkMeshResult;
+  put_lod_zst?(bytes: Uint8Array): void;
+  mesh_cached_lod?(level: number, sx: number, sz: number, quadMask: number): ChunkMeshResult;
+  clear_lod_cache?(): void;
   free?: () => void;
 }
 
@@ -30,45 +33,17 @@ interface Wasm3dModule {
 
 type WorkerReq =
   | { type: 'init'; base: string; assetsRev?: string; buildVer?: string }
+  | { type: 'clear_lod' }
   | { type: 'mesh'; key: string; areaKey?: string; epoch?: number; dim: string; cx: number; cz: number; r: number }
-  | {
-      type: 'lod';
-      key: string;
-      clipKey?: string;
-      epoch?: number;
-      dim: string;
-      level: number;
-      sx: number;
-      sz: number;
-      clipMinX: number;
-      clipMaxX: number;
-      clipMinZ: number;
-      clipMaxZ: number;
-    };
+  | { type: 'tile'; key: string; epoch: number; dim: string; tx: number; tz: number }
+  | { type: 'lod_fetch'; key: string; epoch: number; dim: string; level: number; sx: number; sz: number; quadMask: number }
+  | { type: 'lod_remesh'; key: string; epoch: number; dim?: string; level: number; sx: number; sz: number; quadMask: number };
 
-const HLOD_CACHE_MAX = 64;
-const hlodCache = new Map<string, Uint8Array>();
+const cachedLodKeys = new Set<string>();
+const emptyLodKeys = new Set<string>();
 let base = '';
 let engine: MeshEngineInstance | null = null;
-
-function getCachedHlod(key: string): Uint8Array | undefined {
-  const hit = hlodCache.get(key);
-  if (hit) {
-    hlodCache.delete(key);
-    hlodCache.set(key, hit);
-  }
-  return hit;
-}
-
-function setCachedHlod(key: string, bytes: Uint8Array): void {
-  if (hlodCache.has(key)) hlodCache.delete(key);
-  while (hlodCache.size >= HLOD_CACHE_MAX) {
-    const oldest = hlodCache.keys().next().value;
-    if (oldest === undefined) break;
-    hlodCache.delete(oldest);
-  }
-  hlodCache.set(key, bytes);
-}
+let lodEpochGen = 0;
 
 function extractMeshBuffers(mesh: ChunkMeshResult): {
   vertices: Float32Array;
@@ -86,6 +61,60 @@ function extractMeshBuffers(mesh: ChunkMeshResult): {
     typeof rawCutout === 'function' ? rawCutout.call(mesh) : (rawCutout ?? 0);
   mesh.free?.();
   return { vertices, indices, opaqueIndexCount, cutoutIndexCount };
+}
+
+function emptyBuffers() {
+  return {
+    vertices: new Float32Array(0),
+    indices: new Uint32Array(0),
+    opaqueIndexCount: 0,
+    cutoutIndexCount: 0,
+  };
+}
+
+function postLodMesh(
+  msg: { key: string; epoch: number; level: number; sx: number; sz: number; quadMask: number },
+  empty: boolean,
+  buffers: ReturnType<typeof extractMeshBuffers>,
+): void {
+  self.postMessage(
+    {
+      type: 'lod_mesh',
+      key: msg.key,
+      epoch: msg.epoch,
+      level: msg.level,
+      sx: msg.sx,
+      sz: msg.sz,
+      quadMask: msg.quadMask,
+      empty,
+      ...buffers,
+    },
+    [buffers.vertices.buffer, buffers.indices.buffer],
+  );
+}
+
+function postLodError(
+  msg: { key: string; epoch: number; dim?: string; level: number; sx: number; sz: number; quadMask: number },
+  err: unknown,
+): void {
+  if (msg.dim) {
+    cachedLodKeys.delete(`${msg.dim}:${msg.level}:${msg.sx}:${msg.sz}`);
+  } else {
+    const suffix = `:${msg.level}:${msg.sx}:${msg.sz}`;
+    for (const k of cachedLodKeys) {
+      if (k.endsWith(suffix)) cachedLodKeys.delete(k);
+    }
+  }
+  self.postMessage({
+    type: 'lod_error',
+    key: msg.key,
+    epoch: msg.epoch,
+    level: msg.level,
+    sx: msg.sx,
+    sz: msg.sz,
+    quadMask: msg.quadMask,
+    message: err instanceof Error ? err.message : String(err),
+  });
 }
 
 self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
@@ -120,17 +149,130 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
     return;
   }
 
+  if (msg.type === 'clear_lod') {
+    lodEpochGen++;
+    engine?.clear_lod_cache?.();
+    cachedLodKeys.clear();
+    emptyLodKeys.clear();
+    return;
+  }
+
+  if (!engine) return;
+
+  if (msg.type === 'tile') {
+    try {
+      const url = `${base}/api/v1/chunk3d-tile/${encodeURIComponent(msg.dim)}/${msg.tx}/${msg.tz}`;
+      const res = await fetch(url);
+      if (res.status === 204) {
+        const buffers = emptyBuffers();
+        self.postMessage(
+          {
+            type: 'tile_mesh',
+            key: msg.key,
+            epoch: msg.epoch,
+            tx: msg.tx,
+            tz: msg.tz,
+            ...buffers,
+          },
+          [buffers.vertices.buffer, buffers.indices.buffer],
+        );
+        return;
+      }
+      if (!res.ok) throw new Error(`chunk3d-tile HTTP ${res.status}`);
+      if (typeof engine.mesh_chunk_tile_zst !== 'function') {
+        throw new Error('WASM MeshEngine.mesh_chunk_tile_zst unavailable');
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const buffers = extractMeshBuffers(
+        engine.mesh_chunk_tile_zst(bytes, msg.tx * 4, msg.tx * 4 + 3, msg.tz * 4, msg.tz * 4 + 3),
+      );
+      self.postMessage(
+        {
+          type: 'tile_mesh',
+          key: msg.key,
+          epoch: msg.epoch,
+          tx: msg.tx,
+          tz: msg.tz,
+          ...buffers,
+        },
+        [buffers.vertices.buffer, buffers.indices.buffer],
+      );
+    } catch (err) {
+      self.postMessage({
+        type: 'tile_error',
+        key: msg.key,
+        epoch: msg.epoch,
+        tx: msg.tx,
+        tz: msg.tz,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'lod_fetch') {
+    try {
+      const lodKey = `${msg.dim}:${msg.level}:${msg.sx}:${msg.sz}`;
+      if (emptyLodKeys.has(lodKey)) {
+        postLodMesh(msg, true, emptyBuffers());
+        return;
+      }
+      if (!cachedLodKeys.has(lodKey)) {
+        if (typeof engine.put_lod_zst !== 'function') {
+          throw new Error('WASM MeshEngine.put_lod_zst unavailable');
+        }
+        const gen = lodEpochGen;
+        const url = `${base}/api/v1/lod3d/${encodeURIComponent(msg.dim)}/${msg.level}/${msg.sx}/${msg.sz}`;
+        const res = await fetch(url);
+        if (gen !== lodEpochGen) return;
+        if (res.status === 204) {
+          emptyLodKeys.add(lodKey);
+          postLodMesh(msg, true, emptyBuffers());
+          return;
+        }
+        if (!res.ok) throw new Error(`lod3d HTTP ${res.status}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (gen !== lodEpochGen) return;
+        engine.put_lod_zst(bytes);
+        cachedLodKeys.add(lodKey);
+      }
+      if (typeof engine.mesh_cached_lod !== 'function') {
+        throw new Error('WASM MeshEngine.mesh_cached_lod unavailable');
+      }
+      postLodMesh(
+        msg,
+        false,
+        extractMeshBuffers(engine.mesh_cached_lod(msg.level, msg.sx, msg.sz, msg.quadMask)),
+      );
+    } catch (err) {
+      postLodError(msg, err);
+    }
+    return;
+  }
+
+  if (msg.type === 'lod_remesh') {
+    try {
+      if (typeof engine.mesh_cached_lod !== 'function') {
+        throw new Error('WASM MeshEngine.mesh_cached_lod unavailable');
+      }
+      postLodMesh(
+        msg,
+        false,
+        extractMeshBuffers(engine.mesh_cached_lod(msg.level, msg.sx, msg.sz, msg.quadMask)),
+      );
+    } catch (err) {
+      postLodError(msg, err);
+    }
+    return;
+  }
+
   if (msg.type === 'mesh') {
-    if (!engine) return;
     try {
       const url = `${base}/api/v1/chunk3d/${encodeURIComponent(msg.dim)}/${msg.cx}/${msg.cz}?r=${msg.r}`;
       const res = await fetch(url);
       if (!res.ok) throw new Error(`chunk3d HTTP ${res.status}`);
       const compressed = new Uint8Array(await res.arrayBuffer());
-      const { vertices, indices, opaqueIndexCount, cutoutIndexCount } = extractMeshBuffers(
-        engine.mesh_chunk_zst(compressed),
-      );
-
+      const buffers = extractMeshBuffers(engine.mesh_chunk_zst(compressed));
       self.postMessage(
         {
           type: 'chunk',
@@ -139,80 +281,14 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
           epoch: msg.epoch,
           cx: msg.cx,
           cz: msg.cz,
-          vertices,
-          indices,
-          opaqueIndexCount,
-          cutoutIndexCount,
+          ...buffers,
         },
-        [vertices.buffer, indices.buffer],
+        [buffers.vertices.buffer, buffers.indices.buffer],
       );
     } catch (err) {
       self.postMessage({
         type: 'chunk_error',
         key: msg.key,
-        epoch: msg.epoch,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return;
-  }
-
-  if (msg.type === 'lod') {
-    if (!engine) return;
-    try {
-      if (typeof engine.mesh_lod_zst !== 'function') {
-        throw new Error('WASM MeshEngine.mesh_lod_zst unavailable');
-      }
-      const cacheKey = `${msg.dim}:${msg.level}:${msg.sx}:${msg.sz}`;
-      let compressed = getCachedHlod(cacheKey);
-      if (!compressed) {
-        const url = `${base}/api/v1/lod3d/${encodeURIComponent(msg.dim)}/${msg.level}/${msg.sx}/${msg.sz}`;
-        const res = await fetch(url);
-        if (res.status === 204) {
-          compressed = new Uint8Array(0);
-        } else if (!res.ok) {
-          throw new Error(`lod3d HTTP ${res.status}`);
-        } else {
-          compressed = new Uint8Array(await res.arrayBuffer());
-        }
-        setCachedHlod(cacheKey, compressed);
-      }
-
-      if (compressed.byteLength === 0) {
-        self.postMessage({
-          type: 'lod_chunk',
-          key: msg.key,
-          clipKey: msg.clipKey,
-          epoch: msg.epoch,
-          vertices: new Float32Array(0),
-          indices: new Uint32Array(0),
-          opaqueIndexCount: 0,
-          cutoutIndexCount: 0,
-        });
-        return;
-      }
-
-      const { vertices, indices, opaqueIndexCount, cutoutIndexCount } = extractMeshBuffers(
-        engine.mesh_lod_zst(compressed, msg.clipMinX, msg.clipMaxX, msg.clipMinZ, msg.clipMaxZ),
-      );
-      self.postMessage(
-        {
-          type: 'lod_chunk',
-          key: msg.key,
-          clipKey: msg.clipKey,
-          epoch: msg.epoch,
-          vertices,
-          indices,
-          opaqueIndexCount,
-          cutoutIndexCount,
-        },
-        [vertices.buffer, indices.buffer],
-      );
-    } catch (err) {
-      self.postMessage({
-        type: 'lod_error',
-        key: msg.key,
-        clipKey: msg.clipKey,
         epoch: msg.epoch,
         message: err instanceof Error ? err.message : String(err),
       });

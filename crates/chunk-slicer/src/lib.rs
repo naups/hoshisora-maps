@@ -41,7 +41,11 @@ pub enum SlicerError {
     Zstd(String),
 }
 
-type CacheKey = (String, i32, i32, u8);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SliceCacheKey {
+    Area { dim: String, cx: i32, cz: i32, r: u8 },
+    Tile { dim: String, tx: i32, tz: i32 },
+}
 
 /// On-demand 3D chunk extractor with server-side Anti-X-Ray surface exposure filtering,
 /// `HiddenZone` column masking, `zstd` compression, and a byte-bounded RAM LRU cache.
@@ -50,7 +54,7 @@ pub struct ChunkSlicer {
     assets: Arc<AssetRegistry>,
     hidden_zones: Vec<HiddenZone>,
     max_radius: u8,
-    cache: Mutex<ByteLruCache<CacheKey>>,
+    cache: Mutex<ByteLruCache<SliceCacheKey>>,
 }
 
 impl ChunkSlicer {
@@ -122,7 +126,12 @@ impl ChunkSlicer {
             return Err(SlicerError::InvalidRadius);
         }
 
-        let cache_key = (dim.as_id().to_string(), center_cx, center_cz, r);
+        let cache_key = SliceCacheKey::Area {
+            dim: dim.as_id().to_string(),
+            cx: center_cx,
+            cz: center_cz,
+            r,
+        };
         if let Some(hit) = self
             .cache
             .lock()
@@ -160,18 +169,7 @@ impl ChunkSlicer {
                     }
                 }
             }
-            let count = u16::try_from(shells.len()).map_err(|_| SlicerError::InvalidRadius)?;
-            let mut out = Vec::with_capacity(6 + shells.len() * 1024);
-            out.extend_from_slice(&H3DB_MAGIC);
-            out.extend_from_slice(&count.to_le_bytes());
-            for shell in shells {
-                let encoded = shell.encode()?;
-                let len = u32::try_from(encoded.len())
-                    .map_err(|_| ProtocolError::TooLarge(encoded.len()))?;
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(&encoded);
-            }
-            out
+            encode_h3db(&shells)?
         };
 
         let compressed =
@@ -183,6 +181,79 @@ impl ChunkSlicer {
             .insert(cache_key, compressed.clone());
 
         Ok(compressed)
+    }
+
+    pub fn slice_tile(
+        &self,
+        dim: &DimensionId,
+        tx: i32,
+        tz: i32,
+    ) -> Result<Option<Vec<u8>>, SlicerError> {
+        let cache_key = SliceCacheKey::Tile {
+            dim: dim.as_id().to_string(),
+            tx,
+            tz,
+        };
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cache_key)
+        {
+            return Ok((!hit.is_empty()).then_some(hit));
+        }
+
+        let core_min_cx = i64::from(tx) * 4;
+        let core_max_cx = core_min_cx + 3;
+        let core_min_cz = i64::from(tz) * 4;
+        let core_max_cz = core_min_cz + 3;
+
+        // 1-chunk halo for cross-tile meshing plus 1 outer border chunk for Anti-X-Ray neighbor checks.
+        let grid = ChunkGrid::load_rect(
+            &self.world_dir,
+            dim,
+            &self.assets,
+            core_min_cx - 2,
+            core_max_cx + 2,
+            core_min_cz - 2,
+            core_max_cz + 2,
+        )?;
+
+        let has_core = (core_min_cz..=core_max_cz)
+            .any(|cz| (core_min_cx..=core_max_cx).any(|cx| grid.get(cx, cz).is_some()));
+        if !has_core {
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(cache_key, Vec::new());
+            return Ok(None);
+        }
+
+        let mut shells = Vec::new();
+        for cz64 in (core_min_cz - 1)..=(core_max_cz + 1) {
+            let Ok(cz) = i32::try_from(cz64) else {
+                continue;
+            };
+            for cx64 in (core_min_cx - 1)..=(core_max_cx + 1) {
+                let Ok(cx) = i32::try_from(cx64) else {
+                    continue;
+                };
+                if let Some(shell) = self.filter_chunk(&grid, dim, cx, cz) {
+                    shells.push(shell);
+                }
+            }
+        }
+
+        let payload = encode_h3db(&shells)?;
+        let compressed =
+            zstd::bulk::compress(&payload, ZSTD_LEVEL).map_err(|e| SlicerError::Zstd(e.to_string()))?;
+
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(cache_key, compressed.clone());
+
+        Ok(Some(compressed))
     }
 
     fn filter_chunk(
@@ -332,6 +403,21 @@ impl ChunkSlicer {
     }
 }
 
+fn encode_h3db(shells: &[FilteredChunkShell]) -> Result<Vec<u8>, SlicerError> {
+    let count = u16::try_from(shells.len()).map_err(|_| SlicerError::InvalidRadius)?;
+    let mut out = Vec::with_capacity(6 + shells.len() * 1024);
+    out.extend_from_slice(&H3DB_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for shell in shells {
+        let encoded = shell.encode()?;
+        let len =
+            u32::try_from(encoded.len()).map_err(|_| ProtocolError::TooLarge(encoded.len()))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&encoded);
+    }
+    Ok(out)
+}
+
 type LoadedSectionEntry = (i8, usize, Vec<(u16, bool)>);
 
 struct LoadedChunk {
@@ -400,7 +486,8 @@ impl LoadedChunk {
 struct ChunkGrid {
     min_cx: i64,
     min_cz: i64,
-    side: usize,
+    width: usize,
+    height: usize,
     chunks: Vec<Option<LoadedChunk>>,
 }
 
@@ -418,7 +505,29 @@ impl ChunkGrid {
         let max_cx = i64::from(center_cx) + border_r;
         let min_cz = i64::from(center_cz) - border_r;
         let max_cz = i64::from(center_cz) + border_r;
-        let side = usize::try_from(max_cx - min_cx + 1).map_err(|_| SlicerError::InvalidRadius)?;
+        Self::load_rect(world_dir, dim, assets, min_cx, max_cx, min_cz, max_cz)
+    }
+
+    fn load_rect(
+        world_dir: &Path,
+        dim: &DimensionId,
+        assets: &AssetRegistry,
+        min_cx: i64,
+        max_cx: i64,
+        min_cz: i64,
+        max_cz: i64,
+    ) -> Result<Self, SlicerError> {
+        let width = max_cx
+            .checked_sub(min_cx)
+            .and_then(|d| d.checked_add(1))
+            .and_then(|w| usize::try_from(w).ok())
+            .ok_or(SlicerError::InvalidRadius)?;
+        let height = max_cz
+            .checked_sub(min_cz)
+            .and_then(|d| d.checked_add(1))
+            .and_then(|h| usize::try_from(h).ok())
+            .ok_or(SlicerError::InvalidRadius)?;
+        let total = width.checked_mul(height).ok_or(SlicerError::InvalidRadius)?;
 
         let mut by_region: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
         for cz64 in min_cz..=max_cz {
@@ -434,7 +543,7 @@ impl ChunkGrid {
             }
         }
 
-        let mut chunks: Vec<Option<LoadedChunk>> = (0..side * side).map(|_| None).collect();
+        let mut chunks: Vec<Option<LoadedChunk>> = (0..total).map(|_| None).collect();
         let region_dir = dim.region_dir(world_dir);
 
         for ((rx, rz), coords) in by_region {
@@ -457,26 +566,31 @@ impl ChunkGrid {
                 }
                 let gx = usize::try_from(i64::from(cx) - min_cx).unwrap();
                 let gz = usize::try_from(i64::from(cz) - min_cz).unwrap();
-                chunks[gz * side + gx] = Some(LoadedChunk::from_chunk_data(chunk, assets));
+                chunks[gz * width + gx] = Some(LoadedChunk::from_chunk_data(chunk, assets));
             }
         }
 
         Ok(Self {
             min_cx,
             min_cz,
-            side,
+            width,
+            height,
             chunks,
         })
     }
 
     #[inline]
     fn get(&self, cx: i64, cz: i64) -> Option<&LoadedChunk> {
-        let gx = usize::try_from(cx - self.min_cx).ok()?;
-        let gz = usize::try_from(cz - self.min_cz).ok()?;
-        if gx >= self.side || gz >= self.side {
+        let gx = cx
+            .checked_sub(self.min_cx)
+            .and_then(|v| usize::try_from(v).ok())?;
+        let gz = cz
+            .checked_sub(self.min_cz)
+            .and_then(|v| usize::try_from(v).ok())?;
+        if gx >= self.width || gz >= self.height {
             return None;
         }
-        self.chunks[gz * self.side + gx].as_ref()
+        self.chunks[gz * self.width + gx].as_ref()
     }
 
     #[inline]
@@ -984,6 +1098,189 @@ mod tests {
 
         let z_exact = slicer.slice_area(&DimensionId::TheEnd, 5, -3, 2).unwrap();
         assert_eq!(z_clamped, z_exact);
+        assert_eq!(slicer.cache_len(), 2);
+    }
+
+    fn make_tile_test_chunk_nbt(
+        cx: i32,
+        cz: i32,
+        mutate: impl FnOnce(&mut [u16]),
+        block_entities: Vec<TestBlockEntity<'_>>,
+    ) -> Vec<u8> {
+        let palette = vec![
+            TestBlockEntry { name: "minecraft:stone" },
+            TestBlockEntry { name: "minecraft:grass_block" },
+            TestBlockEntry { name: "minecraft:diamond_ore" },
+            TestBlockEntry { name: "minecraft:ancient_debris" },
+            TestBlockEntry { name: "minecraft:chest" },
+            TestBlockEntry { name: "minecraft:diamond_block" },
+        ];
+        let mut indices = vec![0u16; VOXELS_PER_SECTION];
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                indices[(15 << 8) | (lz << 4) | lx] = 1;
+            }
+        }
+        mutate(&mut indices);
+        fastnbt::to_bytes(&TestChunk {
+            data_version: 4903,
+            x_pos: cx,
+            y_pos: 0,
+            z_pos: cz,
+            status: "minecraft:full",
+            sections: vec![TestSection {
+                y: 0,
+                block_states: TestBlockStates {
+                    palette,
+                    data: Some(LongArray::new(pack_non_spanning(&indices, 4))),
+                },
+                biomes: TestBiomes {
+                    palette: vec!["minecraft:plains"],
+                    data: None,
+                },
+                sky_light: ByteArray::new(vec![0x77i8; LIGHT_BYTES_PER_SECTION]),
+                block_light: ByteArray::new(vec![0x99u8 as i8; LIGHT_BYTES_PER_SECTION]),
+            }],
+            block_entities,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn slice_tile_packs_core_and_halo_respects_security_and_empty_tiles() {
+        let assets = build_test_assets();
+        let grass_id = assets.lookup_id("minecraft:grass_block");
+        let diamond_ore_id = assets.lookup_id("minecraft:diamond_ore");
+        let ancient_debris_id = assets.lookup_id("minecraft:ancient_debris");
+        let chest_id = assets.lookup_id("minecraft:chest");
+        let diamond_block_id = assets.lookup_id("minecraft:diamond_block");
+
+        let nbt_c00 = make_tile_test_chunk_nbt(
+            0,
+            0,
+            |idx| {
+                idx[(5 << 8) | (4 << 4) | 4] = 2; // diamond_ore
+                idx[(5 << 8) | (6 << 4) | 6] = 3; // ancient_debris
+                idx[(5 << 8) | (8 << 4) | 8] = 4; // chest
+                idx[(15 << 8) | (12 << 4) | 12] = 5; // HiddenZone diamond_block
+                idx[(14 << 8) | (12 << 4) | 12] = 5;
+            },
+            vec![TestBlockEntity {
+                id: "minecraft:chest",
+                x: 8,
+                y: 5,
+                z: 8,
+                secret_note: "top_secret",
+            }],
+        );
+        let nbt_c33 = make_tile_test_chunk_nbt(3, 3, |_| {}, Vec::new());
+        let nbt_cm1_0 = make_tile_test_chunk_nbt(
+            -1,
+            0,
+            |idx| {
+                idx[(5 << 8) | (4 << 4) | 4] = 2;
+            },
+            Vec::new(),
+        );
+        let nbt_c40 = make_tile_test_chunk_nbt(
+            4,
+            0,
+            |idx| {
+                idx[(5 << 8) | (5 << 4) | 15] = 2; // border ore adjacent to chunk (5, 0)
+            },
+            Vec::new(),
+        );
+        let nbt_c50 = make_tile_test_chunk_nbt(5, 0, |_| {}, Vec::new());
+
+        let dir = TempDir::new("tile");
+        let region_dir = dir.0.join("dimensions/minecraft/overworld/region");
+        std::fs::create_dir_all(&region_dir).unwrap();
+        std::fs::write(
+            region_dir.join("r.0.0.mca"),
+            build_mca(&[
+                (0, 0, nbt_c00),
+                (3, 3, nbt_c33),
+                (4, 0, nbt_c40),
+                (5, 0, nbt_c50),
+            ]),
+        )
+        .unwrap();
+        std::fs::write(
+            region_dir.join("r.-1.0.mca"),
+            build_mca(&[(31, 0, nbt_cm1_0)]),
+        )
+        .unwrap();
+
+        let hidden_zones = vec![HiddenZone {
+            dimension: DimensionId::Overworld,
+            min_x: 12,
+            max_x: 12,
+            min_z: 12,
+            max_z: 12,
+        }];
+        let slicer = ChunkSlicer::new(&dir.0, assets, hidden_zones, 4);
+
+        let compressed = slicer
+            .slice_tile(&DimensionId::Overworld, 0, 0)
+            .unwrap()
+            .expect("tile (0, 0) should produce H3DB payload");
+        assert_eq!(slicer.cache_len(), 1);
+        let cached = slicer
+            .slice_tile(&DimensionId::Overworld, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, compressed);
+        assert_eq!(slicer.cache_len(), 1);
+
+        let raw = zstd::bulk::decompress(&compressed, 8 * 1024 * 1024).unwrap();
+        let shells = decode_h3db(&raw);
+        let coords: Vec<(i32, i32)> = shells.iter().map(|s| (s.cx, s.cz)).collect();
+        assert_eq!(shells.len(), 4);
+        assert!(coords.contains(&(0, 0)));
+        assert!(coords.contains(&(3, 3)));
+        assert!(coords.contains(&(-1, 0)));
+        assert!(coords.contains(&(4, 0)));
+        assert!(!coords.contains(&(5, 0)));
+
+        for shell in &shells {
+            for sec in &shell.sections {
+                assert!(!sec.palette.contains(&diamond_ore_id));
+                assert!(!sec.palette.contains(&ancient_debris_id));
+                assert!(!sec.palette.contains(&chest_id));
+                assert!(!sec.palette.contains(&diamond_block_id));
+            }
+        }
+
+        let s00 = shells.iter().find(|s| s.cx == 0 && s.cz == 0).unwrap();
+        assert_eq!(shell_voxel_at(s00, 0, 4, 5, 4), HIDDEN_SOLID_MODEL_ID);
+        assert_eq!(shell_voxel_at(s00, 0, 6, 5, 6), HIDDEN_SOLID_MODEL_ID);
+        assert_eq!(shell_voxel_at(s00, 0, 8, 5, 8), HIDDEN_SOLID_MODEL_ID);
+        assert_eq!(shell_voxel_at(s00, 0, 12, 15, 12), AIR_MODEL_ID);
+        assert_eq!(shell_voxel_at(s00, 0, 12, 14, 12), AIR_MODEL_ID);
+        assert_eq!(shell_voxel_at(s00, 0, 1, 15, 1), grass_id);
+
+        let s_m1_0 = shells.iter().find(|s| s.cx == -1 && s.cz == 0).unwrap();
+        assert_eq!(shell_voxel_at(s_m1_0, 0, 4, 5, 4), HIDDEN_SOLID_MODEL_ID);
+        assert_eq!(shell_voxel_at(s_m1_0, 0, 1, 15, 1), grass_id);
+
+        let s40 = shells.iter().find(|s| s.cx == 4 && s.cz == 0).unwrap();
+        assert_eq!(shell_voxel_at(s40, 0, 15, 5, 5), HIDDEN_SOLID_MODEL_ID);
+        assert_eq!(shell_voxel_at(s40, 0, 1, 15, 1), grass_id);
+
+        // Tile (0, 1) has (3, 3) in its halo but zero core chunks -> None + cached empty sentinel.
+        assert!(
+            slicer
+                .slice_tile(&DimensionId::Overworld, 0, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(slicer.cache_len(), 2);
+        assert!(
+            slicer
+                .slice_tile(&DimensionId::Overworld, 0, 1)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(slicer.cache_len(), 2);
     }
 }

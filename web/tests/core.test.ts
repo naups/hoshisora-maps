@@ -7,7 +7,7 @@ import {
   computeLighting,
   computePassRanges,
   convertControlModeAnchor,
-  planLodRingRequests,
+  planQuadtreeView,
   selectCompatibleGlsl,
   selectCompatibleWgsl,
 } from '../src/bridge3d';
@@ -180,6 +180,13 @@ describe('2D pixel snapping and saved view persistence', () => {
 
     const newFrag = 'uniform vec4 u_fogColor; void main(){}';
     expect(selectCompatibleGlsl(preLodVert, newFrag)).toEqual({ vert: preLodVert, frag: newFrag });
+
+    const fallbackWgsl = selectCompatibleWgsl(undefined);
+    expect(fallbackWgsl).toContain('mix(0.88, 1.0, lod_light)');
+    expect(fallbackWgsl).toContain('clamp(i.local_uv.y, 0.05, 1.0)');
+    const fallbackGlsl = selectCompatibleGlsl(undefined, undefined);
+    expect(fallbackGlsl.frag).toContain('mix(0.88, 1.0, lod_light)');
+    expect(fallbackGlsl.frag).toContain('clamp(v_local_uv.y, 0.05, 1.0)');
   });
 });
 
@@ -236,6 +243,8 @@ describe('3D lighting, settings, and camera mode helpers', () => {
 
   test('validates and clamps persisted 3D settings including lodPreset', () => {
     expect(clamp3dSettingRadius(6, 4)).toBe(4);
+    expect(clamp3dSettingRadius(6, 8)).toBe(6);
+    expect(clamp3dSettingRadius(10, 8)).toBe(8);
     expect(clamp3dSettingRadius(0, 4)).toBe(1);
     expect(clamp3dSettingRadius(Number.NaN, 4)).toBe(2);
 
@@ -245,7 +254,7 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(clampLodPreset('near', 0)).toBe('off');
     expect(clampLodPreset('off', 3)).toBe('off');
 
-    expect(parse3dSettings(null, 4)).toEqual({
+    expect(parse3dSettings(null, 8)).toEqual({
       radius: 2,
       controlMode: 'orbit',
       fullbright: 'auto',
@@ -259,10 +268,10 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     });
     expect(
       parse3dSettings(
-        JSON.stringify({ radius: 4, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' }),
-        4,
+        JSON.stringify({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' }),
+        8,
       ),
-    ).toEqual({ radius: 4, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' });
+    ).toEqual({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' });
     expect(
       parse3dSettings(JSON.stringify({ lodPreset: 'off' }), 2),
     ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'off' });
@@ -280,59 +289,96 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     });
   });
 
-  test('plans concentric Voxy LOD rings and fog horizon cleanly', () => {
-    expect(planLodRingRequests(0, 0, 2, 'off', 3)).toEqual([]);
-    expect(planLodRingRequests(0, 0, 2, 'med', 0)).toEqual([]);
+  test('plans aligned Voxy quadtree views (even/odd snapping, r=8, L1/L2/L3 alignment) and fog horizon', () => {
+    const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
+    expect(offPlan.l0).toHaveLength(4);
+    expect(offPlan.l1).toEqual([]);
+    expect(offPlan.l2).toEqual([]);
+    expect(offPlan.l3).toEqual([]);
+    expect(offPlan.bounds.l1).toBeNull();
+
+    const noLodPlan = planQuadtreeView(0, 0, 2, 'med', 0);
+    expect(noLodPlan.l1).toEqual([]);
+    expect(noLodPlan.l2).toEqual([]);
+    expect(noLodPlan.l3).toEqual([]);
+
     expect(computeFogRange('off', 3)).toEqual([0, 0]);
     expect(computeFogRange('med', 0)).toEqual([0, 0]);
+    expect(computeFogRange('near', 3, 2)).toEqual([256 * 0.58, 256 * 0.98]);
+    expect(computeFogRange('med', 3, 2)).toEqual([512 * 0.58, 512 * 0.98]);
+    expect(computeFogRange('far', 3, 2)).toEqual([896 * 0.58, 896 * 0.98]);
+    expect(computeFogRange('near', 3, 12)).toEqual([320 * 0.58, 320 * 0.98]);
+    expect(computeFogRange('far', 1, 8)).toEqual([256 * 0.58, 256 * 0.98]);
 
-    const near = planLodRingRequests(0, 0, 2, 'near', 3);
-    expect(near.every((r) => r.level === 1)).toBe(true);
-    // L1 covers [-12..12] chunks = [-192..208) blocks => 64-block sections sx,sz in [-3..3] (7x7 = 49)
-    expect(near).toHaveLength(49);
-    expect(near[0]).toMatchObject({
-      level: 1,
-      clipMinX: -32,
-      clipMaxX: 48,
-      clipMinZ: -32,
-      clipMaxZ: 48,
-    });
-    expect(computeFogRange('near', 3)).toEqual([192 * 0.58, 192 * 0.98]);
+    // r=8 at origin: L0 is [-2..2] (25 tiles), L1 is [-4..5] (100 - 25 = 75),
+    // L2 is [-4..5] skipping [-2..2] (75), L3 is [-4..3] skipping [-2..2] (64 - 25 = 39)
+    const farR8 = planQuadtreeView(0, 0, 8, 'far', 3);
+    expect(farR8.bounds.l0).toEqual({ minX: -2, maxX: 2, minZ: -2, maxZ: 2 });
+    expect(farR8.bounds.l1).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
+    expect(farR8.bounds.l2).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
+    expect(farR8.bounds.l3).toEqual({ minX: -4, maxX: 3, minZ: -4, maxZ: 3 });
+    expect(farR8.l0).toHaveLength(25);
+    expect(farR8.l0[0]).toEqual({ key: 'l0:0:0', tx: 0, tz: 0 });
+    expect(farR8.l1).toHaveLength(75);
+    expect(farR8.l2).toHaveLength(75);
+    expect(farR8.l3).toHaveLength(39);
 
-    const med = planLodRingRequests(0, 0, 2, 'med', 3);
-    const medL1 = med.filter((r) => r.level === 1);
-    const medL2 = med.filter((r) => r.level === 2);
-    expect(medL1).toHaveLength(49);
-    // L1 grid [-192, 256) encloses L2 sx,sz in [-1..1] (9 of 49 sections skipped => 40 remaining)
-    expect(medL2).toHaveLength(40);
-    expect(med[0]!.level).toBe(1);
-    expect(med[medL1.length]!.level).toBe(2);
-    expect(medL2[0]).toMatchObject({
-      clipMinX: -192,
-      clipMaxX: 256,
-      clipMinZ: -192,
-      clipMaxZ: 256,
-    });
-    expect(computeFogRange('med', 3)).toEqual([384 * 0.58, 384 * 0.98]);
-
-    const far = planLodRingRequests(-5, 9, 3, 'far', 3);
-    const levels = new Set(far.map((r) => r.level));
-    expect(levels).toEqual(new Set([1, 2, 3]));
-    for (const r of far) {
-      const secSize = 32 * (1 << r.level);
-      const insideClip =
-        r.sx * secSize >= r.clipMinX &&
-        (r.sx + 1) * secSize <= r.clipMaxX &&
-        r.sz * secSize >= r.clipMinZ &&
-        (r.sz + 1) * secSize <= r.clipMaxZ;
-      expect(insideClip).toBe(false);
+    // Asymmetric negative/positive coordinates preserve even-min / odd-max snapping and exact 2x2 partition
+    const asym = planQuadtreeView(-5, 9, 8, 'far', 3);
+    for (const b of [asym.bounds.l1!, asym.bounds.l2!]) {
+      expect(b.minX & 1).toBe(0);
+      expect(b.maxX & 1).toBe(1);
+      expect(b.minZ & 1).toBe(0);
+      expect(b.maxZ & 1).toBe(1);
     }
-    expect(computeFogRange('far', 3)).toEqual([768 * 0.58, 768 * 0.98]);
+
+    // Verify exact tile partition across L0 + L1 + L2 + L3 inside L3 bounds (zero gaps, zero overlap)
+    const b3 = asym.bounds.l3!;
+    const cellHits = new Map<string, number>();
+    const markCell = (tx: number, tz: number) => {
+      const k = `${tx},${tz}`;
+      cellHits.set(k, (cellHits.get(k) ?? 0) + 1);
+    };
+    for (const t of asym.l0) markCell(t.tx, t.tz);
+    for (const s of asym.l1) markCell(s.sx, s.sz);
+    for (const s of asym.l2) {
+      for (let dx = 0; dx < 2; dx++) {
+        for (let dz = 0; dz < 2; dz++) markCell(s.sx * 2 + dx, s.sz * 2 + dz);
+      }
+    }
+    for (const s of asym.l3) {
+      for (let dx = 0; dx < 4; dx++) {
+        for (let dz = 0; dz < 4; dz++) markCell(s.sx * 4 + dx, s.sz * 4 + dz);
+      }
+    }
+    for (let tx = b3.minX * 4; tx <= b3.maxX * 4 + 3; tx++) {
+      for (let tz = b3.minZ * 4; tz <= b3.maxZ * 4 + 3; tz++) {
+        expect(cellHits.get(`${tx},${tz}`)).toBe(1);
+      }
+    }
+
+    // Verify closest-first sorting within each level
+    const camX = (-5 + 0.5) * 16;
+    const camZ = (9 + 0.5) * 16;
+    for (const [list, step] of [
+      [asym.l0.map((t) => ({ x: t.tx, z: t.tz })), 64],
+      [asym.l1.map((s) => ({ x: s.sx, z: s.sz })), 64],
+      [asym.l2.map((s) => ({ x: s.sx, z: s.sz })), 128],
+      [asym.l3.map((s) => ({ x: s.sx, z: s.sz })), 256],
+    ] as const) {
+      let prevDist2 = -1;
+      for (const p of list) {
+        const d2 = ((p.x + 0.5) * step - camX) ** 2 + ((p.z + 0.5) * step - camZ) ** 2;
+        expect(d2).toBeGreaterThanOrEqual(prevDist2);
+        prevDist2 = d2;
+      }
+    }
 
     // Clamping to maxLodLevel < preset
-    const clamped = planLodRingRequests(0, 0, 2, 'far', 1);
-    expect(clamped.every((r) => r.level === 1)).toBe(true);
-    expect(computeFogRange('far', 1)).toEqual([192 * 0.58, 192 * 0.98]);
+    const clamped = planQuadtreeView(0, 0, 2, 'far', 1);
+    expect(clamped.l1.length).toBeGreaterThan(0);
+    expect(clamped.l2).toEqual([]);
+    expect(clamped.l3).toEqual([]);
   });
 
   test('computes view vectors and preserves camera position across orbit/spectate transitions', () => {

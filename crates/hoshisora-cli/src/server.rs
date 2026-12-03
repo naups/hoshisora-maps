@@ -254,6 +254,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(get_tile),
         )
         .route("/api/v1/chunk3d/{dim}/{cx}/{cz}", get(get_chunk3d))
+        .route("/api/v1/chunk3d-tile/{dim}/{tx}/{tz}", get(get_chunk3d_tile))
         .route("/api/v1/lod3d/{dim}/{level}/{sx}/{sz}", get(get_lod3d))
         .route("/api/v1/assets/atlas.webp", get(get_atlas_webp))
         .route("/api/v1/assets/models.bin", get(get_models_bin))
@@ -405,6 +406,28 @@ struct Chunk3dQuery {
     r: Option<u8>,
 }
 
+fn rate_limit_response() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "1")],
+        "rate limit exceeded",
+    )
+        .into_response()
+}
+
+fn zstd_binary_response(bytes: Vec<u8>, cache_control: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (HeaderName::from_static("x-content-encoding"), "zstd"),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 async fn get_chunk3d(
     State(state): State<Arc<AppState>>,
     Path((dim_raw, cx, cz)): Path<(String, i32, i32)>,
@@ -423,12 +446,7 @@ async fn get_chunk3d(
         &state.config.server.trusted_proxies,
     );
     if !state.check_chunk3d_rate_limit(client_ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "1")],
-            "rate limit exceeded",
-        )
-            .into_response();
+        return rate_limit_response();
     }
 
     let radius = query
@@ -438,22 +456,49 @@ async fn get_chunk3d(
     let slicer = Arc::clone(&state.slicer);
     let res = tokio::task::spawn_blocking(move || slicer.slice_area(&dim, cx, cz, radius)).await;
     match res {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (HeaderName::from_static("x-content-encoding"), "zstd"),
-                (header::CACHE_CONTROL, "public, max-age=60"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(Ok(bytes)) => zstd_binary_response(bytes, "public, max-age=60"),
         Ok(Err(e)) => {
             tracing::warn!("chunk3d slice error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         Err(e) => {
             tracing::warn!("chunk3d task join error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn get_chunk3d_tile(
+    State(state): State<Arc<AppState>>,
+    Path((dim_raw, tx, tz)): Path<(String, i32, i32)>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let dim = DimensionId::from_str_loose(&dim_raw);
+    if !state.config.minecraft.dimensions.contains(&dim) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let client_ip = extract_client_ip(
+        connect_info,
+        &headers,
+        &state.config.server.trusted_proxies,
+    );
+    if !state.check_lod3d_rate_limit(client_ip) {
+        return rate_limit_response();
+    }
+
+    let slicer = Arc::clone(&state.slicer);
+    let res = tokio::task::spawn_blocking(move || slicer.slice_tile(&dim, tx, tz)).await;
+    match res {
+        Ok(Ok(Some(bytes))) => zstd_binary_response(bytes, "public, max-age=120"),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("chunk3d-tile slice error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            tracing::warn!("chunk3d-tile task join error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -483,28 +528,14 @@ async fn get_lod3d(
         &state.config.server.trusted_proxies,
     );
     if !state.check_lod3d_rate_limit(client_ip) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "1")],
-            "rate limit exceeded",
-        )
-            .into_response();
+        return rate_limit_response();
     }
 
     let lod_builder = Arc::clone(&state.lod_builder);
     let res =
         tokio::task::spawn_blocking(move || lod_builder.get_section(&dim, level, sx, sz)).await;
     match res {
-        Ok(Ok(Some(bytes))) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (HeaderName::from_static("x-content-encoding"), "zstd"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(Ok(Some(bytes))) => zstd_binary_response(bytes, "public, max-age=300"),
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) => {
             tracing::warn!("lod3d build error: {e}");

@@ -48,24 +48,41 @@ fn tiled_atlas_uv(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec2<f32> {
 
 fn sample_tex(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec4<f32> {
     if (tile_rect.z <= 0.0) {
-        return vec4<f32>(1.0, 1.0, 1.0, clamp(local_uv.x, 0.0, 1.0));
+        let lod_alpha = clamp(local_uv.x, 0.0, 1.0);
+        return vec4<f32>(1.0, 1.0, 1.0, lod_alpha);
     }
     return textureSampleLevel(atlas, samp, tiled_atlas_uv(local_uv, tile_rect), 0.0);
 }
 
-fn shade_color(tex: vec4<f32>, tint: vec3<f32>, world_pos: vec3<f32>) -> vec4<f32> {
+fn shade_color(
+    tex: vec4<f32>,
+    tint: vec3<f32>,
+    world_pos: vec3<f32>,
+    local_uv: vec2<f32>,
+    tile_rect: vec4<f32>,
+) -> vec4<f32> {
     let fullbright = u.sun.z > 0.5;
     let ambient = select(u.sun.w, max(u.sun.w, 1.0), fullbright);
     let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
     let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
-    var lit_tint = tint;
-    if (fullbright) {
-        let peak = max(tint.r, max(tint.g, tint.b));
-        let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
-        let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
-        lit_tint = min(tint * boost, vec3<f32>(1.0));
+    var rgb: vec3<f32>;
+    if (tile_rect.z <= 0.0) {
+        let lod_light = select(clamp(local_uv.y, 0.05, 1.0), 1.0, local_uv.y <= 0.0);
+        if (fullbright) {
+            rgb = tint * mix(0.88, 1.0, lod_light);
+        } else {
+            rgb = tint * lod_light * ambient * moon_tint;
+        }
+    } else {
+        var lit_tint = tint;
+        if (fullbright) {
+            let peak = max(tint.r, max(tint.g, tint.b));
+            let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+            let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+            lit_tint = min(tint * boost, vec3<f32>(1.0));
+        }
+        rgb = tex.rgb * lit_tint * ambient * moon_tint;
     }
-    var rgb = tex.rgb * lit_tint * ambient * moon_tint;
     if (u.camPos.w > u.fogColor.w) {
         let dist = distance(world_pos, u.camPos.xyz);
         let fog_t = clamp((dist - u.fogColor.w) / max(u.camPos.w - u.fogColor.w, 1.0), 0.0, 1.0);
@@ -80,7 +97,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (tex.a < 0.1) {
         discard;
     }
-    return shade_color(tex, in.tint, in.world_pos);
+    return shade_color(tex, in.tint, in.world_pos, in.local_uv, in.tile_rect);
 }
 
 @fragment
@@ -89,7 +106,7 @@ fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
     if (tex.a < 0.01) {
         discard;
     }
-    return shade_color(tex, in.tint, in.world_pos);
+    return shade_color(tex, in.tint, in.world_pos, in.local_uv, in.tile_rect);
 }
 "#;
 
@@ -138,9 +155,11 @@ vec2 tiled_atlas_uv() {
     return clamp(tiled, uv_min, uv_max);
 }
 void main() {
+    bool is_lod = v_tile_rect.z <= 0.0;
     vec4 tex;
-    if (v_tile_rect.z <= 0.0) {
-        tex = vec4(1.0, 1.0, 1.0, clamp(v_local_uv.x, 0.0, 1.0));
+    if (is_lod) {
+        float lod_alpha = clamp(v_local_uv.x, 0.0, 1.0);
+        tex = vec4(1.0, 1.0, 1.0, lod_alpha);
     } else {
         tex = texture(u_atlas, tiled_atlas_uv());
     }
@@ -152,14 +171,24 @@ void main() {
     float ambient = fullbright ? max(u_sun.w, 1.0) : u_sun.w;
     float day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
     vec3 moon_tint = mix(vec3(0.78, 0.85, 1.08), vec3(1.0), day_factor);
-    vec3 lit_tint = v_tint;
-    if (fullbright) {
-        float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
-        float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
-        float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
-        lit_tint = min(v_tint * boost, vec3(1.0));
+    vec3 rgb;
+    if (is_lod) {
+        float lod_light = v_local_uv.y <= 0.0 ? 1.0 : clamp(v_local_uv.y, 0.05, 1.0);
+        if (fullbright) {
+            rgb = v_tint * mix(0.88, 1.0, lod_light);
+        } else {
+            rgb = v_tint * lod_light * ambient * moon_tint;
+        }
+    } else {
+        vec3 lit_tint = v_tint;
+        if (fullbright) {
+            float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
+            float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+            float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+            lit_tint = min(v_tint * boost, vec3(1.0));
+        }
+        rgb = tex.rgb * lit_tint * ambient * moon_tint;
     }
-    vec3 rgb = tex.rgb * lit_tint * ambient * moon_tint;
     if (u_camPos.w > u_fogColor.w) {
         float dist = distance(v_world_pos, u_camPos.xyz);
         float fog_t = clamp((dist - u_fogColor.w) / max(u_camPos.w - u_fogColor.w, 1.0), 0.0, 1.0);

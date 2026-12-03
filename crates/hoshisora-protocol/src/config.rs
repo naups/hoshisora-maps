@@ -162,7 +162,7 @@ fn default_chunk3d_cache_mb() -> usize {
     64
 }
 fn default_max_3d_radius() -> u8 {
-    4
+    8
 }
 fn default_enable_3d_lod() -> bool {
     true
@@ -202,5 +202,7 @@ lod_cache_mb = 512
         assert!(!cfg.render.enable_3d_lod);
         assert_eq!(cfg.render.max_3d_lod_level, 4);
         assert_eq!(cfg.render.lod_cache_mb, 512);
+        assert_eq!(cfg.render.max_3d_chunk_radius, 8);
+        assert_eq!(RenderConfig::default().max_3d_chunk_radius, 8);
     }
 }

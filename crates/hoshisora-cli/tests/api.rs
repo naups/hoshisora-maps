@@ -1,10 +1,11 @@
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use chunk_slicer::H3DB_MAGIC;
 use hoshisora_cli::live_ingest::LiveStateInner;
 use hoshisora_cli::server::{AppState, build_router};
 use hoshisora_protocol::{
-    AppConfig, CompanionFrame, DimensionId, LodSection, MapMetaResponse, PublicMarker, SpawnPos,
-    WorldBorderInfo,
+    AppConfig, CompanionFrame, DimensionId, FilteredChunkShell, LodSection, MapMetaResponse,
+    PublicMarker, SpawnPos, WorldBorderInfo,
 };
 use image::{Rgba, RgbaImage};
 use polymer_assets::AssetRegistry;
@@ -728,4 +729,161 @@ async fn lod3d_endpoint_and_favicon_mime() {
     let body = to_bytes(res_meta.into_body(), 1024 * 1024).await.unwrap();
     let meta: MapMetaResponse = serde_json::from_slice(&body).unwrap();
     assert!(!meta.enable_3d_lod);
+}
+
+fn build_minimal_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn push_int(out: &mut Vec<u8>, name: &str, val: i32) {
+        out.push(3);
+        push_str(out, name);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+
+    let mut out = Vec::with_capacity(160);
+    out.push(10); // TAG_Compound (root)
+    push_str(&mut out, "");
+    push_int(&mut out, "DataVersion", 4903);
+    push_int(&mut out, "xPos", cx);
+    push_int(&mut out, "zPos", cz);
+
+    out.push(8); // TAG_String
+    push_str(&mut out, "Status");
+    push_str(&mut out, "minecraft:full");
+
+    out.push(9); // TAG_List
+    push_str(&mut out, "sections");
+    out.push(10); // TAG_Compound elements
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.push(1); // TAG_Byte
+    push_str(&mut out, "Y");
+    out.push(0);
+    out.push(10); // TAG_Compound
+    push_str(&mut out, "block_states");
+    out.push(9); // TAG_List
+    push_str(&mut out, "palette");
+    out.push(10); // TAG_Compound elements
+    out.extend_from_slice(&1i32.to_be_bytes());
+    out.push(8); // TAG_String
+    push_str(&mut out, "Name");
+    push_str(&mut out, "minecraft:stone");
+    out.push(0); // end palette entry
+    out.push(0); // end block_states
+    out.push(0); // end section
+    out.push(0); // end root
+    out
+}
+
+fn build_uncompressed_mca(chunks: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
+    let mut buf = vec![0u8; 8192];
+    for (lx, lz, nbt) in chunks {
+        let idx = usize::from(*lx) + usize::from(*lz) * 32;
+        let sector_offset = (buf.len() / 4096) as u32;
+        let length = (1 + nbt.len()) as u32;
+        let sector_count = (4 + 1 + nbt.len()).div_ceil(4096) as u8;
+
+        buf.extend_from_slice(&length.to_be_bytes());
+        buf.push(3); // uncompressed
+        buf.extend_from_slice(nbt);
+        let rem = buf.len() % 4096;
+        if rem != 0 {
+            buf.resize(buf.len() + (4096 - rem), 0);
+        }
+
+        let loc = (sector_offset << 8) | u32::from(sector_count);
+        buf[idx * 4..idx * 4 + 4].copy_from_slice(&loc.to_be_bytes());
+    }
+    buf
+}
+
+fn decode_h3db(buf: &[u8]) -> Vec<FilteredChunkShell> {
+    assert!(buf.len() >= 6);
+    assert_eq!(&buf[0..4], &H3DB_MAGIC);
+    let count = u16::from_le_bytes(buf[4..6].try_into().unwrap()) as usize;
+    let mut pos = 6usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        out.push(FilteredChunkShell::decode(&buf[pos..pos + len]).unwrap());
+        pos += len;
+    }
+    assert_eq!(pos, buf.len());
+    out
+}
+
+#[tokio::test]
+async fn chunk3d_tile_endpoint_returns_h3db_and_204_when_empty() {
+    let tmp = TempDir::new("chunk3d_tile");
+    let cfg = setup_test_config(&tmp.0, "/");
+    let region_dir = cfg
+        .minecraft
+        .world_dir
+        .join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&region_dir).unwrap();
+    std::fs::write(
+        region_dir.join("r.0.0.mca"),
+        build_uncompressed_mca(&[(0, 0, build_minimal_chunk_nbt(0, 0))]),
+    )
+    .unwrap();
+
+    let assets = Arc::new(AssetRegistry::build(None, None, None).unwrap());
+    let live = LiveStateInner::new_shared();
+    let app = build_router(Arc::new(AppState::new(cfg, assets, live)));
+
+    let res_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d-tile/overworld/0/0")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), StatusCode::OK);
+    assert_eq!(
+        res_ok.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(res_ok.headers()["x-content-encoding"], "zstd");
+    assert_eq!(
+        res_ok.headers()[header::CACHE_CONTROL],
+        "public, max-age=120"
+    );
+    assert!(!res_ok.headers().contains_key(header::CONTENT_ENCODING));
+
+    let compressed = to_bytes(res_ok.into_body(), 1024 * 1024).await.unwrap();
+    let raw = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
+    let shells = decode_h3db(&raw);
+    assert_eq!(shells.len(), 1);
+    assert_eq!(shells[0].cx, 0);
+    assert_eq!(shells[0].cz, 0);
+    assert!(!shells[0].sections.is_empty());
+
+    let res_absent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d-tile/overworld/50/50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_absent.status(), StatusCode::NO_CONTENT);
+
+    let res_bad_dim = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d-tile/unknown_dim/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_dim.status(), StatusCode::NOT_FOUND);
 }

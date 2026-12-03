@@ -54,21 +54,31 @@ fn sample_tile(i: VsOut) -> vec4<f32> {
   return textureSampleLevel(atlas, samp, tiled_atlas_uv(i.local_uv, i.tile_rect), 0.0);
 }
 
-fn shade_color(tex: vec4<f32>, tint: vec3<f32>, world_pos: vec3<f32>, alpha: f32) -> vec4<f32> {
+fn shade_color(tex: vec4<f32>, i: VsOut, alpha: f32) -> vec4<f32> {
   let fullbright = u.sun.z > 0.5;
   let ambient = select(u.sun.w, max(u.sun.w, 1.0), fullbright);
   let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
   let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
-  var lit_tint = tint;
-  if (fullbright) {
-    let peak = max(tint.r, max(tint.g, tint.b));
-    let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
-    let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
-    lit_tint = min(tint * boost, vec3<f32>(1.0));
+  var rgb: vec3<f32>;
+  if (i.tile_rect.z <= 0.0) {
+    let lod_light = select(clamp(i.local_uv.y, 0.05, 1.0), 1.0, i.local_uv.y <= 0.0);
+    rgb = select(
+      i.tint * lod_light * ambient * moon_tint,
+      i.tint * mix(0.88, 1.0, lod_light),
+      fullbright,
+    );
+  } else {
+    var lit_tint = i.tint;
+    if (fullbright) {
+      let peak = max(i.tint.r, max(i.tint.g, i.tint.b));
+      let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+      let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+      lit_tint = min(i.tint * boost, vec3<f32>(1.0));
+    }
+    rgb = tex.rgb * lit_tint * ambient * moon_tint;
   }
-  var rgb = tex.rgb * lit_tint * ambient * moon_tint;
   if (u.camPos.w > u.fogColor.w) {
-    let dist = distance(world_pos, u.camPos.xyz);
+    let dist = distance(i.world_pos, u.camPos.xyz);
     let fog_t = clamp((dist - u.fogColor.w) / max(u.camPos.w - u.fogColor.w, 1.0), 0.0, 1.0);
     rgb = mix(rgb, u.fogColor.rgb, fog_t * fog_t);
   }
@@ -78,19 +88,19 @@ fn shade_color(tex: vec4<f32>, tint: vec3<f32>, world_pos: vec3<f32>, alpha: f32
 @fragment fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.1) { discard; }
-  return shade_color(tex, i.tint, i.world_pos, tex.a);
+  return shade_color(tex, i, tex.a);
 }
 
 @fragment fn fs_cutout(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.5) { discard; }
-  return shade_color(tex, i.tint, i.world_pos, 1.0);
+  return shade_color(tex, i, 1.0);
 }
 
 @fragment fn fs_translucent(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.01) { discard; }
-  return shade_color(tex, i.tint, i.world_pos, tex.a);
+  return shade_color(tex, i, tex.a);
 }
 `;
 
@@ -137,7 +147,8 @@ vec2 tiled_atlas_uv() {
   return clamp(tiled, uv_min, uv_max);
 }
 void main() {
-  vec4 tex = v_tile_rect.z <= 0.0
+  bool is_lod = v_tile_rect.z <= 0.0;
+  vec4 tex = is_lod
     ? vec4(1.0, 1.0, 1.0, clamp(v_local_uv.x, 0.0, 1.0))
     : texture(u_atlas, tiled_atlas_uv());
   float cutoff = (u_pass == 2 || u_translucent > 0.5) ? 0.01 : (u_pass == 1 ? 0.5 : 0.1);
@@ -146,14 +157,22 @@ void main() {
   float ambient = fullbright ? max(u_sun.w, 1.0) : u_sun.w;
   float day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
   vec3 moon_tint = mix(vec3(0.78, 0.85, 1.08), vec3(1.0), day_factor);
-  vec3 lit_tint = v_tint;
-  if (fullbright) {
-    float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
-    float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
-    float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
-    lit_tint = min(v_tint * boost, vec3(1.0));
+  vec3 rgb;
+  if (is_lod) {
+    float lod_light = v_local_uv.y <= 0.0 ? 1.0 : clamp(v_local_uv.y, 0.05, 1.0);
+    rgb = fullbright
+      ? v_tint * mix(0.88, 1.0, lod_light)
+      : v_tint * lod_light * ambient * moon_tint;
+  } else {
+    vec3 lit_tint = v_tint;
+    if (fullbright) {
+      float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
+      float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+      float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+      lit_tint = min(v_tint * boost, vec3(1.0));
+    }
+    rgb = tex.rgb * lit_tint * ambient * moon_tint;
   }
-  vec3 rgb = tex.rgb * lit_tint * ambient * moon_tint;
   if (u_camPos.w > u_fogColor.w) {
     float dist = distance(v_world_pos, u_camPos.xyz);
     float fog_t = clamp((dist - u_fogColor.w) / max(u_camPos.w - u_fogColor.w, 1.0), 0.0, 1.0);
@@ -164,8 +183,12 @@ void main() {
 
 const FLOATS_PER_VERTEX = 12;
 const MSAA_SAMPLE_COUNT = 4;
+const MAX_ORBIT_DIST = 480;
+const MAX_IN_FLIGHT_L0 = 4;
 const MAX_IN_FLIGHT_LOD = 6;
-const LOD_RING_RADII_CHUNKS = [12, 24, 48] as const;
+const L0_THROTTLE_MS = 60;
+const LOD_MIN_CHUNKS = [16, 32, 56] as const;
+const LOD_RADIUS_PAD = [8, 20, 44] as const;
 
 interface GpuMesh {
   indexCount: number;
@@ -308,94 +331,182 @@ export function selectCompatibleGlsl(
     : { vert: FALLBACK_GLSL_VERT, frag: FALLBACK_GLSL_FRAG };
 }
 
-export interface LodRingRequest {
+export interface TileCoord {
   key: string;
-  level: number;
-  sx: number;
-  sz: number;
-  clipMinX: number;
-  clipMaxX: number;
-  clipMinZ: number;
-  clipMaxZ: number;
+  tx: number;
+  tz: number;
 }
 
-export function computeFogRange(lodPreset: LodPreset, maxLodLevel: number): [number, number] {
+export interface LodSectionCoord {
+  key: string;
+  level: 1 | 2 | 3;
+  sx: number;
+  sz: number;
+}
+
+export interface SectionBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface QuadtreePlan {
+  l0: TileCoord[];
+  l1: LodSectionCoord[];
+  l2: LodSectionCoord[];
+  l3: LodSectionCoord[];
+  bounds: {
+    l0: SectionBounds;
+    l1: SectionBounds | null;
+    l2: SectionBounds | null;
+    l3: SectionBounds | null;
+  };
+}
+
+function lodHorizonChunks(level: 1 | 2 | 3, r0: number): number {
+  return Math.max(LOD_MIN_CHUNKS[level - 1]!, r0 + LOD_RADIUS_PAD[level - 1]!);
+}
+
+export function computeFogRange(
+  lodPreset: LodPreset,
+  maxLodLevel: number,
+  l0Radius = 2,
+): [number, number] {
   const maxL = Number.isFinite(maxLodLevel) ? Math.max(0, Math.trunc(maxLodLevel)) : 0;
   const clamped = clampLodPreset(lodPreset, maxL);
   if (clamped === 'off') return [0, 0];
-  const level = clamped === 'near' ? 1 : clamped === 'med' ? 2 : 3;
-  const horizonBlocks = LOD_RING_RADII_CHUNKS[level - 1]! * 16;
+  const level: 1 | 2 | 3 = clamped === 'near' ? 1 : clamped === 'med' ? 2 : 3;
+  const r0 = Number.isFinite(l0Radius) ? Math.max(0, Math.trunc(l0Radius)) : 2;
+  const horizonBlocks = lodHorizonChunks(level, r0) * 16;
   return [horizonBlocks * 0.58, horizonBlocks * 0.98];
 }
 
-export function planLodRingRequests(
+function collectSortedGrid<T>(
+  bounds: SectionBounds,
+  exclude: SectionBounds | null,
+  stepBlocks: number,
+  camX: number,
+  camZ: number,
+  make: (sx: number, sz: number) => T,
+): T[] {
+  const items: Array<{ item: T; dist2: number }> = [];
+  for (let sx = bounds.minX; sx <= bounds.maxX; sx++) {
+    for (let sz = bounds.minZ; sz <= bounds.maxZ; sz++) {
+      if (exclude && sx >= exclude.minX && sx <= exclude.maxX && sz >= exclude.minZ && sz <= exclude.maxZ) {
+        continue;
+      }
+      const dx = (sx + 0.5) * stepBlocks - camX;
+      const dz = (sz + 0.5) * stepBlocks - camZ;
+      items.push({ item: make(sx, sz), dist2: dx * dx + dz * dz });
+    }
+  }
+  items.sort((a, b) => a.dist2 - b.dist2);
+  return items.map((e) => e.item);
+}
+
+export function planQuadtreeView(
   cx: number,
   cz: number,
   l0Radius: number,
   lodPreset: LodPreset,
   maxLodLevel: number,
-): LodRingRequest[] {
+): QuadtreePlan {
+  const baseCx = Math.trunc(cx);
+  const baseCz = Math.trunc(cz);
+  const r0 = Number.isFinite(l0Radius) ? Math.max(0, Math.trunc(l0Radius)) : 2;
   const maxL = Number.isFinite(maxLodLevel) ? Math.max(0, Math.trunc(maxLodLevel)) : 0;
   const clamped = clampLodPreset(lodPreset, maxL);
-  if (clamped === 'off') return [];
-  const targetLevel = clamped === 'near' ? 1 : clamped === 'med' ? 2 : 3;
-  const centerX = (cx + 0.5) * 16;
-  const centerZ = (cz + 0.5) * 16;
-  const r0 = Number.isFinite(l0Radius) ? Math.max(0, Math.trunc(l0Radius)) : 2;
+  const targetLevel = clamped === 'near' ? 1 : clamped === 'med' ? 2 : clamped === 'far' ? 3 : 0;
+  const camX = (baseCx + 0.5) * 16;
+  const camZ = (baseCz + 0.5) * 16;
 
-  let clipMinX = (cx - r0) * 16;
-  let clipMaxX = (cx + r0 + 1) * 16;
-  let clipMinZ = (cz - r0) * 16;
-  let clipMaxZ = (cz + r0 + 1) * 16;
+  const l0Bounds: SectionBounds = {
+    minX: Math.floor((baseCx - r0) / 4),
+    maxX: Math.floor((baseCx + r0) / 4),
+    minZ: Math.floor((baseCz - r0) / 4),
+    maxZ: Math.floor((baseCz + r0) / 4),
+  };
+  const l0 = collectSortedGrid(l0Bounds, null, 64, camX, camZ, (tx, tz) => ({
+    key: `l0:${tx}:${tz}`,
+    tx,
+    tz,
+  }));
 
-  const out: LodRingRequest[] = [];
-  for (let level = 1; level <= targetLevel; level++) {
-    const ringCh = LOD_RING_RADII_CHUNKS[level - 1]!;
-    const secSize = 32 * (1 << level);
-    const wantMinX = (cx - ringCh) * 16;
-    const wantMaxX = (cx + ringCh + 1) * 16;
-    const wantMinZ = (cz - ringCh) * 16;
-    const wantMaxZ = (cz + ringCh + 1) * 16;
+  let l1Bounds: SectionBounds | null = null;
+  let l2Bounds: SectionBounds | null = null;
+  let l3Bounds: SectionBounds | null = null;
+  let l1: LodSectionCoord[] = [];
+  let l2: LodSectionCoord[] = [];
+  let l3: LodSectionCoord[] = [];
 
-    const minSx = Math.floor(wantMinX / secSize);
-    const maxSx = Math.floor((wantMaxX - 1) / secSize);
-    const minSz = Math.floor(wantMinZ / secSize);
-    const maxSz = Math.floor((wantMaxZ - 1) / secSize);
-
-    const ring: Array<LodRingRequest & { dist2: number }> = [];
-    for (let sx = minSx; sx <= maxSx; sx++) {
-      const sMinX = sx * secSize;
-      const sMaxX = (sx + 1) * secSize;
-      for (let sz = minSz; sz <= maxSz; sz++) {
-        const sMinZ = sz * secSize;
-        const sMaxZ = (sz + 1) * secSize;
-        if (sMinX >= clipMinX && sMaxX <= clipMaxX && sMinZ >= clipMinZ && sMaxZ <= clipMaxZ) {
-          continue;
-        }
-        const dx = (sMinX + sMaxX) * 0.5 - centerX;
-        const dz = (sMinZ + sMaxZ) * 0.5 - centerZ;
-        ring.push({
-          key: `lod:${level}:${sx}:${sz}`,
-          level,
-          sx,
-          sz,
-          clipMinX,
-          clipMaxX,
-          clipMinZ,
-          clipMaxZ,
-          dist2: dx * dx + dz * dz,
-        });
-      }
-    }
-    ring.sort((a, b) => a.dist2 - b.dist2);
-    for (const { dist2: _, ...req } of ring) out.push(req);
-
-    clipMinX = Math.min(clipMinX, minSx * secSize);
-    clipMaxX = Math.max(clipMaxX, (maxSx + 1) * secSize);
-    clipMinZ = Math.min(clipMinZ, minSz * secSize);
-    clipMaxZ = Math.max(clipMaxZ, (maxSz + 1) * secSize);
+  if (targetLevel >= 1) {
+    const r1 = lodHorizonChunks(1, r0);
+    l1Bounds = {
+      minX: Math.floor((baseCx - r1) / 4) & ~1,
+      maxX: Math.floor((baseCx + r1) / 4) | 1,
+      minZ: Math.floor((baseCz - r1) / 4) & ~1,
+      maxZ: Math.floor((baseCz + r1) / 4) | 1,
+    };
+    l1 = collectSortedGrid(l1Bounds, l0Bounds, 64, camX, camZ, (sx, sz) => ({
+      key: `lod:1:${sx}:${sz}`,
+      level: 1 as const,
+      sx,
+      sz,
+    }));
   }
-  return out;
+
+  if (targetLevel >= 2 && l1Bounds) {
+    const r2 = lodHorizonChunks(2, r0);
+    l2Bounds = {
+      minX: Math.floor((baseCx - r2) / 8) & ~1,
+      maxX: Math.floor((baseCx + r2) / 8) | 1,
+      minZ: Math.floor((baseCz - r2) / 8) & ~1,
+      maxZ: Math.floor((baseCz + r2) / 8) | 1,
+    };
+    const l1InL2: SectionBounds = {
+      minX: l1Bounds.minX >> 1,
+      maxX: l1Bounds.maxX >> 1,
+      minZ: l1Bounds.minZ >> 1,
+      maxZ: l1Bounds.maxZ >> 1,
+    };
+    l2 = collectSortedGrid(l2Bounds, l1InL2, 128, camX, camZ, (sx, sz) => ({
+      key: `lod:2:${sx}:${sz}`,
+      level: 2 as const,
+      sx,
+      sz,
+    }));
+  }
+
+  if (targetLevel >= 3 && l2Bounds) {
+    const r3 = lodHorizonChunks(3, r0);
+    l3Bounds = {
+      minX: Math.floor((baseCx - r3) / 16),
+      maxX: Math.floor((baseCx + r3) / 16),
+      minZ: Math.floor((baseCz - r3) / 16),
+      maxZ: Math.floor((baseCz + r3) / 16),
+    };
+    const l2InL3: SectionBounds = {
+      minX: l2Bounds.minX >> 1,
+      maxX: l2Bounds.maxX >> 1,
+      minZ: l2Bounds.minZ >> 1,
+      maxZ: l2Bounds.maxZ >> 1,
+    };
+    l3 = collectSortedGrid(l3Bounds, l2InL3, 256, camX, camZ, (sx, sz) => ({
+      key: `lod:3:${sx}:${sz}`,
+      level: 3 as const,
+      sx,
+      sz,
+    }));
+  }
+
+  return {
+    l0,
+    l1,
+    l2,
+    l3,
+    bounds: { l0: l0Bounds, l1: l1Bounds, l2: l2Bounds, l3: l3Bounds },
+  };
 }
 
 export function clamp3dRadius(maxRadius: number): number {
@@ -919,12 +1030,6 @@ export async function mountBridge3D(opts: {
   const markDirty = () => {
     needsRender = true;
   };
-  let lastMeshData: {
-    vertices: Float32Array;
-    indices: Uint32Array;
-    opaqueCount: number;
-    cutoutCount: number;
-  } | null = null;
 
   let backend: RendererBackend | null = null;
   const ro = new ResizeObserver(() => {
@@ -972,140 +1077,340 @@ export async function mountBridge3D(opts: {
   let pitch = opts.pitch ?? 0.55;
   let dist = 42;
   let epoch = 0;
-  let lastAreaKey = '';
-  let pendingAreaKey = '';
-  let scheduledAreaKey = '';
   let areaTimer: number | null = null;
-  let lastLodPlanKey = '';
-  const lodUploaded = new Map<string, string>();
-  const lodDesiredClips = new Map<string, string>();
-  const lodInFlight = new Set<string>();
-  let lodQueue: Array<{ req: LodRingRequest; clipKey: string }> = [];
+  let lastPlanKey = '';
+  let activeBounds: QuadtreePlan['bounds'] | null = null;
+  const desiredL0 = new Set<string>();
+  const readyL0 = new Set<string>();
+  const desiredL1 = new Set<string>();
+  const desiredL2 = new Set<string>();
+  const desiredL3 = new Set<string>();
+  const readyLodData = new Set<string>();
+  const uploadedLodMask = new Map<string, number>();
+  const emptyLod = new Set<string>();
+  const l0InFlight = new Set<string>();
+  let l0Queue: TileCoord[] = [];
+  const lodFetchInFlight = new Set<string>();
+  const lodRemeshInFlight = new Map<string, number>();
+  let lodQueue: Array<LodSectionCoord & { secKey: string }> = [];
   const keys = new Set<string>();
   const padActions = new Set<string>();
 
-  const maxAllowed = Number.isFinite(opts.maxRadius) ? Math.max(1, Math.trunc(opts.maxRadius)) : 2;
+  const maxAllowed = Number.isFinite(opts.maxRadius) ? Math.max(1, Math.trunc(opts.maxRadius)) : 8;
   let reqRadius =
     opts.radius !== undefined ? clamp3dSettingRadius(opts.radius, maxAllowed) : clamp3dRadius(maxAllowed);
 
-  const clearLodState = (dropUploaded: boolean) => {
-    lastLodPlanKey = '';
-    lodQueue = [];
-    lodInFlight.clear();
-    if (dropUploaded) {
-      lodUploaded.clear();
-      lodDesiredClips.clear();
-    }
+  const inBounds = (b: SectionBounds | null | undefined, x: number, z: number): boolean =>
+    !!b && x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
+
+  const isDesiredLod = (level: 1 | 2 | 3, secKey: string): boolean =>
+    level === 1 ? desiredL1.has(secKey) : level === 2 ? desiredL2.has(secKey) : desiredL3.has(secKey);
+
+  const isL1ChildCovered = (cx1: number, cz1: number): boolean => {
+    const tKey = `${cx1},${cz1}`;
+    if (readyL0.has(tKey)) return true;
+    const sKey = `1:${cx1}:${cz1}`;
+    return desiredL1.has(sKey) && (uploadedLodMask.has(sKey) || emptyLod.has(sKey));
   };
 
-  const pumpLodQueue = () => {
-    while (lodInFlight.size < MAX_IN_FLIGHT_LOD && lodQueue.length > 0) {
-      const next = lodQueue.shift()!;
-      const token = `${next.req.key}|${next.clipKey}`;
-      if (lodInFlight.has(token)) continue;
-      lodInFlight.add(token);
-      worker.postMessage({
-        type: 'lod',
-        key: next.req.key,
-        clipKey: next.clipKey,
-        epoch,
-        dim,
-        level: next.req.level,
-        sx: next.req.sx,
-        sz: next.req.sz,
-        clipMinX: next.req.clipMinX,
-        clipMaxX: next.req.clipMaxX,
-        clipMinZ: next.req.clipMinZ,
-        clipMaxZ: next.req.clipMaxZ,
-      });
-    }
-  };
-
-  const syncLod = (cx: number, cz: number) => {
-    const planKey = `${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}`;
-    if (planKey === lastLodPlanKey) return;
-    lastLodPlanKey = planKey;
-
-    const desired = planLodRingRequests(cx, cz, reqRadius, lodPreset, maxLodLevel);
-    lodDesiredClips.clear();
-    for (const req of desired) {
-      lodDesiredClips.set(
-        req.key,
-        `${req.clipMinX},${req.clipMaxX},${req.clipMinZ},${req.clipMaxZ}`,
-      );
-    }
-
-    let removedAny = false;
-    for (const key of [...lodUploaded.keys()]) {
-      if (!lodDesiredClips.has(key)) {
-        backend?.removeMesh(key);
-        lodUploaded.delete(key);
-        removedAny = true;
+  const computeL2QuadMask = (sx2: number, sz2: number): number => {
+    let mask = 0;
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        if (isL1ChildCovered(sx2 * 2 + dx, sz2 * 2 + dz)) {
+          mask |= 1 << ((dz << 1) | dx);
+        }
       }
     }
-    if (removedAny) markDirty();
-
-    const nextQueue: Array<{ req: LodRingRequest; clipKey: string }> = [];
-    for (const req of desired) {
-      const clipKey = lodDesiredClips.get(req.key)!;
-      if (lodUploaded.get(req.key) === clipKey) continue;
-      if (lodInFlight.has(`${req.key}|${clipKey}`)) continue;
-      nextQueue.push({ req, clipKey });
-    }
-    lodQueue = nextQueue;
-    pumpLodQueue();
+    return mask;
   };
 
-  const clearAreaState = () => {
+  const isL2ChildCovered = (cx2: number, cz2: number): boolean => {
+    const sKey = `2:${cx2}:${cz2}`;
+    if (desiredL2.has(sKey) && (uploadedLodMask.has(sKey) || emptyLod.has(sKey))) return true;
+    return inBounds(activeBounds?.l1, cx2 * 2, cz2 * 2) && computeL2QuadMask(cx2, cz2) === 15;
+  };
+
+  const computeL3QuadMask = (sx3: number, sz3: number): number => {
+    let mask = 0;
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        if (isL2ChildCovered(sx3 * 2 + dx, sz3 * 2 + dz)) {
+          mask |= 1 << ((dz << 1) | dx);
+        }
+      }
+    }
+    return mask;
+  };
+
+  const computeDesiredQuadMask = (level: 1 | 2 | 3, sx: number, sz: number): number =>
+    level === 1 ? 0 : level === 2 ? computeL2QuadMask(sx, sz) : computeL3QuadMask(sx, sz);
+
+  const uploadOrRemoveMesh = (
+    key: string,
+    vertices: Float32Array,
+    indices: Uint32Array,
+    opaqueIndexCount?: number,
+    cutoutIndexCount?: number,
+  ) => {
+    if (indices.length === 0) {
+      backend?.removeMesh(key);
+      return;
+    }
+    const { opaqueCount, cutoutCount } = computePassRanges(
+      indices.length,
+      opaqueIndexCount,
+      cutoutIndexCount,
+    );
+    backend?.uploadMesh(key, vertices, indices, opaqueCount, cutoutCount);
+  };
+
+  const requestLodRemesh = (level: 1 | 2 | 3, sx: number, sz: number, quadMask: number) => {
+    const secKey = `${level}:${sx}:${sz}`;
+    if (!readyLodData.has(secKey) || emptyLod.has(secKey)) return;
+    if (lodRemeshInFlight.get(secKey) === quadMask) return;
+    lodRemeshInFlight.set(secKey, quadMask);
+    worker.postMessage({
+      type: 'lod_remesh',
+      key: `lod:${secKey}`,
+      epoch,
+      dim,
+      level,
+      sx,
+      sz,
+      quadMask,
+    });
+  };
+
+  const reconcileSection = (level: 2 | 3, sx: number, sz: number) => {
+    const secKey = `${level}:${sx}:${sz}`;
+    const curMask = uploadedLodMask.get(secKey);
+    if (curMask === undefined) return;
+    const nextMask = computeDesiredQuadMask(level, sx, sz);
+    if (nextMask >= 15) {
+      backend?.removeMesh(`lod:${secKey}`);
+      uploadedLodMask.delete(secKey);
+      markDirty();
+    } else if (nextMask !== curMask && readyLodData.has(secKey)) {
+      requestLodRemesh(level, sx, sz, nextMask);
+    }
+  };
+
+  const evictChildIfUnmasked = (
+    parentLevel: 2 | 3,
+    psx: number,
+    psz: number,
+    uploadedMask: number,
+  ) => {
+    const childLevel = (parentLevel - 1) as 1 | 2;
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const bit = (dz << 1) | dx;
+        if ((uploadedMask & (1 << bit)) !== 0) continue;
+        const cxChild = psx * 2 + dx;
+        const czChild = psz * 2 + dz;
+        const cKey = `${childLevel}:${cxChild}:${czChild}`;
+        if (!isDesiredLod(childLevel, cKey) && uploadedLodMask.has(cKey)) {
+          backend?.removeMesh(`lod:${cKey}`);
+          uploadedLodMask.delete(cKey);
+        }
+      }
+    }
+  };
+
+  const reconcileAncestorsFromL1 = (sx1: number, sz1: number) => {
+    reconcileSection(2, sx1 >> 1, sz1 >> 1);
+    reconcileSection(3, sx1 >> 2, sz1 >> 2);
+  };
+
+  const resetStreamState = (clearLodCacheData: boolean) => {
     if (areaTimer !== null) {
       clearTimeout(areaTimer);
       areaTimer = null;
     }
-    lastAreaKey = '';
-    pendingAreaKey = '';
-    scheduledAreaKey = '';
+    lastPlanKey = '';
+    activeBounds = null;
+    desiredL0.clear();
+    readyL0.clear();
+    desiredL1.clear();
+    desiredL2.clear();
+    desiredL3.clear();
+    uploadedLodMask.clear();
+    l0InFlight.clear();
+    l0Queue = [];
+    lodFetchInFlight.clear();
+    lodRemeshInFlight.clear();
+    lodQueue = [];
+    if (clearLodCacheData) {
+      readyLodData.clear();
+      emptyLod.clear();
+    }
   };
 
-  const dispatchAreaMesh = (areaKey: string, reqEpoch: number, cx: number, cz: number) => {
-    pendingAreaKey = areaKey;
-    worker.postMessage({ type: 'mesh', key: 'active', areaKey, epoch: reqEpoch, dim, cx, cz, r: reqRadius });
+  const pumpL0Queue = () => {
+    while (l0InFlight.size < MAX_IN_FLIGHT_L0 && l0Queue.length > 0) {
+      const next = l0Queue.shift()!;
+      const tKey = `${next.tx},${next.tz}`;
+      if (!desiredL0.has(tKey) || readyL0.has(tKey) || l0InFlight.has(tKey)) continue;
+      l0InFlight.add(tKey);
+      worker.postMessage({
+        type: 'tile',
+        key: next.key,
+        epoch,
+        dim,
+        tx: next.tx,
+        tz: next.tz,
+      });
+    }
+  };
+
+  const pumpLodQueue = () => {
+    while (lodFetchInFlight.size < MAX_IN_FLIGHT_LOD && lodQueue.length > 0) {
+      const next = lodQueue.shift()!;
+      if (emptyLod.has(next.secKey) || lodFetchInFlight.has(next.secKey)) continue;
+      const quadMask = computeDesiredQuadMask(next.level, next.sx, next.sz);
+      if (quadMask >= 15) continue;
+      if (readyLodData.has(next.secKey)) {
+        if (uploadedLodMask.get(next.secKey) !== quadMask) {
+          requestLodRemesh(next.level, next.sx, next.sz, quadMask);
+        }
+        continue;
+      }
+      lodFetchInFlight.add(next.secKey);
+      worker.postMessage({
+        type: 'lod_fetch',
+        key: next.key,
+        epoch,
+        dim,
+        level: next.level,
+        sx: next.sx,
+        sz: next.sz,
+        quadMask,
+      });
+    }
+  };
+
+  const syncView = () => {
+    const cx = Math.floor(targetX / 16);
+    const cz = Math.floor(targetZ / 16);
+    const planKey = `${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}`;
+    if (planKey === lastPlanKey) return;
+    lastPlanKey = planKey;
+
+    const plan = planQuadtreeView(cx, cz, reqRadius, lodPreset, maxLodLevel);
+    activeBounds = plan.bounds;
+
+    desiredL0.clear();
+    for (const t of plan.l0) desiredL0.add(`${t.tx},${t.tz}`);
+    desiredL1.clear();
+    for (const s of plan.l1) desiredL1.add(`${s.level}:${s.sx}:${s.sz}`);
+    desiredL2.clear();
+    for (const s of plan.l2) desiredL2.add(`${s.level}:${s.sx}:${s.sz}`);
+    desiredL3.clear();
+    for (const s of plan.l3) desiredL3.add(`${s.level}:${s.sx}:${s.sz}`);
+
+    let removedAny = false;
+    for (const tKey of [...readyL0]) {
+      if (desiredL0.has(tKey)) continue;
+      const [txStr, tzStr] = tKey.split(',');
+      const tx = Number(txStr);
+      const tz = Number(tzStr);
+      const l1Key = `1:${tx}:${tz}`;
+      if (
+        lodPreset === 'off' ||
+        !inBounds(activeBounds.l1, tx, tz) ||
+        uploadedLodMask.has(l1Key) ||
+        emptyLod.has(l1Key)
+      ) {
+        backend?.removeMesh(`l0:${tx}:${tz}`);
+        readyL0.delete(tKey);
+        removedAny = true;
+      }
+    }
+
+    for (const [secKey, curMask] of [...uploadedLodMask.entries()]) {
+      const [lStr, sxStr, szStr] = secKey.split(':');
+      const level = Number(lStr) as 1 | 2 | 3;
+      const sx = Number(sxStr);
+      const sz = Number(szStr);
+      const b = level === 1 ? activeBounds.l1 : level === 2 ? activeBounds.l2 : activeBounds.l3;
+
+      if (!inBounds(b, sx, sz)) {
+        let keepForParent = false;
+        if (level < 3) {
+          const pLevel = (level + 1) as 2 | 3;
+          const pBounds = pLevel === 2 ? activeBounds.l2 : activeBounds.l3;
+          const px = sx >> 1;
+          const pz = sz >> 1;
+          const pKey = `${pLevel}:${px}:${pz}`;
+          if (inBounds(pBounds, px, pz)) {
+            const pExpected = computeDesiredQuadMask(pLevel, px, pz);
+            keepForParent = !emptyLod.has(pKey) && uploadedLodMask.get(pKey) !== pExpected;
+          }
+        }
+        if (!keepForParent) {
+          backend?.removeMesh(`lod:${secKey}`);
+          uploadedLodMask.delete(secKey);
+          removedAny = true;
+        }
+      } else if (level === 1 && desiredL0.has(`${sx},${sz}`)) {
+        if (readyL0.has(`${sx},${sz}`)) {
+          backend?.removeMesh(`lod:${secKey}`);
+          uploadedLodMask.delete(secKey);
+          removedAny = true;
+        }
+      } else if (level === 2 || level === 3) {
+        const nextMask = computeDesiredQuadMask(level, sx, sz);
+        if (nextMask >= 15) {
+          backend?.removeMesh(`lod:${secKey}`);
+          uploadedLodMask.delete(secKey);
+          removedAny = true;
+        } else if (nextMask !== curMask && readyLodData.has(secKey)) {
+          requestLodRemesh(level, sx, sz, nextMask);
+        }
+      }
+    }
+    if (removedAny) markDirty();
+
+    l0Queue = plan.l0.filter((t) => !readyL0.has(`${t.tx},${t.tz}`) && !l0InFlight.has(`${t.tx},${t.tz}`));
+    pumpL0Queue();
+
+    const nextLodQueue: Array<LodSectionCoord & { secKey: string }> = [];
+    for (const req of [...plan.l1, ...plan.l2, ...plan.l3]) {
+      const secKey = `${req.level}:${req.sx}:${req.sz}`;
+      if (emptyLod.has(secKey)) continue;
+      const quadMask = computeDesiredQuadMask(req.level, req.sx, req.sz);
+      if (quadMask >= 15) continue;
+      if (readyLodData.has(secKey)) {
+        if (uploadedLodMask.get(secKey) !== quadMask) {
+          requestLodRemesh(req.level, req.sx, req.sz, quadMask);
+        }
+      } else if (!lodFetchInFlight.has(secKey)) {
+        nextLodQueue.push({ ...req, secKey });
+      }
+    }
+    lodQueue = nextLodQueue;
+    pumpLodQueue();
   };
 
   const requestArea = (immediate = false) => {
-    const cx = Math.floor(targetX / 16);
-    const cz = Math.floor(targetZ / 16);
-    const areaKey = `${dim}:${cx}:${cz}:${reqRadius}`;
-
     if (immediate) {
       if (areaTimer !== null) {
         clearTimeout(areaTimer);
         areaTimer = null;
       }
-      scheduledAreaKey = '';
-      if (areaKey !== lastAreaKey && areaKey !== pendingAreaKey) {
-        dispatchAreaMesh(areaKey, epoch, cx, cz);
-      }
-      syncLod(cx, cz);
+      syncView();
       return;
     }
-
-    if (areaKey === lastAreaKey || areaKey === pendingAreaKey) return;
-    if (areaKey === scheduledAreaKey && areaTimer !== null) return;
-    if (areaTimer !== null) clearTimeout(areaTimer);
-    scheduledAreaKey = areaKey;
+    const cx = Math.floor(targetX / 16);
+    const cz = Math.floor(targetZ / 16);
+    if (`${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}` === lastPlanKey) return;
+    if (areaTimer !== null) return;
     const reqEpoch = epoch;
     areaTimer = window.setTimeout(() => {
       areaTimer = null;
-      scheduledAreaKey = '';
-      if (destroyed || reqEpoch !== epoch) return;
-      const curCx = Math.floor(targetX / 16);
-      const curCz = Math.floor(targetZ / 16);
-      const curKey = `${dim}:${curCx}:${curCz}:${reqRadius}`;
-      if (curKey !== lastAreaKey && curKey !== pendingAreaKey) {
-        dispatchAreaMesh(curKey, reqEpoch, curCx, curCz);
-      }
-      syncLod(curCx, curCz);
-    }, 180);
+      if (!destroyed && reqEpoch === epoch) syncView();
+    }, L0_THROTTLE_MS);
   };
 
   const onMove = (e: PointerEvent) => {
@@ -1158,7 +1463,7 @@ export async function mountBridge3D(opts: {
         targetX -= (Math.cos(yaw) * midDx + Math.sin(yaw) * midDy) * speed;
         targetZ -= (-Math.sin(yaw) * midDx + Math.cos(yaw) * midDy) * speed;
         if (prevPinchDist > 0 && curDist > 0) {
-          dist = Math.max(4, Math.min(220, dist * (prevPinchDist / curDist)));
+          dist = Math.max(4, Math.min(MAX_ORBIT_DIST, dist * (prevPinchDist / curDist)));
         }
       }
       prevMidX = curMidX;
@@ -1185,7 +1490,7 @@ export async function mountBridge3D(opts: {
       opts.onPositionChange(targetX, targetY, targetZ, yaw, pitch);
       requestArea();
     } else {
-      dist = Math.max(4, Math.min(220, dist * (1 + e.deltaY * 0.001)));
+      dist = Math.max(4, Math.min(MAX_ORBIT_DIST, dist * (1 + e.deltaY * 0.001)));
     }
     markDirty();
   };
@@ -1231,17 +1536,9 @@ export async function mountBridge3D(opts: {
     try {
       backend = createWebGl2BackendWithDraw(glCanvas, atlas, glslCode.vert, glslCode.frag);
       glCanvas.dataset.renderer = backend.kind;
-      if (lastMeshData) {
-        backend.uploadMesh(
-          'active',
-          lastMeshData.vertices,
-          lastMeshData.indices,
-          lastMeshData.opaqueCount,
-          lastMeshData.cutoutCount,
-        );
-      }
-      clearLodState(true);
-      syncLod(Math.floor(targetX / 16), Math.floor(targetZ / 16));
+      epoch++;
+      resetStreamState(false);
+      requestArea(true);
       markDirty();
     } catch (err) {
       opts.onError(err instanceof Error ? err.message : 'WebGL2 fallback failed');
@@ -1266,47 +1563,155 @@ export async function mountBridge3D(opts: {
   worker.onmessage = (ev) => {
     if (destroyed) return;
     if (ev.data.epoch !== epoch) return;
-    if (ev.data.type === 'chunk') {
-      lastAreaKey = ev.data.areaKey ?? '';
-      if (pendingAreaKey === ev.data.areaKey) pendingAreaKey = '';
-      const { opaqueCount, cutoutCount } = computePassRanges(
-        ev.data.indices.length,
-        ev.data.opaqueIndexCount,
-        ev.data.cutoutIndexCount,
-      );
-      lastMeshData = {
-        vertices: ev.data.vertices,
-        indices: ev.data.indices,
-        opaqueCount,
-        cutoutCount,
-      };
-      backend?.uploadMesh('active', ev.data.vertices, ev.data.indices, opaqueCount, cutoutCount);
-      markDirty();
-    } else if (ev.data.type === 'chunk_error') {
-      if (pendingAreaKey) pendingAreaKey = '';
-      opts.onError(ev.data.message);
-    } else if (ev.data.type === 'lod_chunk') {
-      const key = ev.data.key as string;
-      const clipKey = ev.data.clipKey as string;
-      lodInFlight.delete(`${key}|${clipKey}`);
-      if (lodDesiredClips.get(key) === clipKey) {
-        if (ev.data.indices.length === 0) {
-          backend?.removeMesh(key);
-        } else {
-          const { opaqueCount, cutoutCount } = computePassRanges(
-            ev.data.indices.length,
+
+    if (ev.data.type === 'tile_mesh') {
+      const tx = ev.data.tx as number;
+      const tz = ev.data.tz as number;
+      const tKey = `${tx},${tz}`;
+      l0InFlight.delete(tKey);
+
+      if (desiredL0.has(tKey)) {
+        uploadOrRemoveMesh(
+          ev.data.key,
+          ev.data.vertices,
+          ev.data.indices,
+          ev.data.opaqueIndexCount,
+          ev.data.cutoutIndexCount,
+        );
+        readyL0.add(tKey);
+        const l1Key = `1:${tx}:${tz}`;
+        if (uploadedLodMask.has(l1Key)) {
+          backend?.removeMesh(`lod:${l1Key}`);
+          uploadedLodMask.delete(l1Key);
+        }
+        reconcileAncestorsFromL1(tx, tz);
+        markDirty();
+      } else if (lodPreset !== 'off' && inBounds(activeBounds?.l1, tx, tz)) {
+        // Camera moved while tile was in flight: hold L0 until L1 covers it, or drop if L1 is ready.
+        const l1Key = `1:${tx}:${tz}`;
+        if (!uploadedLodMask.has(l1Key) && !emptyLod.has(l1Key)) {
+          uploadOrRemoveMesh(
+            ev.data.key,
+            ev.data.vertices,
+            ev.data.indices,
             ev.data.opaqueIndexCount,
             ev.data.cutoutIndexCount,
           );
-          backend?.uploadMesh(key, ev.data.vertices, ev.data.indices, opaqueCount, cutoutCount);
+          readyL0.add(tKey);
+          if (readyLodData.has(l1Key)) {
+            requestLodRemesh(1, tx, tz, 0);
+          } else if (!lodFetchInFlight.has(l1Key) && !lodQueue.some((q) => q.secKey === l1Key)) {
+            lodQueue.unshift({ key: `lod:${l1Key}`, level: 1, sx: tx, sz: tz, secKey: l1Key });
+            pumpLodQueue();
+          }
+          markDirty();
         }
-        lodUploaded.set(key, clipKey);
+      }
+      pumpL0Queue();
+    } else if (ev.data.type === 'tile_error') {
+      l0InFlight.delete(`${ev.data.tx},${ev.data.tz}`);
+      console.warn('[L0]', ev.data.key, ev.data.message);
+      pumpL0Queue();
+    } else if (ev.data.type === 'lod_mesh') {
+      const level = ev.data.level as 1 | 2 | 3;
+      const sx = ev.data.sx as number;
+      const sz = ev.data.sz as number;
+      const quadMask = ev.data.quadMask as number;
+      const secKey = `${level}:${sx}:${sz}`;
+      lodFetchInFlight.delete(secKey);
+      if (lodRemeshInFlight.get(secKey) === quadMask) {
+        lodRemeshInFlight.delete(secKey);
+      }
+
+      if (ev.data.empty) {
+        emptyLod.add(secKey);
+        backend?.removeMesh(ev.data.key);
+        uploadedLodMask.delete(secKey);
+        if (level === 1) {
+          const tKey = `${sx},${sz}`;
+          if (!desiredL0.has(tKey) && readyL0.has(tKey)) {
+            backend?.removeMesh(`l0:${sx}:${sz}`);
+            readyL0.delete(tKey);
+          }
+          reconcileAncestorsFromL1(sx, sz);
+        } else {
+          if (level === 2) reconcileSection(3, sx >> 1, sz >> 1);
+          evictChildIfUnmasked(level, sx, sz, 0);
+        }
+        markDirty();
+      } else {
+        const isNewFromHttp = !readyLodData.has(secKey);
+        readyLodData.add(secKey);
+        const targetMask = computeDesiredQuadMask(level, sx, sz);
+        const isL0Covered = level === 1 && desiredL0.has(`${sx},${sz}`) && readyL0.has(`${sx},${sz}`);
+        const stillNeeded =
+          !isL0Covered && targetMask < 15 && (isDesiredLod(level, secKey) || uploadedLodMask.has(secKey));
+
+        if (!stillNeeded) {
+          backend?.removeMesh(ev.data.key);
+          uploadedLodMask.delete(secKey);
+        } else {
+          uploadOrRemoveMesh(
+            ev.data.key,
+            ev.data.vertices,
+            ev.data.indices,
+            ev.data.opaqueIndexCount,
+            ev.data.cutoutIndexCount,
+          );
+          uploadedLodMask.set(secKey, quadMask);
+          if (targetMask !== quadMask) {
+            requestLodRemesh(level, sx, sz, targetMask);
+          }
+          if (level === 1) {
+            const tKey = `${sx},${sz}`;
+            if (!desiredL0.has(tKey) && readyL0.has(tKey)) {
+              backend?.removeMesh(`l0:${sx}:${sz}`);
+              readyL0.delete(tKey);
+            }
+          } else {
+            evictChildIfUnmasked(level, sx, sz, quadMask);
+          }
+        }
+
+        if (level === 1) {
+          reconcileAncestorsFromL1(sx, sz);
+        } else if (level === 2) {
+          reconcileSection(3, sx >> 1, sz >> 1);
+        }
+
+        if (isNewFromHttp) {
+          for (const [nx, nz] of [[sx - 1, sz], [sx + 1, sz], [sx, sz - 1], [sx, sz + 1]] as const) {
+            const nKey = `${level}:${nx}:${nz}`;
+            const nMask = uploadedLodMask.get(nKey);
+            if (nMask !== undefined && nMask < 15 && readyLodData.has(nKey)) {
+              requestLodRemesh(level, nx, nz, nMask);
+            }
+          }
+        }
         markDirty();
       }
       pumpLodQueue();
     } else if (ev.data.type === 'lod_error') {
-      lodInFlight.delete(`${ev.data.key}|${ev.data.clipKey}`);
-      console.warn('[LOD]', ev.data.key, ev.data.message);
+      const level = ev.data.level as 1 | 2 | 3;
+      const sx = ev.data.sx as number;
+      const sz = ev.data.sz as number;
+      const secKey = `${level}:${sx}:${sz}`;
+      lodFetchInFlight.delete(secKey);
+      if (lodRemeshInFlight.get(secKey) === ev.data.quadMask) {
+        lodRemeshInFlight.delete(secKey);
+      }
+      if (readyLodData.delete(secKey)) {
+        // Evicted from WASM 192-entry LRU cache: re-queue HTTP fetch if still needed.
+        if (
+          (isDesiredLod(level, secKey) || uploadedLodMask.has(secKey)) &&
+          !lodFetchInFlight.has(secKey) &&
+          !lodQueue.some((q) => q.secKey === secKey)
+        ) {
+          lodQueue.push({ key: ev.data.key, level, sx, sz, secKey });
+        }
+      } else {
+        console.warn('[LOD]', ev.data.key, ev.data.message);
+      }
       pumpLodQueue();
     }
   };
@@ -1423,7 +1828,7 @@ export async function mountBridge3D(opts: {
         targetZ -= forward[2] * flySpeed;
         moved = true;
       } else {
-        dist = Math.min(220, dist * Math.exp(1.5 * dt));
+        dist = Math.min(MAX_ORBIT_DIST, dist * Math.exp(1.5 * dt));
         zoomed = true;
       }
     }
@@ -1446,7 +1851,7 @@ export async function mountBridge3D(opts: {
         backend.kind === 'webgpu',
       );
       const lighting = computeLighting(dim, night, fullbright);
-      const [fogStart, fogEnd] = computeFogRange(lodPreset, maxLodLevel);
+      const [fogStart, fogEnd] = computeFogRange(lodPreset, maxLodLevel, reqRadius);
       const fogColor = new Float32Array([lighting.sky[0], lighting.sky[1], lighting.sky[2], fogStart]);
       const camPos = new Float32Array([pose.eye[0], pose.eye[1], pose.eye[2], fogEnd]);
       backend.render(vp, new Float32Array(lighting.sun), lighting.sky, fogColor, camPos);
@@ -1463,7 +1868,6 @@ export async function mountBridge3D(opts: {
         s.radius !== undefined ? clamp3dSettingRadius(s.radius, maxAllowed) : reqRadius;
       const nextLod = s.lodPreset !== undefined ? clampLodPreset(s.lodPreset, maxLodLevel) : lodPreset;
       const dimChanged = s.dim !== dim;
-      const radiusChanged = nextRadius !== reqRadius;
       dim = s.dim;
       night = s.night;
       reqRadius = nextRadius;
@@ -1497,14 +1901,9 @@ export async function mountBridge3D(opts: {
 
       if (dimChanged) {
         epoch++;
-        lastMeshData = null;
-        clearAreaState();
-        clearLodState(true);
+        resetStreamState(true);
         backend?.clearMeshes();
-      } else if (radiusChanged) {
-        epoch++;
-        clearAreaState();
-        clearLodState(false);
+        worker.postMessage({ type: 'clear_lod' });
       }
       markDirty();
       requestArea(true);
@@ -1523,6 +1922,7 @@ export async function mountBridge3D(opts: {
       touchPad?.removeEventListener('pointerup', onPadUp);
       touchPad?.removeEventListener('pointercancel', onPadUp);
       touchPad?.removeEventListener('lostpointercapture', onPadUp);
+      worker.postMessage({ type: 'clear_lod' });
       worker.terminate();
       backend?.destroy();
       atlas.close();

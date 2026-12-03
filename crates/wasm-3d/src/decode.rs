@@ -15,6 +15,8 @@ pub enum Wasm3dError {
     InvalidMagic,
     #[error("unexpected end of chunk payload")]
     UnexpectedEof,
+    #[error("LOD section ({level}, {sx}, {sz}) not in cache")]
+    LodNotCached { level: u8, sx: i32, sz: i32 },
 }
 
 /// Decompresses a Zstandard-compressed frame using pure-Rust `ruzstd`.

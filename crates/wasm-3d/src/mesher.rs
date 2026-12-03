@@ -478,7 +478,21 @@ struct GreedyCell {
 /// Meshes one or more decoded `FilteredChunkShell` chunks into a single `Opaque -> Cutout -> Translucent` mesh.
 #[must_use]
 pub fn mesh_chunks(models: &AtlasModelsBin, chunks: &[FilteredChunkShell]) -> MeshBuffers {
-    if chunks.is_empty() {
+    mesh_chunks_in_bounds(models, chunks, i32::MIN, i32::MAX, i32::MIN, i32::MAX)
+}
+
+/// Meshes only chunks inside `[min_cx, max_cx] × [min_cz, max_cz]` while indexing all
+/// provided chunks (including halo neighbors) for cross-tile culling, AO, and lighting.
+#[must_use]
+pub fn mesh_chunks_in_bounds(
+    models: &AtlasModelsBin,
+    chunks: &[FilteredChunkShell],
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+) -> MeshBuffers {
+    if chunks.is_empty() || min_cx > max_cx || min_cz > max_cz {
         return MeshBuffers::default();
     }
     let table = ModelTable::new(&models.models);
@@ -486,6 +500,11 @@ pub fn mesh_chunks(models: &AtlasModelsBin, chunks: &[FilteredChunkShell]) -> Me
     let mut buckets = PassBuckets::default();
 
     for meta in &index.metas {
+        if !(min_cx..=max_cx).contains(&meta.shell.cx)
+            || !(min_cz..=max_cz).contains(&meta.shell.cz)
+        {
+            continue;
+        }
         let wx_sec = meta.shell.cx * 16;
         let wz_sec = meta.shell.cz * 16;
         for sec in &meta.shell.sections {
@@ -1011,7 +1030,7 @@ fn should_flip_diagonal(ao: [u8; 4]) -> bool {
 }
 
 #[inline]
-fn light_level_curve(level: u8) -> f32 {
+pub(crate) fn light_level_curve(level: u8) -> f32 {
     let l = f32::from(level.min(15)) / 15.0;
     0.16 + 0.84 * (l / (2.2 - 1.2 * l))
 }
@@ -2416,5 +2435,56 @@ mod tests {
         assert!(col_lower_sides
             .iter()
             .all(|q| q.iter().any(|v| (v[1] - 2.0).abs() < 1e-4)));
+    }
+
+    #[test]
+    fn mesh_chunks_in_bounds_culls_core_boundary_using_halo_without_emitting_halo() {
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![unit_cube_model(2, RenderPass::Opaque, true, TintKind::None)],
+        };
+        let mut core_sec = empty_section(0);
+        set_block(&mut core_sec, 15, 0, 0, 2);
+        let core = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![core_sec],
+        };
+
+        let mut halo_sec = empty_section(0);
+        set_block(&mut halo_sec, 0, 0, 0, 2);
+        set_block(&mut halo_sec, 5, 0, 0, 2);
+        let halo = FilteredChunkShell {
+            cx: 1,
+            cz: 0,
+            min_section: 0,
+            sections: vec![halo_sec],
+        };
+
+        let mesh = mesh_chunks_in_bounds(&models, &[core.clone(), halo.clone()], 0, 0, 0, 0);
+        // Core block has 5 exposed faces (the +X seam face at x=16 is culled by halo chunk).
+        assert_eq!(mesh.vertices.len(), 20 * FLOATS_PER_VERTEX);
+        assert_eq!(mesh.indices.len(), 30);
+        assert_eq!(mesh.opaque_index_count, 30);
+        for v in mesh.vertices.chunks_exact(FLOATS_PER_VERTEX) {
+            assert!((14.99..=16.01).contains(&v[0]));
+        }
+        let seam_faces = mesh
+            .indices
+            .chunks_exact(6)
+            .filter(|tri| {
+                [0, 1, 2, 5].iter().all(|&k| {
+                    let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
+                    (v[0] - 16.0).abs() < 1e-4
+                })
+            })
+            .count();
+        assert_eq!(seam_faces, 0);
+
+        let empty = mesh_chunks_in_bounds(&models, &[core, halo], 1, 0, 0, 0);
+        assert!(empty.vertices.is_empty());
+        assert!(empty.indices.is_empty());
     }
 }
