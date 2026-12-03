@@ -1,10 +1,12 @@
-import type { ControlMode, FullbrightMode } from './types';
-import { clamp3dSettingRadius, normalizeDimSlug } from './types';
+import type { ControlMode, FullbrightMode, LodPreset } from './types';
+import { clamp3dSettingRadius, clampLodPreset, normalizeDimSlug } from './types';
 
 const FALLBACK_WGSL = /* wgsl */ `
 struct Uniforms {
   viewProj: mat4x4<f32>,
   sun: vec4<f32>,
+  fogColor: vec4<f32>,
+  camPos: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var samp: sampler;
@@ -15,6 +17,7 @@ struct VsOut {
   @location(0) local_uv: vec2<f32>,
   @location(1) tile_rect: vec4<f32>,
   @location(2) tint: vec3<f32>,
+  @location(3) world_pos: vec3<f32>,
 };
 
 @vertex fn vs_main(
@@ -28,36 +31,66 @@ struct VsOut {
   o.local_uv = local_uv;
   o.tile_rect = tile_rect;
   o.tint = tint;
+  o.world_pos = p;
   return o;
 }
 
-fn sample_tile(i: VsOut) -> vec4<f32> {
-  let uv = i.tile_rect.xy + fract(i.local_uv) * i.tile_rect.zw;
-  return textureSample(atlas, samp, uv);
+fn tiled_atlas_uv(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec2<f32> {
+  let rect_min = min(tile_rect.xy, tile_rect.xy + tile_rect.zw);
+  let rect_max = max(tile_rect.xy, tile_rect.xy + tile_rect.zw);
+  let tex_dims = max(vec2<f32>(textureDimensions(atlas)), vec2<f32>(1.0));
+  let half_texel = 0.5 / tex_dims;
+  let rect_mid = 0.5 * (rect_min + rect_max);
+  let uv_min = min(rect_min + half_texel, rect_mid);
+  let uv_max = max(rect_max - half_texel, rect_mid);
+  let tiled = tile_rect.xy + fract(local_uv) * tile_rect.zw;
+  return clamp(tiled, uv_min, uv_max);
 }
 
-fn shade(tint: vec3<f32>) -> vec3<f32> {
-  let peak = max(max(tint.r, max(tint.g, tint.b)), 0.16);
-  let fb = min(tint / peak, vec3<f32>(1.0));
-  return mix(tint, fb, u.sun.z) * u.sun.w;
+fn sample_tile(i: VsOut) -> vec4<f32> {
+  if (i.tile_rect.z <= 0.0) {
+    return vec4<f32>(1.0, 1.0, 1.0, clamp(i.local_uv.x, 0.0, 1.0));
+  }
+  return textureSampleLevel(atlas, samp, tiled_atlas_uv(i.local_uv, i.tile_rect), 0.0);
+}
+
+fn shade_color(tex: vec4<f32>, tint: vec3<f32>, world_pos: vec3<f32>, alpha: f32) -> vec4<f32> {
+  let fullbright = u.sun.z > 0.5;
+  let ambient = select(u.sun.w, max(u.sun.w, 1.0), fullbright);
+  let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
+  let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
+  var lit_tint = tint;
+  if (fullbright) {
+    let peak = max(tint.r, max(tint.g, tint.b));
+    let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+    let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+    lit_tint = min(tint * boost, vec3<f32>(1.0));
+  }
+  var rgb = tex.rgb * lit_tint * ambient * moon_tint;
+  if (u.camPos.w > u.fogColor.w) {
+    let dist = distance(world_pos, u.camPos.xyz);
+    let fog_t = clamp((dist - u.fogColor.w) / max(u.camPos.w - u.fogColor.w, 1.0), 0.0, 1.0);
+    rgb = mix(rgb, u.fogColor.rgb, fog_t * fog_t);
+  }
+  return vec4<f32>(rgb, alpha);
 }
 
 @fragment fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.1) { discard; }
-  return vec4<f32>(tex.rgb * shade(i.tint), tex.a);
+  return shade_color(tex, i.tint, i.world_pos, tex.a);
 }
 
 @fragment fn fs_cutout(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.5) { discard; }
-  return vec4<f32>(tex.rgb * shade(i.tint), 1.0);
+  return shade_color(tex, i.tint, i.world_pos, 1.0);
 }
 
 @fragment fn fs_translucent(i: VsOut) -> @location(0) vec4<f32> {
   let tex = sample_tile(i);
   if (tex.a < 0.01) { discard; }
-  return vec4<f32>(tex.rgb * shade(i.tint), tex.a);
+  return shade_color(tex, i.tint, i.world_pos, tex.a);
 }
 `;
 
@@ -70,36 +103,69 @@ uniform mat4 u_viewProj;
 out vec2 v_local_uv;
 out vec4 v_tile_rect;
 out vec3 v_tint;
+out vec3 v_world_pos;
 void main() {
   gl_Position = u_viewProj * vec4(a_pos, 1.0);
   v_local_uv = a_local_uv;
   v_tile_rect = a_tile_rect;
   v_tint = a_tint;
+  v_world_pos = a_pos;
 }`;
 
 const FALLBACK_GLSL_FRAG = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 v_local_uv;
 in vec4 v_tile_rect;
 in vec3 v_tint;
+in vec3 v_world_pos;
 uniform sampler2D u_atlas;
 uniform vec4 u_sun;
+uniform vec4 u_fogColor;
+uniform vec4 u_camPos;
 uniform float u_translucent;
 uniform int u_pass;
 out vec4 fragColor;
+vec2 tiled_atlas_uv() {
+  vec2 rect_min = min(v_tile_rect.xy, v_tile_rect.xy + v_tile_rect.zw);
+  vec2 rect_max = max(v_tile_rect.xy, v_tile_rect.xy + v_tile_rect.zw);
+  vec2 tex_dims = max(vec2(textureSize(u_atlas, 0)), vec2(1.0));
+  vec2 half_texel = 0.5 / tex_dims;
+  vec2 rect_mid = 0.5 * (rect_min + rect_max);
+  vec2 uv_min = min(rect_min + half_texel, rect_mid);
+  vec2 uv_max = max(rect_max - half_texel, rect_mid);
+  vec2 tiled = v_tile_rect.xy + fract(v_local_uv) * v_tile_rect.zw;
+  return clamp(tiled, uv_min, uv_max);
+}
 void main() {
-  vec2 uv = v_tile_rect.xy + fract(v_local_uv) * v_tile_rect.zw;
-  vec4 tex = texture(u_atlas, uv);
+  vec4 tex = v_tile_rect.z <= 0.0
+    ? vec4(1.0, 1.0, 1.0, clamp(v_local_uv.x, 0.0, 1.0))
+    : texture(u_atlas, tiled_atlas_uv());
   float cutoff = (u_pass == 2 || u_translucent > 0.5) ? 0.01 : (u_pass == 1 ? 0.5 : 0.1);
   if (tex.a < cutoff) discard;
-  float peak = max(max(v_tint.r, max(v_tint.g, v_tint.b)), 0.16);
-  vec3 fb = min(v_tint / peak, vec3(1.0));
-  vec3 lit = mix(v_tint, fb, u_sun.z) * u_sun.w;
-  fragColor = vec4(tex.rgb * lit, u_pass == 1 ? 1.0 : tex.a);
+  bool fullbright = u_sun.z > 0.5;
+  float ambient = fullbright ? max(u_sun.w, 1.0) : u_sun.w;
+  float day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
+  vec3 moon_tint = mix(vec3(0.78, 0.85, 1.08), vec3(1.0), day_factor);
+  vec3 lit_tint = v_tint;
+  if (fullbright) {
+    float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
+    float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+    float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
+    lit_tint = min(v_tint * boost, vec3(1.0));
+  }
+  vec3 rgb = tex.rgb * lit_tint * ambient * moon_tint;
+  if (u_camPos.w > u_fogColor.w) {
+    float dist = distance(v_world_pos, u_camPos.xyz);
+    float fog_t = clamp((dist - u_fogColor.w) / max(u_camPos.w - u_fogColor.w, 1.0), 0.0, 1.0);
+    rgb = mix(rgb, u_fogColor.rgb, fog_t * fog_t);
+  }
+  fragColor = vec4(rgb, u_pass == 1 ? 1.0 : tex.a);
 }`;
 
 const FLOATS_PER_VERTEX = 12;
 const MSAA_SAMPLE_COUNT = 4;
+const MAX_IN_FLIGHT_LOD = 6;
+const LOD_RING_RADII_CHUNKS = [12, 24, 48] as const;
 
 interface GpuMesh {
   indexCount: number;
@@ -117,8 +183,15 @@ interface RendererBackend {
     opaqueIndexCount: number,
     cutoutIndexCount: number,
   ): void;
+  removeMesh(key: string): void;
   clearMeshes(): void;
-  render(viewProj: Float32Array, sun: Float32Array, sky: [number, number, number]): void;
+  render(
+    viewProj: Float32Array,
+    sun: Float32Array,
+    sky: [number, number, number],
+    fogColor: Float32Array,
+    camPos: Float32Array,
+  ): void;
   resize(w: number, h: number): void;
   destroy(): void;
 }
@@ -156,9 +229,9 @@ export function computeLighting(
   if (d === 'the_end') {
     sky = fullbright >= 0.5 ? [0.36, 0.28, 0.44] : [0.06, 0.04, 0.09];
   } else if (d === 'the_nether') {
-    sky = night ? [0.12, 0.03, 0.03] : [0.22, 0.06, 0.05];
+    sky = fullbright >= 0.5 ? [0.38, 0.14, 0.12] : night ? [0.12, 0.03, 0.03] : [0.22, 0.06, 0.05];
   } else {
-    sky = night ? [0.03, 0.05, 0.1] : [0.38, 0.62, 0.92];
+    sky = fullbright >= 0.5 || !night ? [0.38, 0.62, 0.92] : [0.03, 0.05, 0.1];
   }
 
   return {
@@ -223,16 +296,106 @@ export function convertControlModeAnchor(
 }
 
 export function selectCompatibleWgsl(wgsl?: string): string {
-  return wgsl && wgsl.includes('@location(3)') ? wgsl : FALLBACK_WGSL;
+  return wgsl && wgsl.includes('@location(3)') && wgsl.includes('fogColor') ? wgsl : FALLBACK_WGSL;
 }
 
 export function selectCompatibleGlsl(
   vert?: string,
   frag?: string,
 ): { vert: string; frag: string } {
-  return vert && frag && vert.includes('a_tile_rect')
+  return vert && frag && vert.includes('a_tile_rect') && frag.includes('u_fogColor')
     ? { vert, frag }
     : { vert: FALLBACK_GLSL_VERT, frag: FALLBACK_GLSL_FRAG };
+}
+
+export interface LodRingRequest {
+  key: string;
+  level: number;
+  sx: number;
+  sz: number;
+  clipMinX: number;
+  clipMaxX: number;
+  clipMinZ: number;
+  clipMaxZ: number;
+}
+
+export function computeFogRange(lodPreset: LodPreset, maxLodLevel: number): [number, number] {
+  const maxL = Number.isFinite(maxLodLevel) ? Math.max(0, Math.trunc(maxLodLevel)) : 0;
+  const clamped = clampLodPreset(lodPreset, maxL);
+  if (clamped === 'off') return [0, 0];
+  const level = clamped === 'near' ? 1 : clamped === 'med' ? 2 : 3;
+  const horizonBlocks = LOD_RING_RADII_CHUNKS[level - 1]! * 16;
+  return [horizonBlocks * 0.58, horizonBlocks * 0.98];
+}
+
+export function planLodRingRequests(
+  cx: number,
+  cz: number,
+  l0Radius: number,
+  lodPreset: LodPreset,
+  maxLodLevel: number,
+): LodRingRequest[] {
+  const maxL = Number.isFinite(maxLodLevel) ? Math.max(0, Math.trunc(maxLodLevel)) : 0;
+  const clamped = clampLodPreset(lodPreset, maxL);
+  if (clamped === 'off') return [];
+  const targetLevel = clamped === 'near' ? 1 : clamped === 'med' ? 2 : 3;
+  const centerX = (cx + 0.5) * 16;
+  const centerZ = (cz + 0.5) * 16;
+  const r0 = Number.isFinite(l0Radius) ? Math.max(0, Math.trunc(l0Radius)) : 2;
+
+  let clipMinX = (cx - r0) * 16;
+  let clipMaxX = (cx + r0 + 1) * 16;
+  let clipMinZ = (cz - r0) * 16;
+  let clipMaxZ = (cz + r0 + 1) * 16;
+
+  const out: LodRingRequest[] = [];
+  for (let level = 1; level <= targetLevel; level++) {
+    const ringCh = LOD_RING_RADII_CHUNKS[level - 1]!;
+    const secSize = 32 * (1 << level);
+    const wantMinX = (cx - ringCh) * 16;
+    const wantMaxX = (cx + ringCh + 1) * 16;
+    const wantMinZ = (cz - ringCh) * 16;
+    const wantMaxZ = (cz + ringCh + 1) * 16;
+
+    const minSx = Math.floor(wantMinX / secSize);
+    const maxSx = Math.floor((wantMaxX - 1) / secSize);
+    const minSz = Math.floor(wantMinZ / secSize);
+    const maxSz = Math.floor((wantMaxZ - 1) / secSize);
+
+    const ring: Array<LodRingRequest & { dist2: number }> = [];
+    for (let sx = minSx; sx <= maxSx; sx++) {
+      const sMinX = sx * secSize;
+      const sMaxX = (sx + 1) * secSize;
+      for (let sz = minSz; sz <= maxSz; sz++) {
+        const sMinZ = sz * secSize;
+        const sMaxZ = (sz + 1) * secSize;
+        if (sMinX >= clipMinX && sMaxX <= clipMaxX && sMinZ >= clipMinZ && sMaxZ <= clipMaxZ) {
+          continue;
+        }
+        const dx = (sMinX + sMaxX) * 0.5 - centerX;
+        const dz = (sMinZ + sMaxZ) * 0.5 - centerZ;
+        ring.push({
+          key: `lod:${level}:${sx}:${sz}`,
+          level,
+          sx,
+          sz,
+          clipMinX,
+          clipMaxX,
+          clipMinZ,
+          clipMaxZ,
+          dist2: dx * dx + dz * dz,
+        });
+      }
+    }
+    ring.sort((a, b) => a.dist2 - b.dist2);
+    for (const { dist2: _, ...req } of ring) out.push(req);
+
+    clipMinX = Math.min(clipMinX, minSx * secSize);
+    clipMaxX = Math.max(clipMaxX, (maxSx + 1) * secSize);
+    clipMinZ = Math.min(clipMinZ, minSz * secSize);
+    clipMaxZ = Math.max(clipMaxZ, (maxSz + 1) * secSize);
+  }
+  return out;
 }
 
 export function clamp3dRadius(maxRadius: number): number {
@@ -307,7 +470,7 @@ function lookAtViewProj(
     fx * eye[0] + fy * eye[1] + fz * eye[2],
     1,
   ];
-  const p = perspective((60 * Math.PI) / 180, aspect, 0.25, 800, zeroToOne);
+  const p = perspective((60 * Math.PI) / 180, aspect, 0.25, 2400, zeroToOne);
   const out = new Float32Array(16);
   for (let c = 0; c < 4; c++) {
     for (let r = 0; r < 4; r++) {
@@ -483,7 +646,7 @@ async function createWebGpuBackend(
 
   const { opaquePipeline, cutoutPipeline, translucentPipeline } = built.pipelines;
   const uniformBuf = device.createBuffer({
-    size: 80,
+    size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
@@ -565,19 +728,25 @@ async function createWebGpuBackend(
         },
       });
     },
+    removeMesh(key) {
+      meshes.get(key)?.destroy();
+      meshes.delete(key);
+    },
     clearMeshes() {
       for (const m of meshes.values()) m.destroy();
       meshes.clear();
     },
     resize: resizeTargets,
-    render(viewProj, sun, sky) {
+    render(viewProj, sun, sky, fogColor, camPos) {
       if (destroyed || faulted || canvas.width === 0 || canvas.height === 0) return;
       if (canvas.width !== rtWidth || canvas.height !== rtHeight) {
         resizeTargets(canvas.width, canvas.height);
       }
-      const uniformData = new Float32Array(20);
+      const uniformData = new Float32Array(28);
       uniformData.set(viewProj, 0);
       uniformData.set(sun, 16);
+      uniformData.set(fogColor, 20);
+      uniformData.set(camPos, 24);
       device.queue.writeBuffer(uniformBuf, 0, uniformData);
 
       const swapView = ctx.getCurrentTexture().createView();
@@ -691,6 +860,8 @@ export async function mountBridge3D(opts: {
   radius?: number;
   controlMode?: ControlMode;
   fullbright?: FullbrightMode;
+  lodPreset?: LodPreset;
+  maxLodLevel?: number;
   onCanvasReplaced?: (next: HTMLCanvasElement) => void;
   onPositionChange: (x: number, y: number, z: number, yaw?: number, pitch?: number) => void;
   onError: (msg: string) => void;
@@ -704,6 +875,7 @@ export async function mountBridge3D(opts: {
     radius?: number;
     controlMode?: ControlMode;
     fullbright?: FullbrightMode;
+    lodPreset?: LodPreset;
   }) => void;
   destroy: () => void;
 }> {
@@ -788,6 +960,11 @@ export async function mountBridge3D(opts: {
   let night = opts.night;
   let controlMode: ControlMode = opts.controlMode ?? 'orbit';
   let fullbright: FullbrightMode = opts.fullbright ?? 'auto';
+  const maxLodLevel =
+    opts.maxLodLevel !== undefined && Number.isFinite(opts.maxLodLevel)
+      ? Math.max(0, Math.trunc(opts.maxLodLevel))
+      : 0;
+  let lodPreset: LodPreset = clampLodPreset(opts.lodPreset ?? 'off', maxLodLevel);
   let targetX = opts.x;
   let targetY = opts.y;
   let targetZ = opts.z;
@@ -799,13 +976,85 @@ export async function mountBridge3D(opts: {
   let pendingAreaKey = '';
   let scheduledAreaKey = '';
   let areaTimer: number | null = null;
-  const loadedChunks = new Set<string>();
+  let lastLodPlanKey = '';
+  const lodUploaded = new Map<string, string>();
+  const lodDesiredClips = new Map<string, string>();
+  const lodInFlight = new Set<string>();
+  let lodQueue: Array<{ req: LodRingRequest; clipKey: string }> = [];
   const keys = new Set<string>();
   const padActions = new Set<string>();
 
   const maxAllowed = Number.isFinite(opts.maxRadius) ? Math.max(1, Math.trunc(opts.maxRadius)) : 2;
   let reqRadius =
     opts.radius !== undefined ? clamp3dSettingRadius(opts.radius, maxAllowed) : clamp3dRadius(maxAllowed);
+
+  const clearLodState = (dropUploaded: boolean) => {
+    lastLodPlanKey = '';
+    lodQueue = [];
+    lodInFlight.clear();
+    if (dropUploaded) {
+      lodUploaded.clear();
+      lodDesiredClips.clear();
+    }
+  };
+
+  const pumpLodQueue = () => {
+    while (lodInFlight.size < MAX_IN_FLIGHT_LOD && lodQueue.length > 0) {
+      const next = lodQueue.shift()!;
+      const token = `${next.req.key}|${next.clipKey}`;
+      if (lodInFlight.has(token)) continue;
+      lodInFlight.add(token);
+      worker.postMessage({
+        type: 'lod',
+        key: next.req.key,
+        clipKey: next.clipKey,
+        epoch,
+        dim,
+        level: next.req.level,
+        sx: next.req.sx,
+        sz: next.req.sz,
+        clipMinX: next.req.clipMinX,
+        clipMaxX: next.req.clipMaxX,
+        clipMinZ: next.req.clipMinZ,
+        clipMaxZ: next.req.clipMaxZ,
+      });
+    }
+  };
+
+  const syncLod = (cx: number, cz: number) => {
+    const planKey = `${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}`;
+    if (planKey === lastLodPlanKey) return;
+    lastLodPlanKey = planKey;
+
+    const desired = planLodRingRequests(cx, cz, reqRadius, lodPreset, maxLodLevel);
+    lodDesiredClips.clear();
+    for (const req of desired) {
+      lodDesiredClips.set(
+        req.key,
+        `${req.clipMinX},${req.clipMaxX},${req.clipMinZ},${req.clipMaxZ}`,
+      );
+    }
+
+    let removedAny = false;
+    for (const key of [...lodUploaded.keys()]) {
+      if (!lodDesiredClips.has(key)) {
+        backend?.removeMesh(key);
+        lodUploaded.delete(key);
+        removedAny = true;
+      }
+    }
+    if (removedAny) markDirty();
+
+    const nextQueue: Array<{ req: LodRingRequest; clipKey: string }> = [];
+    for (const req of desired) {
+      const clipKey = lodDesiredClips.get(req.key)!;
+      if (lodUploaded.get(req.key) === clipKey) continue;
+      if (lodInFlight.has(`${req.key}|${clipKey}`)) continue;
+      nextQueue.push({ req, clipKey });
+    }
+    lodQueue = nextQueue;
+    pumpLodQueue();
+  };
 
   const clearAreaState = () => {
     if (areaTimer !== null) {
@@ -815,13 +1064,10 @@ export async function mountBridge3D(opts: {
     lastAreaKey = '';
     pendingAreaKey = '';
     scheduledAreaKey = '';
-    loadedChunks.clear();
   };
 
   const dispatchAreaMesh = (areaKey: string, reqEpoch: number, cx: number, cz: number) => {
     pendingAreaKey = areaKey;
-    loadedChunks.clear();
-    loadedChunks.add(areaKey);
     worker.postMessage({ type: 'mesh', key: 'active', areaKey, epoch: reqEpoch, dim, cx, cz, r: reqRadius });
   };
 
@@ -829,7 +1075,6 @@ export async function mountBridge3D(opts: {
     const cx = Math.floor(targetX / 16);
     const cz = Math.floor(targetZ / 16);
     const areaKey = `${dim}:${cx}:${cz}:${reqRadius}`;
-    if (areaKey === lastAreaKey || areaKey === pendingAreaKey) return;
 
     if (immediate) {
       if (areaTimer !== null) {
@@ -837,10 +1082,14 @@ export async function mountBridge3D(opts: {
         areaTimer = null;
       }
       scheduledAreaKey = '';
-      dispatchAreaMesh(areaKey, epoch, cx, cz);
+      if (areaKey !== lastAreaKey && areaKey !== pendingAreaKey) {
+        dispatchAreaMesh(areaKey, epoch, cx, cz);
+      }
+      syncLod(cx, cz);
       return;
     }
 
+    if (areaKey === lastAreaKey || areaKey === pendingAreaKey) return;
     if (areaKey === scheduledAreaKey && areaTimer !== null) return;
     if (areaTimer !== null) clearTimeout(areaTimer);
     scheduledAreaKey = areaKey;
@@ -852,8 +1101,10 @@ export async function mountBridge3D(opts: {
       const curCx = Math.floor(targetX / 16);
       const curCz = Math.floor(targetZ / 16);
       const curKey = `${dim}:${curCx}:${curCz}:${reqRadius}`;
-      if (curKey === lastAreaKey || curKey === pendingAreaKey) return;
-      dispatchAreaMesh(curKey, reqEpoch, curCx, curCz);
+      if (curKey !== lastAreaKey && curKey !== pendingAreaKey) {
+        dispatchAreaMesh(curKey, reqEpoch, curCx, curCz);
+      }
+      syncLod(curCx, curCz);
     }, 180);
   };
 
@@ -989,6 +1240,8 @@ export async function mountBridge3D(opts: {
           lastMeshData.cutoutCount,
         );
       }
+      clearLodState(true);
+      syncLod(Math.floor(targetX / 16), Math.floor(targetZ / 16));
       markDirty();
     } catch (err) {
       opts.onError(err instanceof Error ? err.message : 'WebGL2 fallback failed');
@@ -1032,6 +1285,29 @@ export async function mountBridge3D(opts: {
     } else if (ev.data.type === 'chunk_error') {
       if (pendingAreaKey) pendingAreaKey = '';
       opts.onError(ev.data.message);
+    } else if (ev.data.type === 'lod_chunk') {
+      const key = ev.data.key as string;
+      const clipKey = ev.data.clipKey as string;
+      lodInFlight.delete(`${key}|${clipKey}`);
+      if (lodDesiredClips.get(key) === clipKey) {
+        if (ev.data.indices.length === 0) {
+          backend?.removeMesh(key);
+        } else {
+          const { opaqueCount, cutoutCount } = computePassRanges(
+            ev.data.indices.length,
+            ev.data.opaqueIndexCount,
+            ev.data.cutoutIndexCount,
+          );
+          backend?.uploadMesh(key, ev.data.vertices, ev.data.indices, opaqueCount, cutoutCount);
+        }
+        lodUploaded.set(key, clipKey);
+        markDirty();
+      }
+      pumpLodQueue();
+    } else if (ev.data.type === 'lod_error') {
+      lodInFlight.delete(`${ev.data.key}|${ev.data.clipKey}`);
+      console.warn('[LOD]', ev.data.key, ev.data.message);
+      pumpLodQueue();
     }
   };
 
@@ -1170,7 +1446,10 @@ export async function mountBridge3D(opts: {
         backend.kind === 'webgpu',
       );
       const lighting = computeLighting(dim, night, fullbright);
-      backend.render(vp, new Float32Array(lighting.sun), lighting.sky);
+      const [fogStart, fogEnd] = computeFogRange(lodPreset, maxLodLevel);
+      const fogColor = new Float32Array([lighting.sky[0], lighting.sky[1], lighting.sky[2], fogStart]);
+      const camPos = new Float32Array([pose.eye[0], pose.eye[1], pose.eye[2], fogEnd]);
+      backend.render(vp, new Float32Array(lighting.sun), lighting.sky, fogColor, camPos);
     }
   };
   requestArea(true);
@@ -1182,11 +1461,13 @@ export async function mountBridge3D(opts: {
       const modeChanged = nextControlMode !== controlMode;
       const nextRadius =
         s.radius !== undefined ? clamp3dSettingRadius(s.radius, maxAllowed) : reqRadius;
+      const nextLod = s.lodPreset !== undefined ? clampLodPreset(s.lodPreset, maxLodLevel) : lodPreset;
       const dimChanged = s.dim !== dim;
       const radiusChanged = nextRadius !== reqRadius;
       dim = s.dim;
       night = s.night;
       reqRadius = nextRadius;
+      lodPreset = nextLod;
       if (s.fullbright) fullbright = s.fullbright;
 
       if (modeChanged) {
@@ -1218,10 +1499,12 @@ export async function mountBridge3D(opts: {
         epoch++;
         lastMeshData = null;
         clearAreaState();
+        clearLodState(true);
         backend?.clearMeshes();
       } else if (radiusChanged) {
         epoch++;
         clearAreaState();
+        clearLodState(false);
       }
       markDirty();
       requestArea(true);
@@ -1282,6 +1565,8 @@ function createWebGl2BackendWithDraw(
 
   const uViewProj = gl.getUniformLocation(prog, 'u_viewProj');
   const uSun = gl.getUniformLocation(prog, 'u_sun');
+  const uFogColor = gl.getUniformLocation(prog, 'u_fogColor');
+  const uCamPos = gl.getUniformLocation(prog, 'u_camPos');
   const uTranslucent = gl.getUniformLocation(prog, 'u_translucent');
   const uPass = gl.getUniformLocation(prog, 'u_pass');
   const meshes = new Map<string, GpuMesh & { vao: WebGLVertexArrayObject }>();
@@ -1332,6 +1617,10 @@ function createWebGl2BackendWithDraw(
         },
       });
     },
+    removeMesh(key) {
+      meshes.get(key)?.destroy();
+      meshes.delete(key);
+    },
     clearMeshes() {
       for (const m of meshes.values()) m.destroy();
       meshes.clear();
@@ -1339,7 +1628,7 @@ function createWebGl2BackendWithDraw(
     resize(w, h) {
       gl.viewport(0, 0, w, h);
     },
-    render(viewProj, sun, sky) {
+    render(viewProj, sun, sky, fogColor, camPos) {
       if (canvas.width === 0 || canvas.height === 0) return;
       if (canvas.width !== vpW || canvas.height !== vpH) {
         vpW = canvas.width;
@@ -1351,6 +1640,8 @@ function createWebGl2BackendWithDraw(
       gl.useProgram(prog);
       gl.uniformMatrix4fv(uViewProj, false, viewProj);
       gl.uniform4fv(uSun, sun);
+      if (uFogColor) gl.uniform4fv(uFogColor, fogColor);
+      if (uCamPos) gl.uniform4fv(uCamPos, camPos);
 
       gl.disable(gl.BLEND);
       gl.depthMask(true);

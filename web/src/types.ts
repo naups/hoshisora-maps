@@ -3,11 +3,13 @@ export type ViewMode = '2d' | '3d';
 export type ConnectionMode = 'ws' | 'sse' | 'offline';
 export type ControlMode = 'orbit' | 'invert' | 'spectate';
 export type FullbrightMode = 'auto' | 'on' | 'off';
+export type LodPreset = 'off' | 'near' | 'med' | 'far';
 
 export interface Settings3D {
   radius: number;
   controlMode: ControlMode;
   fullbright: FullbrightMode;
+  lodPreset: LodPreset;
 }
 
 export interface DimensionMeta {
@@ -39,6 +41,8 @@ export interface MapMetaResponse {
   world_border: WorldBorderInfo;
   assets_revision: string;
   max_3d_chunk_radius: number;
+  enable_3d_lod?: boolean;
+  max_3d_lod_level?: number;
 }
 
 export interface PublicMarker {
@@ -111,12 +115,25 @@ export function clamp3dSettingRadius(radius: number, maxRadius: number): number 
   return Math.min(cap, Math.max(1, Math.trunc(radius)));
 }
 
+export function lodPresetLevel(preset: LodPreset): number {
+  return preset === 'near' ? 1 : preset === 'med' ? 2 : preset === 'far' ? 3 : 0;
+}
+
+export function clampLodPreset(preset: LodPreset, maxLodLevel: number): LodPreset {
+  const maxL = Number.isFinite(maxLodLevel) ? Math.max(0, Math.trunc(maxLodLevel)) : 0;
+  const need = lodPresetLevel(preset);
+  if (need === 0 || maxL <= 0) return 'off';
+  if (need <= maxL) return preset;
+  return maxL >= 3 ? 'far' : maxL === 2 ? 'med' : 'near';
+}
+
 export function parse3dSettings(raw: string | null, maxRadius: number): Settings3D {
   const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 2;
   const defaults: Settings3D = {
     radius: Math.min(2, cap),
     controlMode: 'orbit',
     fullbright: 'auto',
+    lodPreset: 'med',
   };
   if (!raw) return defaults;
   try {
@@ -130,11 +147,15 @@ export function parse3dSettings(raw: string | null, maxRadius: number): Settings
       v.fullbright === 'auto' || v.fullbright === 'on' || v.fullbright === 'off'
         ? v.fullbright
         : defaults.fullbright;
+    const lodPreset: LodPreset =
+      v.lodPreset === 'off' || v.lodPreset === 'near' || v.lodPreset === 'med' || v.lodPreset === 'far'
+        ? v.lodPreset
+        : defaults.lodPreset;
     const radius =
       typeof v.radius === 'number' && Number.isFinite(v.radius)
         ? clamp3dSettingRadius(v.radius, cap)
         : defaults.radius;
-    return { radius, controlMode, fullbright };
+    return { radius, controlMode, fullbright, lodPreset };
   } catch {
     return defaults;
   }

@@ -3,9 +3,11 @@ import {
   clamp3dRadius,
   computeCameraPose,
   computeCameraVectors,
+  computeFogRange,
   computeLighting,
   computePassRanges,
   convertControlModeAnchor,
+  planLodRingRequests,
   selectCompatibleGlsl,
   selectCompatibleWgsl,
 } from '../src/bridge3d';
@@ -14,6 +16,7 @@ import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
 import {
   clamp3dSettingRadius,
+  clampLodPreset,
   formatHash,
   normalizeDimSlug,
   parse3dSettings,
@@ -159,45 +162,68 @@ describe('2D pixel snapping and saved view persistence', () => {
     expect(parseSavedView(null)).toBeNull();
   });
 
-  test('guards against stale 8-float WGSL/GLSL shaders missing 12-float attributes', () => {
+  test('guards against stale WGSL/GLSL shaders missing 12-float attributes or fog uniforms', () => {
     const oldWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>) {}';
-    expect(selectCompatibleWgsl(oldWgsl)).toContain('@location(3)');
+    expect(selectCompatibleWgsl(oldWgsl)).toContain('fogColor');
 
-    const newWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
+    const preLodWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
+    expect(selectCompatibleWgsl(preLodWgsl)).toContain('fogColor');
+
+    const newWgsl = 'struct Uniforms { fogColor: vec4<f32> }; @vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
     expect(selectCompatibleWgsl(newWgsl)).toBe(newWgsl);
 
     const oldGlsl = 'layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;';
     expect(selectCompatibleGlsl(oldGlsl, 'void main(){}').vert).toContain('a_tile_rect');
 
-    const newGlsl = 'layout(location=2) in vec4 a_tile_rect;';
-    expect(selectCompatibleGlsl(newGlsl, 'frag')).toEqual({ vert: newGlsl, frag: 'frag' });
+    const preLodVert = 'layout(location=2) in vec4 a_tile_rect;';
+    expect(selectCompatibleGlsl(preLodVert, 'void main(){}').frag).toContain('u_fogColor');
+
+    const newFrag = 'uniform vec4 u_fogColor; void main(){}';
+    expect(selectCompatibleGlsl(preLodVert, newFrag)).toEqual({ vert: preLodVert, frag: newFrag });
   });
 });
 
 describe('3D lighting, settings, and camera mode helpers', () => {
-  test('computeLighting handles The End Day/Night and fullbright overrides', () => {
+  test('computeLighting handles Overworld, Nether, and The End Day/Night/Fullbright', () => {
     const endDay = computeLighting('the_end', false, 'auto');
     expect(endDay.sun[2]).toBe(1.0);
     expect(endDay.sun[3]).toBe(1.0);
-    expect(endDay.sky[0]).toBeGreaterThan(0.25);
-    expect(endDay.sky[2]).toBeGreaterThan(0.35);
+    expect(endDay.sky).toEqual([0.36, 0.28, 0.44]);
 
     const endNight = computeLighting('minecraft:the_end', true, 'auto');
     expect(endNight.sun[2]).toBe(0.0);
     expect(endNight.sun[3]).toBe(0.82);
-    expect(endNight.sky[0]).toBeLessThan(0.1);
+    expect(endNight.sky).toEqual([0.06, 0.04, 0.09]);
 
     const overworldDay = computeLighting('overworld', false, 'auto');
     expect(overworldDay.sun[2]).toBe(0.0);
     expect(overworldDay.sun[3]).toBe(1.0);
+    expect(overworldDay.sky).toEqual([0.38, 0.62, 0.92]);
 
-    const overworldNight = computeLighting('overworld', true, 'auto');
+    const overworldNight = computeLighting('overworld', true, 'off');
     expect(overworldNight.sun[2]).toBe(0.0);
     expect(overworldNight.sun[3]).toBe(0.32);
+    expect(overworldNight.sky).toEqual([0.03, 0.05, 0.1]);
 
     const forcedOn = computeLighting('overworld', true, 'on');
     expect(forcedOn.sun[2]).toBe(1.0);
     expect(forcedOn.sun[3]).toBe(1.0);
+    expect(forcedOn.sky).toEqual([0.38, 0.62, 0.92]);
+
+    const netherDay = computeLighting('the_nether', false, 'auto');
+    expect(netherDay.sun[2]).toBe(0.0);
+    expect(netherDay.sun[3]).toBe(1.0);
+    expect(netherDay.sky).toEqual([0.22, 0.06, 0.05]);
+
+    const netherNight = computeLighting('minecraft:the_nether', true, 'off');
+    expect(netherNight.sun[2]).toBe(0.0);
+    expect(netherNight.sun[3]).toBe(0.32);
+    expect(netherNight.sky).toEqual([0.12, 0.03, 0.03]);
+
+    const netherFullbright = computeLighting('the_nether', true, 'on');
+    expect(netherFullbright.sun[2]).toBe(1.0);
+    expect(netherFullbright.sun[3]).toBe(1.0);
+    expect(netherFullbright.sky).toEqual([0.38, 0.14, 0.12]);
 
     const endForcedOff = computeLighting('the_end', false, 'off');
     expect(endForcedOff.sun[2]).toBe(0.0);
@@ -208,20 +234,105 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(endNightForcedOff.sun[3]).toBe(0.82);
   });
 
-  test('validates and clamps persisted 3D settings', () => {
+  test('validates and clamps persisted 3D settings including lodPreset', () => {
     expect(clamp3dSettingRadius(6, 4)).toBe(4);
     expect(clamp3dSettingRadius(0, 4)).toBe(1);
     expect(clamp3dSettingRadius(Number.NaN, 4)).toBe(2);
 
-    expect(parse3dSettings(null, 4)).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
-    expect(parse3dSettings(null, 1)).toEqual({ radius: 1, controlMode: 'orbit', fullbright: 'auto' });
+    expect(clampLodPreset('far', 3)).toBe('far');
+    expect(clampLodPreset('far', 2)).toBe('med');
+    expect(clampLodPreset('med', 1)).toBe('near');
+    expect(clampLodPreset('near', 0)).toBe('off');
+    expect(clampLodPreset('off', 3)).toBe('off');
+
+    expect(parse3dSettings(null, 4)).toEqual({
+      radius: 2,
+      controlMode: 'orbit',
+      fullbright: 'auto',
+      lodPreset: 'med',
+    });
+    expect(parse3dSettings(null, 1)).toEqual({
+      radius: 1,
+      controlMode: 'orbit',
+      fullbright: 'auto',
+      lodPreset: 'med',
+    });
     expect(
-      parse3dSettings(JSON.stringify({ radius: 4, controlMode: 'spectate', fullbright: 'on' }), 4),
-    ).toEqual({ radius: 4, controlMode: 'spectate', fullbright: 'on' });
+      parse3dSettings(
+        JSON.stringify({ radius: 4, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' }),
+        4,
+      ),
+    ).toEqual({ radius: 4, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' });
     expect(
-      parse3dSettings(JSON.stringify({ radius: 4, controlMode: 'bogus', fullbright: 'nope' }), 2),
-    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
-    expect(parse3dSettings('{bad', 4)).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto' });
+      parse3dSettings(JSON.stringify({ lodPreset: 'off' }), 2),
+    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'off' });
+    expect(
+      parse3dSettings(
+        JSON.stringify({ radius: 4, controlMode: 'bogus', fullbright: 'nope', lodPreset: 'ultra' }),
+        2,
+      ),
+    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'med' });
+    expect(parse3dSettings('{bad', 4)).toEqual({
+      radius: 2,
+      controlMode: 'orbit',
+      fullbright: 'auto',
+      lodPreset: 'med',
+    });
+  });
+
+  test('plans concentric Voxy LOD rings and fog horizon cleanly', () => {
+    expect(planLodRingRequests(0, 0, 2, 'off', 3)).toEqual([]);
+    expect(planLodRingRequests(0, 0, 2, 'med', 0)).toEqual([]);
+    expect(computeFogRange('off', 3)).toEqual([0, 0]);
+    expect(computeFogRange('med', 0)).toEqual([0, 0]);
+
+    const near = planLodRingRequests(0, 0, 2, 'near', 3);
+    expect(near.every((r) => r.level === 1)).toBe(true);
+    // L1 covers [-12..12] chunks = [-192..208) blocks => 64-block sections sx,sz in [-3..3] (7x7 = 49)
+    expect(near).toHaveLength(49);
+    expect(near[0]).toMatchObject({
+      level: 1,
+      clipMinX: -32,
+      clipMaxX: 48,
+      clipMinZ: -32,
+      clipMaxZ: 48,
+    });
+    expect(computeFogRange('near', 3)).toEqual([192 * 0.58, 192 * 0.98]);
+
+    const med = planLodRingRequests(0, 0, 2, 'med', 3);
+    const medL1 = med.filter((r) => r.level === 1);
+    const medL2 = med.filter((r) => r.level === 2);
+    expect(medL1).toHaveLength(49);
+    // L1 grid [-192, 256) encloses L2 sx,sz in [-1..1] (9 of 49 sections skipped => 40 remaining)
+    expect(medL2).toHaveLength(40);
+    expect(med[0]!.level).toBe(1);
+    expect(med[medL1.length]!.level).toBe(2);
+    expect(medL2[0]).toMatchObject({
+      clipMinX: -192,
+      clipMaxX: 256,
+      clipMinZ: -192,
+      clipMaxZ: 256,
+    });
+    expect(computeFogRange('med', 3)).toEqual([384 * 0.58, 384 * 0.98]);
+
+    const far = planLodRingRequests(-5, 9, 3, 'far', 3);
+    const levels = new Set(far.map((r) => r.level));
+    expect(levels).toEqual(new Set([1, 2, 3]));
+    for (const r of far) {
+      const secSize = 32 * (1 << r.level);
+      const insideClip =
+        r.sx * secSize >= r.clipMinX &&
+        (r.sx + 1) * secSize <= r.clipMaxX &&
+        r.sz * secSize >= r.clipMinZ &&
+        (r.sz + 1) * secSize <= r.clipMaxZ;
+      expect(insideClip).toBe(false);
+    }
+    expect(computeFogRange('far', 3)).toEqual([768 * 0.58, 768 * 0.98]);
+
+    // Clamping to maxLodLevel < preset
+    const clamped = planLodRingRequests(0, 0, 2, 'far', 1);
+    expect(clamped.every((r) => r.level === 1)).toBe(true);
+    expect(computeFogRange('far', 1)).toEqual([192 * 0.58, 192 * 0.98]);
   });
 
   test('computes view vectors and preserves camera position across orbit/spectate transitions', () => {

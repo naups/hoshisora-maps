@@ -42,7 +42,7 @@ fn bits_for_palette(palette_len: usize) -> u8 {
     }
 }
 
-fn pack_indices(indices: &[u16], bits: u8) -> Vec<u8> {
+pub(crate) fn pack_indices(indices: &[u16], bits: u8) -> Vec<u8> {
     if bits == 0 {
         return Vec::new();
     }
@@ -62,7 +62,7 @@ fn pack_indices(indices: &[u16], bits: u8) -> Vec<u8> {
     out
 }
 
-fn unpack_indices(buf: &[u8], count: usize, bits: u8) -> Result<Vec<u16>, ProtocolError> {
+pub(crate) fn unpack_indices(buf: &[u8], count: usize, bits: u8) -> Result<Vec<u16>, ProtocolError> {
     if bits == 0 {
         return Ok(vec![0u16; count]);
     }
@@ -297,6 +297,7 @@ pub struct BlockModelDef {
     pub pass: RenderPass,
     pub is_full_cube: bool,
     pub opaque: bool,
+    pub submerged: bool,
     pub light_emission: u8,
     pub tint: TintKind,
     pub cuboids: Vec<ModelCuboid>,
@@ -323,7 +324,7 @@ impl AtlasModelsBin {
         for m in &self.models {
             out.extend_from_slice(&m.id.to_le_bytes());
             out.push(m.pass as u8);
-            let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1);
+            let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((m.submerged as u8) << 2);
             out.push(flags);
             out.push(m.light_emission);
             let (tint_tag, tint_rgb) = match m.tint {
@@ -405,6 +406,7 @@ impl AtlasModelsBin {
             let flags = buf[pos + 3];
             let is_full_cube = flags & 1 != 0;
             let opaque = flags & 2 != 0;
+            let submerged = flags & 4 != 0;
             let light_emission = buf[pos + 4];
             let tint_tag = buf[pos + 5];
             let tint_rgb = u32::from_le_bytes([buf[pos + 6], buf[pos + 7], buf[pos + 8], 0]);
@@ -485,6 +487,7 @@ impl AtlasModelsBin {
                 pass,
                 is_full_cube,
                 opaque,
+                submerged,
                 light_emission,
                 tint,
                 cuboids,
@@ -547,39 +550,54 @@ mod tests {
         let bin = AtlasModelsBin {
             atlas_width: 512,
             atlas_height: 512,
-            models: vec![BlockModelDef {
-                id: 42,
-                pass: RenderPass::Cutout,
-                is_full_cube: false,
-                opaque: false,
-                light_emission: 13,
-                tint: TintKind::Grass,
-                cuboids: vec![ModelCuboid {
-                    from: [0.0, 0.0, 0.0],
-                    to: [1.0, 0.5, 1.0],
-                    faces: [
-                        Some(FaceUv {
-                            u0: 0.0,
-                            v0: 0.0,
-                            u1: 0.0625,
-                            v1: 0.0625,
-                            tint: true,
-                            cull_face: 0,
-                        }),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    ],
-                    rot_axis: 2,
-                    rot_angle: 90.0,
-                    rot_origin: [0.5, 0.5, 0.5],
-                }],
-            }],
+            models: vec![
+                BlockModelDef {
+                    id: 42,
+                    pass: RenderPass::Cutout,
+                    is_full_cube: false,
+                    opaque: false,
+                    submerged: true,
+                    light_emission: 13,
+                    tint: TintKind::Grass,
+                    cuboids: vec![ModelCuboid {
+                        from: [0.0, 0.0, 0.0],
+                        to: [1.0, 0.5, 1.0],
+                        faces: [
+                            Some(FaceUv {
+                                u0: 0.0,
+                                v0: 0.0,
+                                u1: 0.0625,
+                                v1: 0.0625,
+                                tint: true,
+                                cull_face: 0,
+                            }),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        ],
+                        rot_axis: 2,
+                        rot_angle: 90.0,
+                        rot_origin: [0.5, 0.5, 0.5],
+                    }],
+                },
+                BlockModelDef {
+                    id: 43,
+                    pass: RenderPass::Opaque,
+                    is_full_cube: true,
+                    opaque: true,
+                    submerged: false,
+                    light_emission: 0,
+                    tint: TintKind::None,
+                    cuboids: Vec::new(),
+                },
+            ],
         };
         let enc = bin.encode().unwrap();
         let dec = AtlasModelsBin::decode(&enc).unwrap();
         assert_eq!(dec, bin);
+        assert!(dec.models[0].submerged);
+        assert!(!dec.models[1].submerged);
     }
 }

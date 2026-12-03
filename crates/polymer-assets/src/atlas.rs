@@ -4,9 +4,9 @@ use crate::lut2d::{
     linear_srgb_average,
 };
 use crate::model::{
-    FACE_UP, ResolvedModel, canonicalize_key, is_air_id, is_non_opaque_vanilla,
-    is_submerged_plant_id, is_water_fluid_block, is_water_texture, parse_canonical_key,
-    resolve_block_model,
+    FACE_EAST, FACE_NORTH, FACE_SOUTH, FACE_UP, FACE_WEST, ResolvedModel, canonicalize_key,
+    is_air_id, is_non_opaque_vanilla, is_submerged_plant_id, is_water_fluid_block,
+    is_water_texture, parse_canonical_key, resolve_block_model,
 };
 use crate::pack::{LayeredAssetSource, normalize_namespaced_id, resolve_asset_path};
 use hoshisora_protocol::{
@@ -97,7 +97,9 @@ const COMMON_VANILLA_BLOCKS: &[&str] = &[
     "minecraft:poppy",
     "minecraft:sugar_cane",
     "minecraft:seagrass",
+    "minecraft:tall_seagrass",
     "minecraft:kelp",
+    "minecraft:kelp_plant",
     "minecraft:moss_block",
     "minecraft:sculk",
     "minecraft:tuff",
@@ -233,6 +235,7 @@ impl AssetRegistry {
             pass: RenderPass::Cutout,
             is_full_cube: false,
             opaque: false,
+            submerged: false,
             light_emission: 0,
             tint: TintKind::None,
             cuboids: Vec::new(),
@@ -242,6 +245,7 @@ impl AssetRegistry {
         let fallback_model_id = 1u16;
         let mut fallback_lut = BlockColorInfo::DEFAULT_SOLID;
         fallback_lut.rgba = fallback_slot.avg_rgba;
+        fallback_lut.side_rgba = fallback_slot.avg_rgba;
         lut.push(fallback_lut);
         models.push(make_fallback_cube_def(fallback_model_id, fallback_slot, grid));
 
@@ -259,9 +263,7 @@ impl AssetRegistry {
                 &tex_to_slot,
                 grid,
             );
-            let (base_id, _) = parse_canonical_key(&key);
-            key_to_id.entry(base_id.to_string()).or_insert(id);
-            key_to_id.insert(key, id);
+            register_key_id(&mut key_to_id, key, id);
             lut.push(color_info);
             models.push(def);
         }
@@ -300,10 +302,11 @@ impl AssetRegistry {
         if let Some(&id) = self.key_to_id.get(&canon) {
             return id;
         }
-        let (base_id, _) = parse_canonical_key(&canon);
+        let (base_id, props) = parse_canonical_key(&canon);
         if is_air_id(base_id) {
             return AIR_MODEL_ID;
         }
+        let is_waterlogged = props.get("waterlogged").is_some_and(|v| v == "true");
 
         let manifest_entry = self
             .manifest_blocks
@@ -337,8 +340,7 @@ impl AssetRegistry {
                 &self.tex_to_slot,
                 grid,
             );
-            self.key_to_id.entry(base_id.to_string()).or_insert(id);
-            self.key_to_id.insert(canon, id);
+            register_key_id(&mut self.key_to_id, canon, id);
             self.lut.push(color_info);
             self.models_bin_data.models.push(def);
 
@@ -346,6 +348,47 @@ impl AssetRegistry {
                 tracing::warn!("failed to re-encode asset outputs on dynamic resolve: {err}");
             }
             return id;
+        }
+
+        if is_waterlogged {
+            let wl_base_key = format!("{base_id}[waterlogged=true]");
+            if let Some(&wl_id) = self.key_to_id.get(&wl_base_key) {
+                self.key_to_id.insert(canon, wl_id);
+                return wl_id;
+            }
+            if let Some(&base_model_id) = self.key_to_id.get(base_id) {
+                if self.is_model_submerged(base_model_id) {
+                    self.key_to_id.insert(canon, base_model_id);
+                    return base_model_id;
+                }
+                if self.models_bin_data.models.len() < usize::from(HIDDEN_SOLID_MODEL_ID) {
+                    let id = self.models_bin_data.models.len() as u16;
+                    let mut cloned_def =
+                        self.models_bin_data.models[usize::from(base_model_id)].clone();
+                    cloned_def.id = id;
+                    cloned_def.submerged = true;
+                    let cloned_lut = *self.lut_by_id(base_model_id);
+                    self.key_to_id.insert(wl_base_key, id);
+                    self.key_to_id.insert(canon, id);
+                    self.lut.push(cloned_lut);
+                    self.models_bin_data.models.push(cloned_def);
+                    if let Err(err) = self.reencode_outputs(false) {
+                        tracing::warn!(
+                            "failed to re-encode asset outputs on waterlogged clone: {err}"
+                        );
+                    }
+                    return id;
+                }
+            }
+            return self.fallback_model_id;
+        }
+
+        if props.contains_key("waterlogged") {
+            let dry_key = format_key_without_prop(base_id, &props, "waterlogged");
+            if let Some(&dry_id) = self.key_to_id.get(&dry_key) {
+                self.key_to_id.insert(canon, dry_id);
+                return dry_id;
+            }
         }
 
         if let Some(&base_model_id) = self.key_to_id.get(base_id) {
@@ -366,14 +409,39 @@ impl AssetRegistry {
         if let Some(&id) = self.key_to_id.get(&canon) {
             return id;
         }
-        let (base_id, _) = parse_canonical_key(&canon);
+        let (base_id, props) = parse_canonical_key(&canon);
         if is_air_id(base_id) {
             return AIR_MODEL_ID;
+        }
+        if props.get("waterlogged").is_some_and(|v| v == "true") {
+            let wl_key = format!("{base_id}[waterlogged=true]");
+            if let Some(&id) = self.key_to_id.get(&wl_key) {
+                return id;
+            }
+            if let Some(&id) = self.key_to_id.get(base_id)
+                && self.is_model_submerged(id)
+            {
+                return id;
+            }
+            return self.fallback_model_id;
+        }
+        if props.contains_key("waterlogged") {
+            let dry_key = format_key_without_prop(base_id, &props, "waterlogged");
+            if let Some(&id) = self.key_to_id.get(&dry_key) {
+                return id;
+            }
         }
         if let Some(&id) = self.key_to_id.get(base_id) {
             return id;
         }
         self.fallback_model_id
+    }
+
+    fn is_model_submerged(&self, id: u16) -> bool {
+        self.models_bin_data
+            .models
+            .get(usize::from(id))
+            .is_some_and(|m| m.submerged)
     }
 
     #[must_use]
@@ -529,6 +597,7 @@ fn collect_candidate_keys(
                 let block_id = format!("minecraft:{name}");
                 blockstate_bases.insert(block_id.clone());
                 keys.insert(block_id.clone());
+                seed_waterlogged_variants(&block_id, &mut keys);
                 if has_manifest {
                     continue;
                 }
@@ -552,6 +621,7 @@ fn collect_candidate_keys(
     for &common in COMMON_VANILLA_BLOCKS {
         blockstate_bases.insert(common.to_string());
         keys.insert(common.to_string());
+        seed_waterlogged_variants(common, &mut keys);
     }
 
     // Register Polymer item-wrapped blocks (e.g. polydecorations:*, tsa:*) not covered by blockstates
@@ -590,6 +660,113 @@ fn parse_asset_entry<'a>(path: &'a str, kind_prefix: &str, ext: &str) -> Option<
     Some((ns, name))
 }
 
+fn register_key_id(key_to_id: &mut HashMap<String, u16>, key: String, id: u16) {
+    let (base_id, props) = parse_canonical_key(&key);
+    if props.get("waterlogged").is_some_and(|v| v == "true") {
+        key_to_id
+            .entry(format!("{base_id}[waterlogged=true]"))
+            .or_insert(id);
+    } else {
+        key_to_id.entry(base_id.to_string()).or_insert(id);
+    }
+    key_to_id.insert(key, id);
+}
+
+fn format_key_without_prop(
+    base_id: &str,
+    props: &BTreeMap<String, String>,
+    omit: &str,
+) -> String {
+    let remaining: Vec<(&str, &str)> = props
+        .iter()
+        .filter(|(k, _)| k.as_str() != omit)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if remaining.is_empty() {
+        return base_id.to_string();
+    }
+    let mut out = String::with_capacity(base_id.len() + remaining.len() * 16 + 2);
+    out.push_str(base_id);
+    out.push('[');
+    for (i, (k, v)) in remaining.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out.push(']');
+    out
+}
+
+fn is_waterloggable_vanilla_path(path: &str) -> bool {
+    path.ends_with("_slab")
+        || path.ends_with("_stairs")
+        || path.ends_with("_fence")
+        || path.ends_with("_wall")
+        || path.ends_with("_trapdoor")
+        || path.ends_with("_sign")
+        || path.ends_with("_hanging_sign")
+        || path.ends_with("_rail")
+        || path == "rail"
+        || path.ends_with("_candle")
+        || path == "candle"
+        || path.ends_with("_coral")
+        || path.ends_with("_coral_fan")
+        || path.ends_with("_coral_wall_fan")
+        || path.ends_with("_amethyst_bud")
+        || path == "amethyst_cluster"
+        || path.ends_with("_pane")
+        || path.ends_with("_grate")
+        || path.ends_with("_chest")
+        || matches!(
+            path,
+            "chest"
+                | "lantern"
+                | "soul_lantern"
+                | "iron_bars"
+                | "ladder"
+                | "scaffolding"
+                | "conduit"
+                | "campfire"
+                | "soul_campfire"
+                | "mangrove_roots"
+                | "pointed_dripstone"
+                | "big_dripleaf"
+                | "big_dripleaf_stem"
+                | "small_dripleaf"
+                | "glow_lichen"
+                | "sculk_vein"
+                | "sculk_sensor"
+                | "calibrated_sculk_sensor"
+                | "sculk_shrieker"
+                | "bell"
+                | "decorated_pot"
+                | "heavy_core"
+                | "chain"
+                | "iron_chain"
+                | "lightning_rod"
+                | "sea_pickle"
+        )
+}
+
+fn seed_waterlogged_variants(block_id: &str, keys: &mut BTreeSet<String>) {
+    let path = block_id.split_once(':').map_or(block_id, |(_, p)| p);
+    if !is_waterloggable_vanilla_path(path) {
+        return;
+    }
+    if path.ends_with("_slab") {
+        keys.insert(format!("{block_id}[type=bottom]"));
+        keys.insert(format!("{block_id}[type=top]"));
+        keys.insert(format!("{block_id}[type=double]"));
+        keys.insert(format!("{block_id}[type=bottom,waterlogged=true]"));
+        keys.insert(format!("{block_id}[type=top,waterlogged=true]"));
+    } else {
+        keys.insert(format!("{block_id}[waterlogged=true]"));
+    }
+}
+
 fn collect_blockstate_variant_keys(
     block_id: &str,
     bs_json: &Value,
@@ -599,7 +776,10 @@ fn collect_blockstate_variant_keys(
     let Some(variants) = bs_json.get("variants").and_then(Value::as_object) else {
         return;
     };
-    for selector in variants.keys().take(limit) {
+    for (idx, selector) in variants.keys().enumerate() {
+        if idx >= limit && !selector.contains("waterlogged=true") {
+            continue;
+        }
         if selector.is_empty() {
             out.insert(block_id.to_string());
         } else {
@@ -725,6 +905,7 @@ fn make_fallback_cube_def(id: u16, slot: TextureSlot, grid: AtlasGrid) -> BlockM
         pass: RenderPass::Opaque,
         is_full_cube: true,
         opaque: true,
+        submerged: false,
         light_emission: 0,
         tint: TintKind::None,
         cuboids: vec![ModelCuboid {
@@ -865,7 +1046,31 @@ fn build_model_and_lut(
         rgba[3] = rgba[3].min(178);
     }
 
+    let mut side_rgba = resolved
+        .cuboids
+        .iter()
+        .flat_map(|c| {
+            [FACE_NORTH, FACE_SOUTH, FACE_EAST, FACE_WEST]
+                .into_iter()
+                .filter_map(|idx| c.faces[idx].as_ref())
+        })
+        .find_map(|f| {
+            let norm_tex = normalize_namespaced_id(&f.tex_id);
+            tex_to_slot.get(&norm_tex).map(|s| s.avg_rgba)
+        })
+        .unwrap_or(rgba);
+    if is_water_fluid {
+        side_rgba[3] = side_rgba[3].min(178);
+    }
+
     let is_water = is_water_fluid || is_submerged_plant_id(base_id) || tint == TintKind::Water;
+    let submerged = is_water_fluid
+        || is_submerged_plant_id(base_id)
+        || match props.get("waterlogged").map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => manifest_entry.is_some_and(|m| m.waterlogged),
+        };
 
     let is_translucent = pass == RenderPass::Translucent || is_water;
     let is_foliage = matches!(
@@ -889,6 +1094,7 @@ fn build_model_and_lut(
         pass,
         is_full_cube,
         opaque: is_opaque,
+        submerged,
         light_emission,
         tint,
         cuboids,
@@ -896,6 +1102,7 @@ fn build_model_and_lut(
 
     let color_info = BlockColorInfo {
         rgba,
+        side_rgba,
         tint,
         is_air: false,
         is_water,
@@ -1430,6 +1637,266 @@ mod tests {
             assert!(!lut.is_opaque, "{translucent_key}");
             assert!(lut.is_translucent, "{translucent_key}");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn kelp_and_seagrass_are_submerged_water_and_untinted() {
+        let builtin_reg = AssetRegistry::build(None, None, None).unwrap();
+        let decoded_builtin = AtlasModelsBin::decode(builtin_reg.models_bin()).unwrap();
+        for key in [
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+        ] {
+            let id = builtin_reg.lookup_id(key);
+            assert_ne!(id, AIR_MODEL_ID, "{key}");
+            assert_ne!(id, builtin_reg.fallback_model_id, "{key}");
+            let lut = builtin_reg.lut_by_id(id);
+            assert!(lut.is_water, "{key} should set is_water=true");
+            let model = decoded_builtin.models.iter().find(|m| m.id == id).unwrap();
+            assert!(model.submerged, "{key} should set submerged=true");
+            assert!(!model.cuboids.is_empty(), "{key}");
+            for c in &model.cuboids {
+                for f in c.faces.iter().flatten() {
+                    assert!(!f.tint, "{key} face should stay untinted");
+                }
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_kelp_seagrass_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/models/block")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/textures/block")).unwrap();
+
+        let mut plant_img = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        plant_img.put_pixel(4, 4, Rgba([40, 140, 45, 255]));
+        let plant_png = encode_rgba_png(&plant_img);
+        for tex in ["kelp", "kelp_plant", "seagrass", "tall_seagrass_top"] {
+            std::fs::write(
+                tmp_dir.join(format!("assets/minecraft/textures/block/{tex}.png")),
+                &plant_png,
+            )
+            .unwrap();
+        }
+        for (bs, model_body) in [
+            ("kelp", r#"{"parent":"minecraft:block/cross","textures":{"cross":"minecraft:block/kelp"}}"#),
+            ("kelp_plant", r#"{"parent":"minecraft:block/cross","textures":{"cross":"minecraft:block/kelp_plant"}}"#),
+            ("seagrass", r##"{"textures":{"t":"minecraft:block/seagrass"},"elements":[{"from":[0,0,4],"to":[16,16,4],"faces":{"north":{"texture":"#t"},"south":{"texture":"#t"}}}]}"##),
+            ("tall_seagrass", r##"{"textures":{"t":"minecraft:block/tall_seagrass_top"},"elements":[{"from":[0,0,4],"to":[16,16,4],"faces":{"north":{"texture":"#t"},"south":{"texture":"#t"}}}]}"##),
+        ] {
+            std::fs::write(
+                tmp_dir.join(format!("assets/minecraft/blockstates/{bs}.json")),
+                format!(r#"{{"variants":{{"":{{"model":"minecraft:block/{bs}"}}}}}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                tmp_dir.join(format!("assets/minecraft/models/block/{bs}.json")),
+                model_body,
+            )
+            .unwrap();
+        }
+
+        let reg = AssetRegistry::build(Some(&tmp_dir), None, None).unwrap();
+        let decoded = AtlasModelsBin::decode(reg.models_bin()).unwrap();
+        for key in [
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+        ] {
+            let id = reg.lookup_id(key);
+            let lut = reg.lut_by_id(id);
+            assert!(lut.is_water, "{key}");
+            let model = decoded.models.iter().find(|m| m.id == id).unwrap();
+            assert!(model.submerged, "{key}");
+            assert_eq!(model.pass, RenderPass::Cutout, "{key}");
+            for c in &model.cuboids {
+                for f in c.faces.iter().flatten() {
+                    assert!(!f.tint, "{key} face should stay untinted");
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn waterlogged_slab_resolves_distinct_submerged_model() {
+        let mut manifest_blocks = BTreeMap::new();
+        manifest_blocks.insert(
+            "demo:bench".into(),
+            BlockAppearanceEntry {
+                visual_kind: VisualKind::DisplayEntity,
+                client_blockstate: None,
+                model_id: None,
+                textures: BTreeMap::from([("all".into(), "minecraft:block/oak_planks".into())]),
+                tint: TintKind::None,
+                light_emission: 0,
+                opaque: false,
+                waterlogged: false,
+            },
+        );
+        let manifest = BlockAppearanceManifest {
+            schema_version: 1,
+            mc_version: "26.2".into(),
+            generated_at: 1_796_130_000,
+            blocks: manifest_blocks,
+        };
+
+        let mut registry = AssetRegistry::build(None, None, Some(&manifest)).unwrap();
+
+        let dry_slab_id = registry.lookup_id("minecraft:oak_slab[type=bottom,waterlogged=false]");
+        let wl_slab_id = registry.lookup_id("minecraft:oak_slab[type=bottom,waterlogged=true]");
+        assert_ne!(dry_slab_id, AIR_MODEL_ID);
+        assert_ne!(dry_slab_id, registry.fallback_model_id);
+        assert_ne!(wl_slab_id, AIR_MODEL_ID);
+        assert_ne!(wl_slab_id, registry.fallback_model_id);
+        assert_ne!(wl_slab_id, dry_slab_id);
+
+        let dry_top_id = registry.lookup_id("minecraft:oak_slab[type=top,waterlogged=false]");
+        let wl_top_id = registry.lookup_id("minecraft:oak_slab[type=top,waterlogged=true]");
+        assert_ne!(dry_top_id, dry_slab_id);
+        assert_ne!(wl_top_id, dry_top_id);
+
+        let decoded = AtlasModelsBin::decode(registry.models_bin()).unwrap();
+        let dry_slab = decoded.models.iter().find(|m| m.id == dry_slab_id).unwrap();
+        let wl_slab = decoded.models.iter().find(|m| m.id == wl_slab_id).unwrap();
+        let dry_top = decoded.models.iter().find(|m| m.id == dry_top_id).unwrap();
+        let wl_top = decoded.models.iter().find(|m| m.id == wl_top_id).unwrap();
+        assert!(!dry_slab.submerged);
+        assert!(wl_slab.submerged);
+        assert!(!dry_top.submerged);
+        assert!(wl_top.submerged);
+        assert!((dry_top.cuboids[0].from[1] - 0.5).abs() < 1e-4);
+        assert!((wl_top.cuboids[0].from[1] - 0.5).abs() < 1e-4);
+
+        // Unseeded waterlogged key must NOT collapse onto dry base model in lookup_id,
+        // and resolve_or_fallback registers a distinct submerged=true model.
+        let dry_bench_id = registry.lookup_id("demo:bench");
+        assert_ne!(registry.lookup_id("demo:bench[waterlogged=true]"), dry_bench_id);
+        assert_eq!(registry.lookup_id("demo:bench[waterlogged=false]"), dry_bench_id);
+
+        let wl_bench_id = registry.resolve_or_fallback("demo:bench[waterlogged=true]");
+        assert_ne!(wl_bench_id, dry_bench_id);
+        assert_ne!(wl_bench_id, registry.fallback_model_id);
+
+        let spruce_dry_id =
+            registry.resolve_or_fallback("minecraft:spruce_slab[type=bottom,waterlogged=false]");
+        let spruce_wl_id =
+            registry.resolve_or_fallback("minecraft:spruce_slab[type=bottom,waterlogged=true]");
+        assert_ne!(spruce_wl_id, spruce_dry_id);
+
+        let decoded_after = AtlasModelsBin::decode(registry.models_bin()).unwrap();
+        assert!(!decoded_after.models.iter().find(|m| m.id == dry_bench_id).unwrap().submerged);
+        assert!(decoded_after.models.iter().find(|m| m.id == wl_bench_id).unwrap().submerged);
+        assert!(!decoded_after.models.iter().find(|m| m.id == spruce_dry_id).unwrap().submerged);
+        assert!(decoded_after.models.iter().find(|m| m.id == spruce_wl_id).unwrap().submerged);
+
+        // collect_blockstate_variant_keys keeps waterlogged=true variants beyond the cap
+        let mut variants = serde_json::Map::new();
+        for i in 0..20 {
+            variants.insert(format!("prop={i:02},waterlogged=false"), Value::Null);
+        }
+        variants.insert("prop=99,waterlogged=true".into(), Value::Null);
+        let bs = serde_json::json!({ "variants": variants });
+        let mut out = BTreeSet::new();
+        collect_blockstate_variant_keys("demo:cap_test", &bs, 4, &mut out);
+        assert!(out.contains("demo:cap_test[prop=99,waterlogged=true]"));
+    }
+
+    #[test]
+    fn grass_block_has_distinct_top_rgba_and_side_rgba() {
+        let builtin_reg = AssetRegistry::build(None, None, None).unwrap();
+        let builtin_grass = builtin_reg.lookup_lut("minecraft:grass_block");
+        assert_eq!(builtin_grass.rgba, [165, 165, 165, 255]);
+        assert_eq!(builtin_grass.side_rgba, [128, 122, 82, 255]);
+        assert_ne!(builtin_grass.rgba, builtin_grass.side_rgba);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_side_rgba_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/models/block")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("assets/minecraft/textures/block")).unwrap();
+
+        let top_png = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([140, 200, 90, 255])));
+        let side_png = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([110, 75, 45, 255])));
+        let dirt_png = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([95, 65, 40, 255])));
+        let mut overlay_img = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+        overlay_img.put_pixel(0, 0, Rgba([90, 180, 60, 255]));
+        let overlay_png = encode_rgba_png(&overlay_img);
+
+        std::fs::write(tmp_dir.join("assets/minecraft/textures/block/grass_block_top.png"), &top_png).unwrap();
+        std::fs::write(tmp_dir.join("assets/minecraft/textures/block/grass_block_side.png"), &side_png).unwrap();
+        std::fs::write(tmp_dir.join("assets/minecraft/textures/block/dirt.png"), &dirt_png).unwrap();
+        std::fs::write(tmp_dir.join("assets/minecraft/textures/block/grass_block_side_overlay.png"), &overlay_png).unwrap();
+
+        std::fs::write(
+            tmp_dir.join("assets/minecraft/blockstates/grass_block.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/grass_block"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("assets/minecraft/models/block/grass_block.json"),
+            br##"{
+                "textures":{
+                    "bottom":"block/dirt","top":"block/grass_block_top",
+                    "side":"block/grass_block_side","overlay":"block/grass_block_side_overlay"
+                },
+                "elements":[
+                    {"from":[0,0,0],"to":[16,16,16],"faces":{
+                        "down":{"texture":"#bottom","cullface":"down"},
+                        "up":{"texture":"#top","cullface":"up","tintindex":0},
+                        "north":{"texture":"#side","cullface":"north"},
+                        "south":{"texture":"#side","cullface":"south"},
+                        "west":{"texture":"#side","cullface":"west"},
+                        "east":{"texture":"#side","cullface":"east"}
+                    }},
+                    {"from":[0,0,0],"to":[16,16,16],"faces":{
+                        "north":{"texture":"#overlay","cullface":"north","tintindex":0},
+                        "south":{"texture":"#overlay","cullface":"south","tintindex":0},
+                        "west":{"texture":"#overlay","cullface":"west","tintindex":0},
+                        "east":{"texture":"#overlay","cullface":"east","tintindex":0}
+                    }}
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp_dir.join("assets/minecraft/blockstates/top_only.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/top_only"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("assets/minecraft/models/block/top_only.json"),
+            br##"{"textures":{"top":"block/grass_block_top"},"elements":[{"from":[0,0,0],"to":[16,1,16],"faces":{"up":{"texture":"#top"}}}]}"##,
+        )
+        .unwrap();
+
+        let reg = AssetRegistry::build(Some(&tmp_dir), None, None).unwrap();
+        let grass_lut = reg.lookup_lut("minecraft:grass_block");
+        assert_eq!(grass_lut.rgba, [140, 200, 90, 255]);
+        assert_eq!(grass_lut.side_rgba, [110, 75, 45, 255]);
+
+        let top_only_lut = reg.lookup_lut("minecraft:top_only");
+        assert_eq!(top_only_lut.rgba, [140, 200, 90, 255]);
+        assert_eq!(top_only_lut.side_rgba, top_only_lut.rgba);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

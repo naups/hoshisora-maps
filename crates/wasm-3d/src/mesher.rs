@@ -14,16 +14,16 @@ const DEFAULT_WATER_RGB: [u8; 3] = [0x3F, 0x76, 0xE4];
 const WHITE_RGB: [u8; 3] = [255, 255, 255];
 const OVERLAY_NUDGE: f32 = 0.0015;
 
-struct FaceSpec {
-    normal: [i32; 3],
-    shade: f32,
-    corners: [[u8; 3]; 4],
+pub(crate) struct FaceSpec {
+    pub(crate) normal: [i32; 3],
+    pub(crate) shade: f32,
+    pub(crate) corners: [[u8; 3]; 4],
     ao_tangents: [([i32; 3], [i32; 3]); 4],
 }
 
 /// Cardinal face table ordered `-Y, +Y, -Z, +Z, -X, +X` (down, up, north, south, west, east)
 /// with CCW outward winding and matching per-corner AO tangent pairs.
-const FACE_SPECS: [FaceSpec; 6] = [
+pub(crate) const FACE_SPECS: [FaceSpec; 6] = [
     // 0: -Y (Down)
     FaceSpec {
         normal: [0, -1, 0],
@@ -110,25 +110,17 @@ pub struct MeshBuffers {
 }
 
 impl MeshBuffers {
-    fn push_quad(
+    pub(crate) fn push_quad_raw(
         &mut self,
         positions: [[f32; 3]; 4],
-        face_uv: &FaceUv,
-        uv_scale: [f32; 2],
+        local_uvs: [[f32; 2]; 4],
+        tile_rect: [f32; 4],
         tints: [[f32; 3]; 4],
         flip_diag: bool,
     ) {
         let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
-        let [w, h] = uv_scale;
-        let local_uvs = [[0.0, 0.0], [0.0, h], [w, h], [w, 0.0]];
-        let tile_rect = [
-            face_uv.u0,
-            face_uv.v0,
-            face_uv.u1 - face_uv.u0,
-            face_uv.v1 - face_uv.v0,
-        ];
         for ((p, luv), t) in positions.iter().zip(&local_uvs).zip(&tints) {
             self.vertices.extend_from_slice(&[
                 p[0],
@@ -154,6 +146,25 @@ impl MeshBuffers {
         }
     }
 
+    fn push_quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        face_uv: &FaceUv,
+        uv_scale: [f32; 2],
+        tints: [[f32; 3]; 4],
+        flip_diag: bool,
+    ) {
+        let [w, h] = uv_scale;
+        let local_uvs = [[0.0, 0.0], [0.0, h], [w, h], [w, 0.0]];
+        let tile_rect = [
+            face_uv.u0,
+            face_uv.v0,
+            face_uv.u1 - face_uv.u0,
+            face_uv.v1 - face_uv.v0,
+        ];
+        self.push_quad_raw(positions, local_uvs, tile_rect, tints, flip_diag);
+    }
+
     fn append(&mut self, other: &MeshBuffers) {
         if other.indices.is_empty() {
             return;
@@ -167,14 +178,14 @@ impl MeshBuffers {
 }
 
 #[derive(Default)]
-struct PassBuckets {
-    opaque: MeshBuffers,
-    cutout: MeshBuffers,
-    translucent: MeshBuffers,
+pub(crate) struct PassBuckets {
+    pub(crate) opaque: MeshBuffers,
+    pub(crate) cutout: MeshBuffers,
+    pub(crate) translucent: MeshBuffers,
 }
 
 impl PassBuckets {
-    fn for_pass_mut(&mut self, pass: RenderPass) -> &mut MeshBuffers {
+    pub(crate) fn for_pass_mut(&mut self, pass: RenderPass) -> &mut MeshBuffers {
         match pass {
             RenderPass::Opaque => &mut self.opaque,
             RenderPass::Cutout => &mut self.cutout,
@@ -182,7 +193,7 @@ impl PassBuckets {
         }
     }
 
-    fn into_ordered(mut self) -> MeshBuffers {
+    pub(crate) fn into_ordered(mut self) -> MeshBuffers {
         let opaque_index_count = u32::try_from(self.opaque.indices.len()).unwrap_or(u32::MAX);
         let cutout_index_count = u32::try_from(self.cutout.indices.len()).unwrap_or(u32::MAX);
         self.opaque.append(&self.cutout);
@@ -196,6 +207,7 @@ impl PassBuckets {
 struct ModelTable<'a> {
     models: &'a [BlockModelDef],
     by_id: Vec<u32>,
+    water_uvs: Option<[FaceUv; 6]>,
 }
 
 impl<'a> ModelTable<'a> {
@@ -212,7 +224,26 @@ impl<'a> ModelTable<'a> {
                 *slot = idx as u32;
             }
         }
-        Self { models, by_id }
+        let water_uvs = models
+            .iter()
+            .filter(|m| m.pass == RenderPass::Translucent && m.tint == TintKind::Water)
+            .find_map(|m| {
+                let mut faces: [Option<FaceUv>; 6] = [None; 6];
+                for c in &m.cuboids {
+                    for (i, slot) in faces.iter_mut().enumerate() {
+                        if slot.is_none() {
+                            *slot = c.faces[i];
+                        }
+                    }
+                }
+                let fallback = faces[1].or_else(|| faces.iter().flatten().copied().next())?;
+                Some(std::array::from_fn(|i| faces[i].unwrap_or(fallback)))
+            });
+        Self {
+            models,
+            by_id,
+            water_uvs,
+        }
     }
 
     #[inline]
@@ -652,7 +683,74 @@ fn mesh_section_custom(
                         buckets.for_pass_mut(cuboid_pass),
                     );
                 }
+
+                if model.submerged
+                    && !(model.pass == RenderPass::Translucent && model.tint == TintKind::Water)
+                {
+                    emit_submerged_water_surfaces(
+                        models,
+                        hood,
+                        sec,
+                        model,
+                        [wx, wy, wz],
+                        [lx, ly, lz],
+                        &mut buckets.translucent,
+                    );
+                }
             }
+        }
+    }
+}
+
+fn emit_submerged_water_surfaces(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    model: &BlockModelDef,
+    world: [i32; 3],
+    local: [usize; 3],
+    out: &mut MeshBuffers,
+) {
+    let Some(water_uvs) = models.water_uvs.as_ref() else {
+        return;
+    };
+    let [wx, wy, wz] = world;
+    let [lx, ly, lz] = local;
+
+    let above_id = hood.model_id(wx, wy + 1, wz);
+    let above_water = is_submerged_or_water(models, above_id);
+    let above_opaque = models.is_opaque_occluder(above_id);
+    let side_top_y = if above_water { 1.0 } else { 0.875 };
+
+    let base_water = resolve_biome_rgb(TintKind::Water, sec, lx, ly, lz);
+    let depth = water_column_depth(models, hood, wx, wy, wz);
+    let water_rgb = modulate_water_depth_rgb(base_water, depth);
+    let (s_self, b_self) = hood.light_at(wx, wy, wz);
+
+    let mut emit_face = |face_idx: usize, top_y: f32| {
+        let spec = &FACE_SPECS[face_idx];
+        let (s_nbr, b_nbr) = hood.light_at(
+            wx + spec.normal[0],
+            wy + spec.normal[1],
+            wz + spec.normal[2],
+        );
+        let sky = s_self.max(s_nbr);
+        let block = b_self.max(b_nbr).max(model.light_emission);
+        let min_pt = [wx as f32, wy as f32, wz as f32];
+        let max_pt = [wx as f32 + 1.0, wy as f32 + top_y, wz as f32 + 1.0];
+        let positions = box_face_positions(spec.corners, min_pt, max_pt);
+        let tints = corner_tints(water_rgb, spec.shade, [0; 4], [sky; 4], [block; 4]);
+        out.push_quad(positions, &water_uvs[face_idx], [1.0, 1.0], tints, false);
+    };
+
+    if !above_water && !above_opaque {
+        emit_face(1, 0.875);
+    }
+    for (face_idx, spec) in FACE_SPECS.iter().enumerate().skip(2) {
+        let n = spec.normal;
+        let nbr_id = hood.model_id(wx + n[0], wy + n[1], wz + n[2]);
+        if !is_submerged_or_water(models, nbr_id) && !models.is_opaque_occluder(nbr_id) {
+            emit_face(face_idx, side_top_y);
         }
     }
 }
@@ -820,7 +918,11 @@ fn greedy_bounds(
 }
 
 #[inline]
-fn box_face_positions(corners: [[u8; 3]; 4], min_pt: [f32; 3], max_pt: [f32; 3]) -> [[f32; 3]; 4] {
+pub(crate) fn box_face_positions(
+    corners: [[u8; 3]; 4],
+    min_pt: [f32; 3],
+    max_pt: [f32; 3],
+) -> [[f32; 3]; 4] {
     corners.map(|c| {
         [
             if c[0] == 0 { min_pt[0] } else { max_pt[0] },
@@ -915,7 +1017,7 @@ fn light_level_curve(level: u8) -> f32 {
 }
 
 #[inline]
-fn light_rgb(sky: u8, block: u8) -> [f32; 3] {
+pub(crate) fn light_rgb(sky: u8, block: u8) -> [f32; 3] {
     let sky_v = light_level_curve(sky);
     let blk_v = light_level_curve(block);
     let total = sky_v.max(blk_v);
@@ -1007,8 +1109,10 @@ fn resolve_biome_rgb(
 }
 
 #[inline]
-fn is_water_model(models: &ModelTable<'_>, id: u16) -> bool {
-    models.get(id).is_some_and(|m| m.tint == TintKind::Water)
+fn is_submerged_or_water(models: &ModelTable<'_>, id: u16) -> bool {
+    models
+        .get(id)
+        .is_some_and(|m| m.submerged || m.tint == TintKind::Water)
 }
 
 #[inline]
@@ -1028,8 +1132,9 @@ fn is_translucent_culled(
         return false;
     };
     if model.tint == TintKind::Water {
-        return nbr.pass == RenderPass::Translucent
-            && (nbr.tint == TintKind::Water || nbr.is_full_cube);
+        return nbr.submerged
+            || (nbr.pass == RenderPass::Translucent
+                && (nbr.tint == TintKind::Water || nbr.is_full_cube));
     }
     if model.is_full_cube && face_idx != 1 {
         return nbr.pass == RenderPass::Translucent && nbr.tint == TintKind::Water;
@@ -1046,7 +1151,7 @@ fn water_column_depth(
 ) -> u8 {
     let mut depth = 1u8;
     for dy in 1..i32::from(MAX_WATER_DEPTH) {
-        if is_water_model(models, hood.model_id(wx, wy - dy, wz)) {
+        if is_submerged_or_water(models, hood.model_id(wx, wy - dy, wz)) {
             depth += 1;
         } else {
             break;
@@ -1202,6 +1307,7 @@ mod tests {
             pass,
             is_full_cube: true,
             opaque,
+            submerged: false,
             light_emission: 0,
             tint,
             cuboids: vec![ModelCuboid {
@@ -1339,6 +1445,7 @@ mod tests {
             pass: RenderPass::Opaque,
             is_full_cube: false,
             opaque: false,
+            submerged: false,
             light_emission: 0,
             tint: TintKind::None,
             cuboids: vec![ModelCuboid {
@@ -1886,6 +1993,7 @@ mod tests {
             pass: RenderPass::Opaque,
             is_full_cube: true,
             opaque: true,
+            submerged: false,
             light_emission: 0,
             tint: TintKind::Grass,
             cuboids: vec![overlay_cuboid, base_cuboid],
@@ -2066,5 +2174,247 @@ mod tests {
             }),
             0
         );
+    }
+
+    #[test]
+    fn kelp_seagrass_and_waterlogged_blocks_eliminate_air_walls_and_emit_top_water() {
+        let water_id = 2u16;
+        let kelp_id = 3u16;
+        let seagrass_id = 4u16;
+        let slab_id = 5u16;
+        let stone_id = 6u16;
+
+        let mut water_model =
+            unit_cube_model(water_id, RenderPass::Translucent, false, TintKind::Water);
+        water_model.is_full_cube = false;
+        water_model.cuboids[0].to = [1.0, 0.875, 1.0];
+        for face in water_model.cuboids[0].faces.iter_mut().flatten() {
+            face.u0 = 0.5;
+            face.v0 = 0.5;
+            face.u1 = 0.75;
+            face.v1 = 0.75;
+            face.tint = true;
+            face.cull_face = 255;
+        }
+
+        let plant_model = |id: u16, tint: TintKind, top_y: f32| BlockModelDef {
+            id,
+            pass: RenderPass::Cutout,
+            is_full_cube: false,
+            opaque: false,
+            submerged: true,
+            light_emission: 0,
+            tint,
+            cuboids: vec![ModelCuboid {
+                from: [0.2, 0.0, 0.49],
+                to: [0.8, top_y, 0.51],
+                faces: [
+                    None,
+                    None,
+                    Some(FaceUv {
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 0.25,
+                        v1: 0.25,
+                        tint: false,
+                        cull_face: 255,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                rot_axis: 0,
+                rot_angle: 0.0,
+                rot_origin: [0.5, 0.5, 0.5],
+            }],
+        };
+
+        let slab_model = BlockModelDef {
+            id: slab_id,
+            pass: RenderPass::Opaque,
+            is_full_cube: false,
+            opaque: false,
+            submerged: true,
+            light_emission: 0,
+            tint: TintKind::None,
+            cuboids: vec![ModelCuboid {
+                from: [0.0, 0.0, 0.0],
+                to: [1.0, 0.5, 1.0],
+                faces: std::array::from_fn(|idx| {
+                    Some(FaceUv {
+                        u0: 0.0,
+                        v0: 0.25,
+                        u1: 0.25,
+                        v1: 0.5,
+                        tint: false,
+                        cull_face: idx as u8,
+                    })
+                }),
+                rot_axis: 0,
+                rot_angle: 0.0,
+                rot_origin: [0.5, 0.5, 0.5],
+            }],
+        };
+
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![
+                water_model,
+                plant_model(kelp_id, TintKind::Water, 1.0),
+                plant_model(seagrass_id, TintKind::None, 0.8),
+                slab_model,
+                unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None),
+            ],
+        };
+
+        // Case A: Kelp surrounded horizontally & above by water (no exposed air around kelp).
+        let mut sec_underwater = empty_section(0);
+        for z in 3..=5 {
+            for x in 3..=5 {
+                set_block(&mut sec_underwater, x, 0, z, stone_id);
+                set_block(&mut sec_underwater, x, 1, z, water_id);
+                set_block(&mut sec_underwater, x, 2, z, water_id);
+            }
+        }
+        set_block(&mut sec_underwater, 4, 1, 4, kelp_id);
+
+        let mesh_a = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec_underwater],
+            }],
+        );
+        assert_eq!(mesh_a.cutout_index_count, 6);
+        let trans_start_a = (mesh_a.opaque_index_count + mesh_a.cutout_index_count) as usize;
+        let trans_quads_a: Vec<[[f32; 3]; 4]> = mesh_a.indices[trans_start_a..]
+            .chunks_exact(6)
+            .map(|tri| {
+                [0, 1, 2, 5].map(|k| {
+                    let v = &mesh_a.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
+                    [v[0], v[1], v[2]]
+                })
+            })
+            .collect();
+        // Zero interior air-box walls or horizontal seam quads at kelp cell (4, 1, 4).
+        let interior_kelp_walls = trans_quads_a.iter().filter(|q| {
+            let on_x4 = q.iter().all(|p| (p[0] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
+            let on_x5 = q.iter().all(|p| (p[0] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
+            let on_z4 = q.iter().all(|p| (p[2] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
+            let on_z5 = q.iter().all(|p| (p[2] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
+            let on_y1875 = q.iter().all(|p| {
+                (p[1] - 1.875).abs() < 1e-4
+                    && (4.0..=5.0).contains(&p[0])
+                    && (4.0..=5.0).contains(&p[2])
+            });
+            let on_y2 = q.iter().all(|p| {
+                (p[1] - 2.0).abs() < 1e-4
+                    && (4.0..=5.0).contains(&p[0])
+                    && (4.0..=5.0).contains(&p[2])
+            });
+            let in_y1_2 = q.iter().all(|p| (0.99..=2.01).contains(&p[1]));
+            ((on_x4 || on_x5 || on_z4 || on_z5) && in_y1_2) || on_y1875 || on_y2
+        });
+        assert_eq!(interior_kelp_walls.count(), 0);
+
+        // Case B: Kelp, seagrass, and waterlogged slab exposed to air on top, flanked by water.
+        let mut sec_surface = empty_section(0);
+        sec_surface.biome_tints = vec![0x59C93C; 64];
+        for z in 1..=3 {
+            for x in 1..=5 {
+                set_block(&mut sec_surface, x, 0, z, stone_id);
+                set_block(&mut sec_surface, x, 1, z, water_id);
+            }
+        }
+        set_block(&mut sec_surface, 2, 1, 2, kelp_id);
+        set_block(&mut sec_surface, 3, 1, 2, seagrass_id);
+        set_block(&mut sec_surface, 4, 1, 2, slab_id);
+
+        // Isolated submerged seagrass (air on sides, air above) vs submerged kelp with water above & air on sides.
+        set_block(&mut sec_surface, 10, 0, 10, stone_id);
+        set_block(&mut sec_surface, 10, 1, 10, seagrass_id);
+        set_block(&mut sec_surface, 12, 0, 10, stone_id);
+        set_block(&mut sec_surface, 12, 1, 10, kelp_id);
+        set_block(&mut sec_surface, 12, 2, 10, water_id);
+
+        let mesh_b = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec_surface],
+            }],
+        );
+        let trans_start_b = (mesh_b.opaque_index_count + mesh_b.cutout_index_count) as usize;
+        let trans_quads_b: Vec<[[f32; 12]; 4]> = mesh_b.indices[trans_start_b..]
+            .chunks_exact(6)
+            .map(|tri| {
+                [0, 1, 2, 5].map(|k| {
+                    mesh_b.vertices[tri[k] as usize * FLOATS_PER_VERTEX
+                        ..(tri[k] as usize + 1) * FLOATS_PER_VERTEX]
+                        .try_into()
+                        .unwrap()
+                })
+            })
+            .collect();
+
+        // Each of kelp (x=2), seagrass (x=3), slab (x=4) emits 1 top water quad at y=1.875 with water UV & biome water tint.
+        for x0 in [2.0f32, 3.0, 4.0] {
+            let tops: Vec<_> = trans_quads_b
+                .iter()
+                .filter(|q| {
+                    q.iter().all(|v| (v[1] - 1.875).abs() < 1e-4)
+                        && (q[0][0] - x0).abs() < 1e-4
+                        && (q[2][0] - (x0 + 1.0)).abs() < 1e-4
+                        && (q[0][2] - 2.0).abs() < 1e-4
+                })
+                .collect();
+            assert_eq!(tops.len(), 1);
+            assert_eq!(&tops[0][0][5..9], &[0.5, 0.5, 0.25, 0.25]);
+            // Biome water tint: blue > green > red.
+            assert!(tops[0][0][11] > tops[0][0][10] && tops[0][0][10] > tops[0][0][9]);
+        }
+        // No side water wall between kelp/seagrass/slab and adjacent water (x=2..=5, z=2..=3).
+        for x_wall in [2.0f32, 3.0, 4.0, 5.0] {
+            assert_eq!(
+                trans_quads_b
+                    .iter()
+                    .filter(|q| q.iter().all(|v| {
+                        (v[0] - x_wall).abs() < 1e-4 && (2.0..=3.0).contains(&v[2])
+                    }))
+                    .count(),
+                0
+            );
+        }
+
+        // Isolated seagrass at (10,1,10) has 1 top (y=1.875) + 4 side quads reaching y=1.875.
+        let iso_sides: Vec<_> = trans_quads_b
+            .iter()
+            .filter(|q| {
+                q.iter().all(|v| (9.99..=11.01).contains(&v[0]) && (9.99..=11.01).contains(&v[2]))
+            })
+            .collect();
+        assert_eq!(iso_sides.len(), 5);
+        assert!(iso_sides.iter().all(|q| q.iter().all(|v| v[1] <= 1.8751)));
+
+        // Kelp at (12,1,10) with water at (12,2,10) emits 0 top at y=1.875 and 4 side quads reaching y=2.0.
+        let col_lower_sides: Vec<_> = trans_quads_b
+            .iter()
+            .filter(|q| {
+                q.iter().all(|v| {
+                    (11.99..=13.01).contains(&v[0])
+                        && (9.99..=11.01).contains(&v[2])
+                        && v[1] <= 2.0001
+                })
+            })
+            .collect();
+        assert_eq!(col_lower_sides.len(), 4);
+        assert!(col_lower_sides
+            .iter()
+            .all(|q| q.iter().any(|v| (v[1] - 2.0).abs() < 1e-4)));
     }
 }

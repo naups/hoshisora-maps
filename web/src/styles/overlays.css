@@ -161,13 +161,25 @@
     outline-offset: 2px;
   }
 
-  .segmented-3 {
+  .segmented-3,
+  .segmented:has(#layer-fullbright:not([hidden])) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .segmented-3 .seg-btn {
+  .segmented-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .segmented-3 .seg-btn,
+  .segmented-4 .seg-btn,
+  .segmented:has(#layer-fullbright:not([hidden])) .seg-btn {
     padding: 0.4rem 0.35rem;
     font-size: 0.8rem;
+  }
+
+  .seg-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
   }
 
   .inline-form {

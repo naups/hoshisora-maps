@@ -26,6 +26,11 @@ if (!build.success) {
 
 cpSync(join(import.meta.dir, 'src/styles'), join(distDir, 'styles'), { recursive: true });
 
+for (const asset of ['favicon.ico', 'favicon.svg']) {
+  const src = join(import.meta.dir, 'public', asset);
+  if (existsSync(src)) cpSync(src, join(distDir, asset));
+}
+
 const wasmPublic = join(import.meta.dir, 'public/wasm');
 if (existsSync(wasmPublic)) {
   cpSync(wasmPublic, join(distDir, 'wasm'), { recursive: true });

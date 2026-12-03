@@ -5,6 +5,7 @@ use image::RgbaImage;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockColorInfo {
     pub rgba: [u8; 4],
+    pub side_rgba: [u8; 4],
     pub tint: TintKind,
     pub is_air: bool,
     pub is_water: bool,
@@ -17,6 +18,7 @@ pub struct BlockColorInfo {
 impl BlockColorInfo {
     pub const AIR: Self = Self {
         rgba: [0, 0, 0, 0],
+        side_rgba: [0, 0, 0, 0],
         tint: TintKind::None,
         is_air: true,
         is_water: false,
@@ -28,6 +30,7 @@ impl BlockColorInfo {
 
     pub const DEFAULT_SOLID: Self = Self {
         rgba: [128, 128, 128, 255],
+        side_rgba: [128, 128, 128, 255],
         tint: TintKind::None,
         is_air: false,
         is_water: false,

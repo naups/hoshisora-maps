@@ -8,6 +8,7 @@ import type {
   DimensionMeta,
   FullbrightMode,
   LayerId,
+  LodPreset,
   MapMetaResponse,
   PublicMarker,
   Settings3D,
@@ -15,8 +16,10 @@ import type {
 } from './types';
 import {
   clamp3dSettingRadius,
+  clampLodPreset,
   formatHash,
   getBasePath,
+  lodPresetLevel,
   normalizeDimSlug,
   parse3dSettings,
   parseHash,
@@ -33,6 +36,7 @@ interface Bridge3DController {
     radius?: number;
     controlMode?: ControlMode;
     fullbright?: FullbrightMode;
+    lodPreset?: LodPreset;
   }): void;
   destroy(): void;
 }
@@ -52,6 +56,8 @@ const DEFAULT_META: MapMetaResponse = {
   world_border: { center_x: 0, center_z: 0, size: 0 },
   assets_revision: '0',
   max_3d_chunk_radius: 2,
+  enable_3d_lod: false,
+  max_3d_lod_level: 0,
 };
 
 const base = getBasePath();
@@ -63,6 +69,7 @@ const dimList = document.getElementById('dim-list') as HTMLElement;
 const dimMenu = document.getElementById('dim-menu') as HTMLElement;
 const layerDayBtn = document.getElementById('layer-day') as HTMLButtonElement;
 const layerNightBtn = document.getElementById('layer-night') as HTMLButtonElement;
+const layerFullbrightBtn = document.getElementById('layer-fullbright') as HTMLButtonElement;
 const netherRoofRow = document.getElementById('nether-roof-row') as HTMLElement;
 const netherRoofToggle = document.getElementById('nether-roof-toggle') as HTMLInputElement;
 const viewModeBtn = document.getElementById('view-mode-btn') as HTMLButtonElement;
@@ -85,7 +92,8 @@ const settings3dPanel = document.getElementById('settings-3d-panel') as HTMLElem
 const radius3dInput = document.getElementById('settings-3d-radius') as HTMLInputElement;
 const radius3dVal = document.getElementById('settings-3d-radius-val') as HTMLOutputElement;
 const camModeBtns = [...settings3dPanel.querySelectorAll<HTMLButtonElement>('[data-cam-mode]')];
-const fullbrightBtns = [...settings3dPanel.querySelectorAll<HTMLButtonElement>('[data-fullbright]')];
+const lod3dBlock = document.getElementById('settings-3d-lod-block') as HTMLElement;
+const lodPresetBtns = [...settings3dPanel.querySelectorAll<HTMLButtonElement>('[data-lod-preset]')];
 const toastEl = document.getElementById('toast') as HTMLElement;
 
 let meta: MapMetaResponse = DEFAULT_META;
@@ -100,7 +108,7 @@ let viewSaveTimer: number | null = null;
 let toastTimer: number | null = null;
 let viewYaw = 0.7;
 let viewPitch = 0.55;
-let settings3d: Settings3D = { radius: 2, controlMode: 'orbit', fullbright: 'auto' };
+let settings3d: Settings3D = { radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'med' };
 
 const state: CameraState = {
   dim: 'overworld',
@@ -190,15 +198,27 @@ function currentDimMeta(): DimensionMeta {
   return meta.dimensions.find((d) => d.slug === state.dim) ?? meta.dimensions[0]!;
 }
 
+function effectiveMaxLodLevel(): number {
+  return meta.enable_3d_lod ? Math.max(0, Math.trunc(meta.max_3d_lod_level ?? 0)) : 0;
+}
+
+function effectiveLodPreset(): LodPreset {
+  return clampLodPreset(settings3d.lodPreset, effectiveMaxLodLevel());
+}
+
 function syncLayerControls(): void {
   const dm = currentDimMeta();
   const isNether = dm.slug === 'the_nether' && dm.has_nether_roof;
   netherRoofRow.hidden = !isNether;
   if (!isNether && state.layer === 2) state.layer = 0;
 
+  const is3d = state.mode === '3d';
+  const isFullbright = is3d && settings3d.fullbright === 'on';
+  layerFullbrightBtn.hidden = !is3d;
   netherRoofToggle.checked = state.layer === 2;
-  layerDayBtn.setAttribute('aria-pressed', String(state.layer === 0));
-  layerNightBtn.setAttribute('aria-pressed', String(state.layer === 1));
+  layerDayBtn.setAttribute('aria-pressed', String(!isFullbright && (is3d ? state.layer !== 1 : state.layer === 0)));
+  layerNightBtn.setAttribute('aria-pressed', String(!isFullbright && state.layer === 1));
+  layerFullbrightBtn.setAttribute('aria-pressed', String(isFullbright));
 }
 
 function renderDimMenu(): void {
@@ -382,8 +402,14 @@ function syncSettings3dUi(): void {
   for (const btn of camModeBtns) {
     btn.setAttribute('aria-pressed', String(btn.dataset.camMode === settings3d.controlMode));
   }
-  for (const btn of fullbrightBtns) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.fullbright === settings3d.fullbright));
+  const maxLod = effectiveMaxLodLevel();
+  const activeLod = effectiveLodPreset();
+  lod3dBlock.hidden = !meta.enable_3d_lod;
+  for (const btn of lodPresetBtns) {
+    const preset = btn.dataset.lodPreset as LodPreset | undefined;
+    const need = preset ? lodPresetLevel(preset) : 0;
+    btn.disabled = need > maxLod;
+    btn.setAttribute('aria-pressed', String(preset === activeLod));
   }
   controls3dHint.textContent =
     settings3d.controlMode === 'spectate'
@@ -410,6 +436,7 @@ function applyStateToActiveView(): void {
       radius: settings3d.radius,
       controlMode: settings3d.controlMode,
       fullbright: settings3d.fullbright,
+      lodPreset: effectiveLodPreset(),
     });
   }
 }
@@ -472,7 +499,9 @@ async function setViewMode(mode: ViewMode): Promise<void> {
       viewModeBtn.disabled = false;
       canvas3d.focus();
 
-      const mountSnap = `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}`;
+      const activeLod = effectiveLodPreset();
+      const maxLod = effectiveMaxLodLevel();
+      const mountSnap = `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}:${activeLod}`;
       const ctrl = await mod.mountBridge3D({
         canvas: canvas3d,
         base,
@@ -489,6 +518,8 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         radius: settings3d.radius,
         controlMode: settings3d.controlMode,
         fullbright: settings3d.fullbright,
+        lodPreset: activeLod,
+        maxLodLevel: maxLod,
         onCanvasReplaced: (next) => {
           canvas3d = next;
         },
@@ -512,7 +543,7 @@ async function setViewMode(mode: ViewMode): Promise<void> {
         return;
       }
       bridge3d = ctrl;
-      if (mountSnap !== `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}`) {
+      if (mountSnap !== `${state.dim}:${state.x}:${state.y}:${state.z}:${state.layer}:${settings3d.radius}:${settings3d.controlMode}:${settings3d.fullbright}:${effectiveLodPreset()}`) {
         applyStateToActiveView();
       }
     } catch (err) {
@@ -569,11 +600,12 @@ for (const btn of camModeBtns) {
     applyStateToActiveView();
   });
 }
-for (const btn of fullbrightBtns) {
+for (const btn of lodPresetBtns) {
   btn.addEventListener('click', () => {
-    const fb = btn.dataset.fullbright as FullbrightMode | undefined;
-    if (!fb || fb === settings3d.fullbright) return;
-    settings3d.fullbright = fb;
+    if (btn.disabled) return;
+    const preset = btn.dataset.lodPreset as LodPreset | undefined;
+    if (!preset || preset === settings3d.lodPreset) return;
+    settings3d.lodPreset = preset;
     syncSettings3dUi();
     saveSettings3d();
     applyStateToActiveView();
@@ -582,10 +614,24 @@ for (const btn of fullbrightBtns) {
 
 layerDayBtn.addEventListener('click', () => {
   state.layer = 0;
+  if (state.mode === '3d') {
+    settings3d.fullbright = 'auto';
+    saveSettings3d();
+  }
   applyStateToActiveView();
 });
 layerNightBtn.addEventListener('click', () => {
   state.layer = 1;
+  if (state.mode === '3d') {
+    settings3d.fullbright = 'off';
+    saveSettings3d();
+  }
+  applyStateToActiveView();
+});
+layerFullbrightBtn.addEventListener('click', () => {
+  if (state.mode !== '3d') return;
+  settings3d.fullbright = 'on';
+  saveSettings3d();
   applyStateToActiveView();
 });
 netherRoofToggle.addEventListener('change', () => {

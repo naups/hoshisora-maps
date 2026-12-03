@@ -298,6 +298,7 @@ dependencies = [
  "hoshisora-protocol",
  "mc-anvil",
  "polymer-assets",
+ "rusqlite",
  "serde",
  "thiserror",
  "zstd 0.13.6",

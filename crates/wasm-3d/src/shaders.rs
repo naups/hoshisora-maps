@@ -2,6 +2,8 @@
 pub const WGSL_SHADER: &str = r#"struct Uniforms {
     viewProj: mat4x4<f32>,
     sun: vec4<f32>,
+    fogColor: vec4<f32>,
+    camPos: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -13,6 +15,7 @@ struct VsOut {
     @location(0) local_uv: vec2<f32>,
     @location(1) tile_rect: vec4<f32>,
     @location(2) tint: vec3<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -27,6 +30,7 @@ fn vs_main(
     out.local_uv = local_uv;
     out.tile_rect = tile_rect;
     out.tint = tint;
+    out.world_pos = pos;
     return out;
 }
 
@@ -42,7 +46,14 @@ fn tiled_atlas_uv(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec2<f32> {
     return clamp(tiled, uv_min, uv_max);
 }
 
-fn shade_color(tex: vec4<f32>, tint: vec3<f32>) -> vec4<f32> {
+fn sample_tex(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec4<f32> {
+    if (tile_rect.z <= 0.0) {
+        return vec4<f32>(1.0, 1.0, 1.0, clamp(local_uv.x, 0.0, 1.0));
+    }
+    return textureSampleLevel(atlas, samp, tiled_atlas_uv(local_uv, tile_rect), 0.0);
+}
+
+fn shade_color(tex: vec4<f32>, tint: vec3<f32>, world_pos: vec3<f32>) -> vec4<f32> {
     let fullbright = u.sun.z > 0.5;
     let ambient = select(u.sun.w, max(u.sun.w, 1.0), fullbright);
     let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
@@ -50,28 +61,35 @@ fn shade_color(tex: vec4<f32>, tint: vec3<f32>) -> vec4<f32> {
     var lit_tint = tint;
     if (fullbright) {
         let peak = max(tint.r, max(tint.g, tint.b));
-        let boost = clamp(0.8 / max(peak, 0.001), 1.0, 5.0);
+        let target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+        let boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
         lit_tint = min(tint * boost, vec3<f32>(1.0));
     }
-    return vec4<f32>(tex.rgb * lit_tint * ambient * moon_tint, tex.a);
+    var rgb = tex.rgb * lit_tint * ambient * moon_tint;
+    if (u.camPos.w > u.fogColor.w) {
+        let dist = distance(world_pos, u.camPos.xyz);
+        let fog_t = clamp((dist - u.fogColor.w) / max(u.camPos.w - u.fogColor.w, 1.0), 0.0, 1.0);
+        rgb = mix(rgb, u.fogColor.rgb, fog_t * fog_t);
+    }
+    return vec4<f32>(rgb, tex.a);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(atlas, samp, tiled_atlas_uv(in.local_uv, in.tile_rect));
+    let tex = sample_tex(in.local_uv, in.tile_rect);
     if (tex.a < 0.1) {
         discard;
     }
-    return shade_color(tex, in.tint);
+    return shade_color(tex, in.tint, in.world_pos);
 }
 
 @fragment
 fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(atlas, samp, tiled_atlas_uv(in.local_uv, in.tile_rect));
+    let tex = sample_tex(in.local_uv, in.tile_rect);
     if (tex.a < 0.01) {
         discard;
     }
-    return shade_color(tex, in.tint);
+    return shade_color(tex, in.tint, in.world_pos);
 }
 "#;
 
@@ -85,22 +103,27 @@ uniform mat4 u_viewProj;
 out vec2 v_local_uv;
 out vec4 v_tile_rect;
 out vec3 v_tint;
+out vec3 v_world_pos;
 void main() {
     gl_Position = u_viewProj * vec4(a_pos, 1.0);
     v_local_uv = a_local_uv;
     v_tile_rect = a_tile_rect;
     v_tint = a_tint;
+    v_world_pos = a_pos;
 }
 "#;
 
-/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `u_translucent`, `fragColor`).
+/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `u_fogColor`, `u_camPos`, `u_translucent`, `fragColor`).
 pub const GLSL_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_local_uv;
 in vec4 v_tile_rect;
 in vec3 v_tint;
+in vec3 v_world_pos;
 uniform sampler2D u_atlas;
 uniform vec4 u_sun;
+uniform vec4 u_fogColor;
+uniform vec4 u_camPos;
 uniform float u_translucent;
 out vec4 fragColor;
 vec2 tiled_atlas_uv() {
@@ -115,7 +138,12 @@ vec2 tiled_atlas_uv() {
     return clamp(tiled, uv_min, uv_max);
 }
 void main() {
-    vec4 tex = texture(u_atlas, tiled_atlas_uv());
+    vec4 tex;
+    if (v_tile_rect.z <= 0.0) {
+        tex = vec4(1.0, 1.0, 1.0, clamp(v_local_uv.x, 0.0, 1.0));
+    } else {
+        tex = texture(u_atlas, tiled_atlas_uv());
+    }
     float cutoff = u_translucent > 0.5 ? 0.01 : 0.1;
     if (tex.a < cutoff) {
         discard;
@@ -127,9 +155,16 @@ void main() {
     vec3 lit_tint = v_tint;
     if (fullbright) {
         float peak = max(v_tint.r, max(v_tint.g, v_tint.b));
-        float boost = clamp(0.8 / max(peak, 0.001), 1.0, 5.0);
+        float target_luma = mix(0.84, 1.0, clamp(peak, 0.0, 1.0));
+        float boost = clamp(target_luma / max(peak, 0.015), 1.0, 14.0);
         lit_tint = min(v_tint * boost, vec3(1.0));
     }
-    fragColor = vec4(tex.rgb * lit_tint * ambient * moon_tint, tex.a);
+    vec3 rgb = tex.rgb * lit_tint * ambient * moon_tint;
+    if (u_camPos.w > u_fogColor.w) {
+        float dist = distance(v_world_pos, u_camPos.xyz);
+        float fog_t = clamp((dist - u_fogColor.w) / max(u_camPos.w - u_fogColor.w, 1.0), 0.0, 1.0);
+        rgb = mix(rgb, u_fogColor.rgb, fog_t * fog_t);
+    }
+    fragColor = vec4(rgb, tex.a);
 }
 "#;

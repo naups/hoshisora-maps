@@ -7,7 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chunk_slicer::ChunkSlicer;
+use chunk_slicer::{ChunkSlicer, LodBuilder};
 use futures_util::stream::{self, StreamExt};
 use hoshisora_protocol::{
     AppConfig, DimensionId, DimensionMeta, MapMetaResponse, PublicMarker,
@@ -40,17 +40,29 @@ pub struct TokenBucket {
 impl TokenBucket {
     const CAPACITY: f64 = 16.0;
     const REFILL_PER_SEC: f64 = 8.0;
+    const LOD3D_CAPACITY: f64 = 64.0;
+    const LOD3D_REFILL_PER_SEC: f64 = 24.0;
 
+    #[cfg(test)]
     fn new(now: Instant) -> Self {
+        Self::new_with(now, Self::CAPACITY)
+    }
+
+    fn new_with(now: Instant, capacity: f64) -> Self {
         Self {
-            tokens: Self::CAPACITY,
+            tokens: capacity,
             last_refill: now,
         }
     }
 
+    #[cfg(test)]
     fn take(&mut self, now: Instant) -> bool {
+        self.take_with(now, Self::CAPACITY, Self::REFILL_PER_SEC)
+    }
+
+    fn take_with(&mut self, now: Instant, capacity: f64, refill_per_sec: f64) -> bool {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SEC).min(Self::CAPACITY);
+        self.tokens = (self.tokens + elapsed * refill_per_sec).min(capacity);
         self.last_refill = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -66,10 +78,12 @@ pub struct AppState {
     pub base_path: String,
     pub assets: Arc<AssetRegistry>,
     pub slicer: Arc<ChunkSlicer>,
+    pub lod_builder: Arc<LodBuilder>,
     pub tile_pools: RwLock<HashMap<String, Arc<ReadOnlyTilePool>>>,
     pub live: SharedLiveState,
     pub avatar_cache: Mutex<HashMap<String, Vec<u8>>>,
     pub chunk3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
+    pub lod3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
     pub http_client: reqwest::Client,
 }
 
@@ -88,6 +102,14 @@ impl AppState {
             config.privacy.hidden_zones.clone(),
             config.render.max_3d_chunk_radius,
             max_cache_bytes,
+        ));
+        let lod_builder = Arc::new(LodBuilder::new(
+            &config.minecraft.world_dir,
+            &config.server.data_dir,
+            Arc::clone(&assets),
+            config.privacy.hidden_zones.clone(),
+            config.render.max_3d_lod_level,
+            config.render.lod_cache_mb,
         ));
 
         let mut pools = HashMap::new();
@@ -119,10 +141,12 @@ impl AppState {
             base_path,
             assets,
             slicer,
+            lod_builder,
             tile_pools: RwLock::new(pools),
             live,
             avatar_cache: Mutex::new(HashMap::new()),
             chunk3d_limiter: Mutex::new(HashMap::new()),
+            lod3d_limiter: Mutex::new(HashMap::new()),
             http_client,
         }
     }
@@ -164,12 +188,14 @@ impl AppState {
         }
     }
 
-    fn check_chunk3d_rate_limit(&self, ip: IpAddr) -> bool {
+    fn check_rate_limit(
+        limiter: &Mutex<HashMap<IpAddr, TokenBucket>>,
+        ip: IpAddr,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> bool {
         let now = Instant::now();
-        let mut guard = self
-            .chunk3d_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = limiter.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&ip) && guard.len() >= MAX_CHUNK3D_LIMITER_IPS {
             guard.retain(|_, b| {
                 now.saturating_duration_since(b.last_refill) < Duration::from_secs(60)
@@ -185,8 +211,26 @@ impl AppState {
         }
         guard
             .entry(ip)
-            .or_insert_with(|| TokenBucket::new(now))
-            .take(now)
+            .or_insert_with(|| TokenBucket::new_with(now, capacity))
+            .take_with(now, capacity, refill_per_sec)
+    }
+
+    fn check_chunk3d_rate_limit(&self, ip: IpAddr) -> bool {
+        Self::check_rate_limit(
+            &self.chunk3d_limiter,
+            ip,
+            TokenBucket::CAPACITY,
+            TokenBucket::REFILL_PER_SEC,
+        )
+    }
+
+    fn check_lod3d_rate_limit(&self, ip: IpAddr) -> bool {
+        Self::check_rate_limit(
+            &self.lod3d_limiter,
+            ip,
+            TokenBucket::LOD3D_CAPACITY,
+            TokenBucket::LOD3D_REFILL_PER_SEC,
+        )
     }
 
     fn insert_avatar_cache(&self, key: String, bytes: Vec<u8>) {
@@ -210,6 +254,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(get_tile),
         )
         .route("/api/v1/chunk3d/{dim}/{cx}/{cz}", get(get_chunk3d))
+        .route("/api/v1/lod3d/{dim}/{level}/{sx}/{sz}", get(get_lod3d))
         .route("/api/v1/assets/atlas.webp", get(get_atlas_webp))
         .route("/api/v1/assets/models.bin", get(get_models_bin))
         .route("/api/v1/avatar/{skin_hash}", get(get_avatar))
@@ -277,6 +322,8 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> Json<MapMetaResponse> {
         world_border: snap.world_border,
         assets_revision: state.assets.revision_hash().to_string(),
         max_3d_chunk_radius: state.config.render.max_3d_chunk_radius,
+        enable_3d_lod: state.config.render.enable_3d_lod,
+        max_3d_lod_level: state.config.render.max_3d_lod_level,
     })
 }
 
@@ -407,6 +454,64 @@ async fn get_chunk3d(
         }
         Err(e) => {
             tracing::warn!("chunk3d task join error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn get_lod3d(
+    State(state): State<Arc<AppState>>,
+    Path((dim_raw, level, sx, sz)): Path<(String, u8, i32, i32)>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.render.enable_3d_lod {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let dim = DimensionId::from_str_loose(&dim_raw);
+    if !state.config.minecraft.dimensions.contains(&dim) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let max_level = state.config.render.max_3d_lod_level.min(4);
+    if level == 0 || level > max_level {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let client_ip = extract_client_ip(
+        connect_info,
+        &headers,
+        &state.config.server.trusted_proxies,
+    );
+    if !state.check_lod3d_rate_limit(client_ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "1")],
+            "rate limit exceeded",
+        )
+            .into_response();
+    }
+
+    let lod_builder = Arc::clone(&state.lod_builder);
+    let res =
+        tokio::task::spawn_blocking(move || lod_builder.get_section(&dim, level, sx, sz)).await;
+    match res {
+        Ok(Ok(Some(bytes))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (HeaderName::from_static("x-content-encoding"), "zstd"),
+                (header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("lod3d build error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            tracing::warn!("lod3d task join error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -748,6 +853,7 @@ fn mime_for_path(path: &std::path::Path) -> &'static str {
         Some("wasm") => "application/wasm",
         Some("webp") => "image/webp",
         Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
         Some("json") => "application/json",
         Some("txt") => "text/plain; charset=utf-8",
@@ -890,5 +996,24 @@ mod tests {
         }
         assert!(!bucket.take(t0));
         assert!(bucket.take(t0 + Duration::from_millis(200)));
+
+        let mut lod_bucket = TokenBucket::new_with(t0, TokenBucket::LOD3D_CAPACITY);
+        for _ in 0..64 {
+            assert!(lod_bucket.take_with(
+                t0,
+                TokenBucket::LOD3D_CAPACITY,
+                TokenBucket::LOD3D_REFILL_PER_SEC
+            ));
+        }
+        assert!(!lod_bucket.take_with(
+            t0,
+            TokenBucket::LOD3D_CAPACITY,
+            TokenBucket::LOD3D_REFILL_PER_SEC
+        ));
+        assert!(lod_bucket.take_with(
+            t0 + Duration::from_millis(50),
+            TokenBucket::LOD3D_CAPACITY,
+            TokenBucket::LOD3D_REFILL_PER_SEC
+        ));
     }
 }

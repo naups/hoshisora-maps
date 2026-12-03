@@ -1,6 +1,8 @@
 pub mod cache;
+pub mod lod;
 
 pub use cache::ByteLruCache;
+pub use lod::LodBuilder;
 
 use hoshisora_protocol::{
     AIR_MODEL_ID, DimensionId, FilteredChunkShell, FilteredSection, HIDDEN_SOLID_MODEL_ID,
@@ -29,8 +31,12 @@ pub enum SlicerError {
     Anvil(#[from] AnvilError),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
     #[error("invalid 3D chunk radius")]
     InvalidRadius,
+    #[error("invalid LOD level: {0}")]
+    InvalidLevel(u8),
     #[error("zstd compression error: {0}")]
     Zstd(String),
 }
@@ -532,7 +538,7 @@ fn all_neighbors_opaque(
         && grid.is_opaque(cx_i64, lx, wy + 1, cz_i64, lz)
 }
 
-fn compute_hidden_columns(
+pub(crate) fn compute_hidden_columns(
     hidden_zones: &[HiddenZone],
     dim: &DimensionId,
     cx: i32,

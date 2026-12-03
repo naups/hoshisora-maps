@@ -392,7 +392,7 @@ fn finalize_resolved_model(
                 face.tint = true;
             }
         }
-    } else if tint_hint == TintKind::None {
+    } else if tint_hint == TintKind::None || is_submerged_plant_id(block_id) {
         for c in &mut cuboids {
             for face in c.faces.iter_mut().flatten() {
                 face.tint = false;
@@ -1492,7 +1492,11 @@ fn builtin_block_model(
         | "lily_of_the_valley" | "rose_bush" | "peony" | "lilac" | "sunflower" | "seagrass"
         | "tall_seagrass" | "kelp" | "kelp_plant" | "oak_sapling" | "spruce_sapling"
         | "birch_sapling" | "cobweb" | "dead_bush" | "sweet_berry_bush" => {
-            make_cross_cuboids(&tex, tint != TintKind::None, false)
+            make_cross_cuboids(
+                &tex,
+                tint != TintKind::None && !is_submerged_plant_id(block_id),
+                false,
+            )
         }
         "water" | "flowing_water" | "bubble_column" => {
             let water = "minecraft:block/water_still";
@@ -2086,6 +2090,21 @@ mod tests {
         for c in &pool.cuboids {
             for face in c.faces.iter().flatten() {
                 assert!(face.tint, "TintKind::Water face should force tint=true");
+            }
+        }
+
+        for plant in [
+            "minecraft:kelp",
+            "minecraft:kelp_plant",
+            "minecraft:seagrass",
+            "minecraft:tall_seagrass",
+        ] {
+            let m = resolve_block_model(&src, plant, None).unwrap();
+            assert!(!m.cuboids.is_empty());
+            for c in &m.cuboids {
+                for face in c.faces.iter().flatten() {
+                    assert!(!face.tint, "{plant} face should stay untinted");
+                }
             }
         }
     }

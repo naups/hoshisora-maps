@@ -87,6 +87,12 @@ pub struct RenderConfig {
     pub chunk3d_cache_mb: usize,
     #[serde(default = "default_max_3d_radius")]
     pub max_3d_chunk_radius: u8,
+    #[serde(default = "default_enable_3d_lod")]
+    pub enable_3d_lod: bool,
+    #[serde(default = "default_max_3d_lod_level")]
+    pub max_3d_lod_level: u8,
+    #[serde(default = "default_lod_cache_mb")]
+    pub lod_cache_mb: usize,
 }
 
 impl Default for RenderConfig {
@@ -96,6 +102,9 @@ impl Default for RenderConfig {
             scan_interval_secs: default_scan_interval(),
             chunk3d_cache_mb: default_chunk3d_cache_mb(),
             max_3d_chunk_radius: default_max_3d_radius(),
+            enable_3d_lod: default_enable_3d_lod(),
+            max_3d_lod_level: default_max_3d_lod_level(),
+            lod_cache_mb: default_lod_cache_mb(),
         }
     }
 }
@@ -155,6 +164,15 @@ fn default_chunk3d_cache_mb() -> usize {
 fn default_max_3d_radius() -> u8 {
     4
 }
+fn default_enable_3d_lod() -> bool {
+    true
+}
+fn default_max_3d_lod_level() -> u8 {
+    3
+}
+fn default_lod_cache_mb() -> usize {
+    256
+}
 
 #[cfg(test)]
 mod tests {
@@ -166,6 +184,23 @@ mod tests {
         let cfg = AppConfig::from_toml_str(raw).unwrap();
         assert_eq!(cfg.server.bind, "127.0.0.1:8125");
         assert_eq!(cfg.render.worker_threads, 2);
+        assert!(cfg.render.enable_3d_lod);
+        assert_eq!(cfg.render.max_3d_lod_level, 3);
+        assert_eq!(cfg.render.lod_cache_mb, 256);
         assert_eq!(cfg.minecraft.dimensions.len(), 3);
+    }
+
+    #[test]
+    fn parse_render_lod_overrides() {
+        let raw = r#"
+[render]
+enable_3d_lod = false
+max_3d_lod_level = 4
+lod_cache_mb = 512
+"#;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert!(!cfg.render.enable_3d_lod);
+        assert_eq!(cfg.render.max_3d_lod_level, 4);
+        assert_eq!(cfg.render.lod_cache_mb, 512);
     }
 }

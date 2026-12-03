@@ -2,6 +2,7 @@ pub mod chunk3d;
 #[cfg(feature = "config")]
 pub mod config;
 pub mod live;
+pub mod lod3d;
 pub mod manifest;
 
 pub use chunk3d::{
@@ -14,6 +15,11 @@ pub use config::{AppConfig, MinecraftConfig, PrivacyConfig, RenderConfig, Server
 pub use live::{
     BrowserLiveEvent, BrowserPlayer, CompanionFrame, LivePlayer, MAX_COMPANION_FRAME_BYTES,
     SpawnPos, WorldBorderInfo, decode_companion_frame, encode_companion_frame,
+};
+pub use lod3d::{
+    HLOD_MAGIC, HLOD_VERSION, LOD_AIR_IDX, LOD_FLAG_CUTOUT, LOD_FLAG_EMISSIVE, LOD_FLAG_OPAQUE,
+    LOD_FLAG_WATER, LOD_HIDDEN_IDX, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection,
+    LodSlice,
 };
 pub use manifest::{BlockAppearanceEntry, BlockAppearanceManifest, TintKind, VisualKind};
 
@@ -209,6 +215,10 @@ pub struct MapMetaResponse {
     pub world_border: WorldBorderInfo,
     pub assets_revision: String,
     pub max_3d_chunk_radius: u8,
+    #[serde(default)]
+    pub enable_3d_lod: bool,
+    #[serde(default)]
+    pub max_3d_lod_level: u8,
 }
 
 #[cfg(test)]
@@ -248,5 +258,31 @@ mod tests {
         assert!(z.intersects_chunk(&DimensionId::Overworld, 6, -2));
         // Chunk (5, -2) covers x: 80..=95
         assert!(!z.intersects_chunk(&DimensionId::Overworld, 5, -2));
+    }
+
+    #[test]
+    fn map_meta_response_lod_defaults_and_roundtrip() {
+        let legacy_json = r#"{
+            "version":"0.1.0",
+            "base_path":"/",
+            "dimensions":[],
+            "spawn":{"x":0,"y":64,"z":0},
+            "world_border":{"center_x":0.0,"center_z":0.0,"size":1000.0},
+            "assets_revision":"rev1",
+            "max_3d_chunk_radius":4
+        }"#;
+        let legacy: MapMetaResponse = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.enable_3d_lod);
+        assert_eq!(legacy.max_3d_lod_level, 0);
+
+        let with_lod = MapMetaResponse {
+            enable_3d_lod: true,
+            max_3d_lod_level: 3,
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&with_lod).unwrap();
+        let decoded: MapMetaResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.enable_3d_lod);
+        assert_eq!(decoded.max_3d_lod_level, 3);
     }
 }

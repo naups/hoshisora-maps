@@ -1,4 +1,4 @@
-use hoshisora_protocol::{FilteredChunkShell, H3D1_MAGIC, ProtocolError};
+use hoshisora_protocol::{FilteredChunkShell, H3D1_MAGIC, LodSection, ProtocolError};
 use ruzstd::decoding::StreamingDecoder;
 use std::io::Read;
 use thiserror::Error;
@@ -64,10 +64,15 @@ pub fn decode_chunk_payload(raw: &[u8]) -> Result<Vec<FilteredChunkShell>, Wasm3
     }
 }
 
+/// Decodes an `HLOD` binary section payload.
+pub fn decode_lod_payload(raw: &[u8]) -> Result<LodSection, Wasm3dError> {
+    Ok(LodSection::decode(raw)?)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use hoshisora_protocol::FilteredSection;
+    use hoshisora_protocol::{FilteredSection, LOD_FLAG_OPAQUE, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSlice};
 
     /// Wraps `payload` in a valid RFC 8878 Zstandard frame using raw (uncompressed) blocks.
     pub(crate) fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
@@ -163,6 +168,37 @@ pub(crate) mod tests {
         assert!(matches!(
             decode_chunk_payload(b"H3DB\x01\x00\x10\x00\x00\x00abc"),
             Err(Wasm3dError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn decode_hlod_over_zstd_and_rejects_bad_inputs() {
+        let section = LodSection {
+            level: 1,
+            sx: -2,
+            sz: 5,
+            materials: vec![LodMaterial {
+                top_rgb: [90, 170, 60],
+                side_rgb: [110, 80, 50],
+                alpha: 255,
+                flags: LOD_FLAG_OPAQUE,
+            }],
+            slices: vec![LodSlice {
+                slice_y: 2,
+                voxel_indices: vec![2; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
+                light: Vec::new(),
+            }],
+        };
+        let zst = wrap_zstd_raw_frame(&section.encode().unwrap());
+        let raw = decompress_zstd(&zst).unwrap();
+        assert_eq!(decode_lod_payload(&raw).unwrap(), section);
+        assert!(matches!(
+            decode_lod_payload(b"BAD!"),
+            Err(Wasm3dError::Protocol(ProtocolError::InvalidMagic))
+        ));
+        assert!(matches!(
+            decode_lod_payload(b"HL"),
+            Err(Wasm3dError::Protocol(ProtocolError::UnexpectedEof))
         ));
     }
 }

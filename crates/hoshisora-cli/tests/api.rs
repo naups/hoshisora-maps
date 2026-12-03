@@ -3,7 +3,7 @@ use axum::http::{Request, StatusCode, header};
 use hoshisora_cli::live_ingest::LiveStateInner;
 use hoshisora_cli::server::{AppState, build_router};
 use hoshisora_protocol::{
-    AppConfig, CompanionFrame, DimensionId, MapMetaResponse, PublicMarker, SpawnPos,
+    AppConfig, CompanionFrame, DimensionId, LodSection, MapMetaResponse, PublicMarker, SpawnPos,
     WorldBorderInfo,
 };
 use image::{Rgba, RgbaImage};
@@ -56,6 +56,7 @@ fn setup_test_config(root: &std::path::Path, base_path: &str) -> AppConfig {
     std::fs::write(web_dir.join("main.js"), b"export const ok = true;").unwrap();
     std::fs::write(web_dir.join("styles/base.css"), b"body{margin:0}").unwrap();
     std::fs::write(web_dir.join("wasm/wasm_3d_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(web_dir.join("favicon.ico"), b"\x00\x00\x01\x00").unwrap();
 
     let mut cfg = AppConfig::from_toml_str("").unwrap();
     cfg.server.base_path = base_path.to_string();
@@ -165,6 +166,8 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
     assert_eq!(meta.spawn, SpawnPos { x: 8, y: 64, z: -8 });
     assert_eq!(meta.world_border.size, 10000.0);
     assert_eq!(meta.assets_revision, assets.revision_hash());
+    assert!(meta.enable_3d_lod);
+    assert_eq!(meta.max_3d_lod_level, 3);
     assert!(meta.dimensions.iter().any(|d| d.slug == "the_nether" && d.has_nether_roof));
 
     // 3. /api/v1/tiles/overworld/0/0/0/0.webp -> 200 + ETag -> 304
@@ -583,4 +586,146 @@ async fn http_compression_respects_predicates() {
         res_subpath_models.headers()[header::CONTENT_ENCODING],
         "gzip"
     );
+}
+
+#[tokio::test]
+async fn lod3d_endpoint_and_favicon_mime() {
+    let tmp = TempDir::new("lod3d");
+    let cfg = setup_test_config(&tmp.0, "/");
+    let region_dir = cfg
+        .minecraft
+        .world_dir
+        .join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&region_dir).unwrap();
+    std::fs::write(region_dir.join("r.0.0.mca"), vec![0u8; 8192]).unwrap();
+
+    let assets = Arc::new(AssetRegistry::build(None, None, None).unwrap());
+    let live = LiveStateInner::new_shared();
+    let app = build_router(Arc::new(AppState::new(
+        cfg.clone(),
+        Arc::clone(&assets),
+        Arc::clone(&live),
+    )));
+
+    // 1. /favicon.ico -> image/x-icon
+    let res_ico = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/favicon.ico")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ico.status(), StatusCode::OK);
+    assert_eq!(res_ico.headers()[header::CONTENT_TYPE], "image/x-icon");
+
+    // 2. Existing region -> 200 OK with HLOD zstd payload and no double gzip
+    let res_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/1/0/0")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), StatusCode::OK);
+    assert_eq!(
+        res_ok.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(res_ok.headers()["x-content-encoding"], "zstd");
+    assert_eq!(
+        res_ok.headers()[header::CACHE_CONTROL],
+        "public, max-age=300"
+    );
+    assert!(!res_ok.headers().contains_key(header::CONTENT_ENCODING));
+    let compressed = to_bytes(res_ok.into_body(), 1024 * 1024).await.unwrap();
+    let raw = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
+    let decoded = LodSection::decode(&raw).unwrap();
+    assert_eq!(decoded.level, 1);
+    assert_eq!(decoded.sx, 0);
+    assert_eq!(decoded.sz, 0);
+
+    // 3. Absent region -> 204 No Content
+    let res_absent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/1/50/50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_absent.status(), StatusCode::NO_CONTENT);
+
+    // 4. Out-of-range level -> 400 Bad Request; unknown dim -> 404 Not Found
+    let res_lvl0 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/0/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_lvl0.status(), StatusCode::BAD_REQUEST);
+
+    let res_lvl4 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/4/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_lvl4.status(), StatusCode::BAD_REQUEST);
+
+    let res_bad_dim = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/unknown_dim/1/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_dim.status(), StatusCode::NOT_FOUND);
+
+    // 5. Disabled enable_3d_lod -> 404 Not Found + reflected in /api/v1/meta
+    let mut disabled_cfg = cfg;
+    disabled_cfg.render.enable_3d_lod = false;
+    let disabled_app = build_router(Arc::new(AppState::new(disabled_cfg, assets, live)));
+    let res_disabled = disabled_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/1/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_disabled.status(), StatusCode::NOT_FOUND);
+
+    let res_meta = disabled_app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/meta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = to_bytes(res_meta.into_body(), 1024 * 1024).await.unwrap();
+    let meta: MapMetaResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!meta.enable_3d_lod);
 }

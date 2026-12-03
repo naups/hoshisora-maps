@@ -6,6 +6,8 @@
   <meta name="hoshisora-base" content="">
   <meta name="color-scheme" content="dark">
   <title>Hoshisora Maps</title>
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles/base.css">
   <link rel="stylesheet" href="styles/hud.css">
   <link rel="stylesheet" href="styles/overlays.css">
@@ -42,9 +44,10 @@
         </button>
         <div id="layer-menu" popover="auto" class="glass-panel popover-panel" aria-label="Map layers">
           <p class="panel-title">Lighting</p>
-          <div class="segmented" role="group" aria-label="Day or Night lighting">
+          <div class="segmented" role="group" aria-label="Lighting mode">
             <button id="layer-day" type="button" class="seg-btn" aria-pressed="true">Day</button>
             <button id="layer-night" type="button" class="seg-btn" aria-pressed="false">Night</button>
+            <button id="layer-fullbright" type="button" class="seg-btn" aria-pressed="false" hidden>Fullbright</button>
           </div>
           <div id="nether-roof-row" class="switch-row" hidden>
             <label for="nether-roof-toggle">Nether Roof</label>
@@ -105,12 +108,13 @@
             </div>
           </div>
 
-          <div class="setting-block">
-            <p class="panel-title">Lighting</p>
-            <div class="segmented segmented-3" role="group" aria-label="3D lighting fullbright">
-              <button type="button" class="seg-btn" data-fullbright="auto" aria-pressed="true">Auto</button>
-              <button type="button" class="seg-btn" data-fullbright="on" aria-pressed="false">Fullbright</button>
-              <button type="button" class="seg-btn" data-fullbright="off" aria-pressed="false">Shaded</button>
+          <div id="settings-3d-lod-block" class="setting-block" hidden>
+            <p class="panel-title">Voxy LOD</p>
+            <div class="segmented segmented-4" role="group" aria-label="3D Voxy LOD distance">
+              <button type="button" class="seg-btn" data-lod-preset="off" aria-pressed="false">Off</button>
+              <button type="button" class="seg-btn" data-lod-preset="near" aria-pressed="false">12 ch</button>
+              <button type="button" class="seg-btn" data-lod-preset="med" aria-pressed="true">24 ch</button>
+              <button type="button" class="seg-btn" data-lod-preset="far" aria-pressed="false">48 ch</button>
             </div>
           </div>
         </section>
