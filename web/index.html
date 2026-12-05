@@ -17,6 +17,7 @@
   <main class="viewport" tabindex="-1">
     <canvas id="map-2d" class="map-canvas" tabindex="0" aria-label="Interactive 2D world map"></canvas>
     <canvas id="map-3d" class="map-canvas" tabindex="0" aria-label="Interactive 3D world view" hidden></canvas>
+    <canvas id="overlay-3d" class="overlay-canvas" aria-hidden="true" hidden></canvas>
   </main>
 
   <div class="hud-shell">
@@ -26,7 +27,7 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <polygon points="12 2 15.1 8.6 22 9.3 17 14 18.2 21 12 17.3 5.8 21 7 14 2 9.3 8.9 8.6 12 2"/>
           </svg>
-          <h1>Hoshisora</h1>
+          <h1 id="brand-title">Hoshisora</h1>
         </div>
 
         <button id="dim-btn" type="button" class="hud-btn" popovertarget="dim-menu">
@@ -52,6 +53,10 @@
           <div id="nether-roof-row" class="switch-row" hidden>
             <label for="nether-roof-toggle">Nether Roof</label>
             <input id="nether-roof-toggle" type="checkbox">
+          </div>
+          <div id="marker-cats-block" class="setting-block" hidden>
+            <p class="panel-title">Marker Layers</p>
+            <div id="marker-cats-list" class="stack-list"></div>
           </div>
         </div>
       </div>
@@ -117,10 +122,50 @@
               <button type="button" class="seg-btn" data-lod-preset="far" aria-pressed="false">56 ch</button>
             </div>
           </div>
+
+          <div class="setting-block">
+            <p class="panel-title">Quality</p>
+            <div class="segmented segmented-3" role="group" aria-label="3D render quality">
+              <button type="button" class="seg-btn" data-quality="low" aria-pressed="false">Low</button>
+              <button type="button" class="seg-btn" data-quality="balanced" aria-pressed="true">Balanced</button>
+              <button type="button" class="seg-btn" data-quality="ultra" aria-pressed="false">Ultra</button>
+            </div>
+          </div>
+
+          <div class="setting-block">
+            <div class="setting-head">
+              <label for="settings-3d-fly-speed" class="panel-title">Fly Speed</label>
+              <output id="settings-3d-fly-speed-val" class="setting-val" for="settings-3d-fly-speed">1.0×</output>
+            </div>
+            <input id="settings-3d-fly-speed" class="range-input" type="range" min="0.5" max="3.0" step="0.1" value="1.0">
+          </div>
+
+          <div class="setting-block">
+            <div class="switch-row switch-row-compact">
+              <label for="settings-3d-cut-toggle">Y-Cutaway</label>
+              <input id="settings-3d-cut-toggle" type="checkbox">
+            </div>
+            <div id="settings-3d-cut-range-wrap" class="cut-range-wrap" hidden>
+              <div class="setting-head">
+                <label for="settings-3d-cut-y" class="panel-title">Cut Height</label>
+                <output id="settings-3d-cut-y-val" class="setting-val" for="settings-3d-cut-y">Y 122</output>
+              </div>
+              <input id="settings-3d-cut-y" class="range-input" type="range" min="-64" max="320" step="1" value="122">
+            </div>
+          </div>
         </section>
         <button id="view-mode-btn" type="button" class="hud-btn primary">3D View</button>
       </nav>
     </header>
+
+    <button id="compass-3d" type="button" class="glass-pill compass-3d" aria-label="Reset 3D camera heading to North" title="Reset to North" hidden>
+      <span id="compass-dial" class="compass-dial" aria-hidden="true">
+        <span class="compass-n">N</span>
+        <span class="compass-e">E</span>
+        <span class="compass-s">S</span>
+        <span class="compass-w">W</span>
+      </span>
+    </button>
 
     <aside id="ruler-card" class="glass-panel ruler-card" aria-label="Distance and area measurement" hidden>
       <div class="card-head">

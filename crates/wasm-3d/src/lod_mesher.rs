@@ -5,10 +5,10 @@ use hoshisora_protocol::{
     LOD_AIR_IDX, LOD_FLAG_CUTOUT, LOD_FLAG_EMISSIVE, LOD_FLAG_OPAQUE, LOD_FLAG_WATER,
     LOD_HIDDEN_IDX, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection, LodSlice, RenderPass,
 };
-use std::collections::HashMap;
 
 const SLICE_VOXELS: usize = LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y;
 const MAX_MASK_LEN: usize = LOD_SECTION_XZ * LOD_SECTION_XZ;
+const WATER_SURFACE_INSET: f32 = 0.125;
 
 #[derive(Default, Clone, Copy)]
 pub struct LodNeighbors<'a> {
@@ -22,11 +22,14 @@ pub struct LodNeighbors<'a> {
 struct LodGreedyCell {
     mat_idx: u16,
     light_byte: u8,
+    y_bot_sub: i8,
+    y_top_sub: u8,
+    water_inset: bool,
 }
 
 struct LodLookup<'a> {
     section: &'a LodSection,
-    slices_by_y: HashMap<i16, &'a LodSlice>,
+    slices_sorted: bool,
     min_slice_y: i16,
     has_any_light: bool,
     has_skylight: bool,
@@ -34,8 +37,10 @@ struct LodLookup<'a> {
 
 impl<'a> LodLookup<'a> {
     fn new(section: &'a LodSection) -> Self {
-        let slices_by_y: HashMap<i16, &LodSlice> =
-            section.slices.iter().map(|sl| (sl.slice_y, sl)).collect();
+        let slices_sorted = section
+            .slices
+            .windows(2)
+            .all(|w| w[0].slice_y < w[1].slice_y);
         let min_slice_y = section
             .slices
             .iter()
@@ -52,11 +57,33 @@ impl<'a> LodLookup<'a> {
             .any(|sl| sl.light.len() == SLICE_VOXELS && sl.light.iter().any(|&b| b >= 0x10));
         Self {
             section,
-            slices_by_y,
+            slices_sorted,
             min_slice_y,
             has_any_light,
             has_skylight,
         }
+    }
+
+    #[inline]
+    fn slice_at(&self, sy: i16) -> Option<&'a LodSlice> {
+        if self.slices_sorted {
+            self.section
+                .slices
+                .binary_search_by_key(&sy, |sl| sl.slice_y)
+                .ok()
+                .map(|idx| &self.section.slices[idx])
+        } else {
+            self.section.slices.iter().find(|sl| sl.slice_y == sy)
+        }
+    }
+}
+
+#[inline]
+fn slice_top_sub(slice: &LodSlice, idx: usize, max_sub: u8) -> u8 {
+    if slice.top_heights.len() == SLICE_VOXELS {
+        (slice.top_heights[idx] + 1).min(max_sub)
+    } else {
+        max_sub
     }
 }
 
@@ -104,10 +131,14 @@ impl LodClip {
 
 enum NeighborState<'a> {
     MissingSection,
+    Clipped {
+        light: u8,
+    },
     Cell {
         idx: u16,
         mat: Option<&'a LodMaterial>,
         light: u8,
+        top_sub: u8,
     },
 }
 
@@ -150,6 +181,8 @@ pub fn mesh_lod_section_with_neighbors(
 
     let s = 1i32 << section.level;
     let half_s = s >> 1;
+    let step_y = (s / 16).max(1) as f32;
+    let max_sub = s.min(16) as u8;
     let wx_sec = section
         .sx
         .saturating_mul(LOD_SECTION_XZ as i32)
@@ -225,6 +258,13 @@ pub fn mesh_lod_section_with_neighbors(
                             continue;
                         }
 
+                        let self_top_sub = slice_top_sub(slice, idx, max_sub);
+                        let self_water_inset = (mat.flags & LOD_FLAG_WATER) != 0
+                            && !is_above_water_or_opaque(&self_lookup, slice, lx, ly, lz);
+                        let mut y_bot_sub: i8 = 0;
+                        let mut y_top_sub: u8 = self_top_sub;
+                        let water_inset = face_idx != 0 && self_water_inset;
+
                         let nbr_light = match neighbor_state(
                             &self_lookup,
                             &nbrs,
@@ -233,6 +273,7 @@ pub fn mesh_lod_section_with_neighbors(
                             slice,
                             [lx, ly, lz],
                             spec.normal,
+                            max_sub,
                         ) {
                             NeighborState::MissingSection => {
                                 if is_lod_translucent(mat)
@@ -241,15 +282,36 @@ pub fn mesh_lod_section_with_neighbors(
                                 {
                                     continue;
                                 }
+                                if face_idx >= 2 && (mat.flags & LOD_FLAG_OPAQUE) != 0 {
+                                    y_bot_sub = -(max_sub as i8);
+                                }
                                 default_sky_light
+                            }
+                            NeighborState::Clipped { light } => {
+                                if face_idx >= 2
+                                    && (mat.flags & LOD_FLAG_OPAQUE) != 0
+                                    && !is_above_opaque_or_hidden(&self_lookup, slice, lx, ly, lz)
+                                {
+                                    y_bot_sub = -(max_sub as i8);
+                                }
+                                light
                             }
                             NeighborState::Cell {
                                 idx: nbr_idx,
                                 mat: nbr_mat,
                                 light,
+                                top_sub: nbr_top_sub,
                             } => {
                                 if is_face_culled(mat, face_idx, nbr_idx, nbr_mat) {
-                                    continue;
+                                    if face_idx >= 2
+                                        && nbr_idx >= 2
+                                        && nbr_top_sub < self_top_sub
+                                    {
+                                        y_bot_sub = nbr_top_sub as i8;
+                                        y_top_sub = self_top_sub;
+                                    } else {
+                                        continue;
+                                    }
                                 }
                                 light
                             }
@@ -272,6 +334,9 @@ pub fn mesh_lod_section_with_neighbors(
                         mask[iv * u_len + iu] = Some(LodGreedyCell {
                             mat_idx,
                             light_byte,
+                            y_bot_sub,
+                            y_top_sub,
+                            water_inset,
                         });
                         any_cell = true;
                     }
@@ -292,13 +357,19 @@ pub fn mesh_lod_section_with_neighbors(
                         while iu + w < u_len && mask[iv * u_len + iu + w] == Some(cell) {
                             w += 1;
                         }
+                        let allow_v_merge = face_idx <= 1
+                            || (cell.y_bot_sub == 0
+                                && cell.y_top_sub == max_sub
+                                && !cell.water_inset);
                         let mut h = 1usize;
-                        while iv + h < v_len
-                            && mask[(iv + h) * u_len + iu..][..w]
-                                .iter()
-                                .all(|&m| m == Some(cell))
-                        {
-                            h += 1;
+                        if allow_v_merge {
+                            while iv + h < v_len
+                                && mask[(iv + h) * u_len + iu..][..w]
+                                    .iter()
+                                    .all(|&m| m == Some(cell))
+                            {
+                                h += 1;
+                            }
                         }
                         for dy in 0..h {
                             mask[(iv + dy) * u_len + iu..][..w].fill(None);
@@ -306,7 +377,20 @@ pub fn mesh_lod_section_with_neighbors(
 
                         let mat = &section.materials[usize::from(cell.mat_idx)];
                         let (min_pt, max_pt) = lod_greedy_bounds(
-                            face_idx, slice_pos, iu, iv, w, h, s, wx_sec, wy_slice, wz_sec,
+                            face_idx,
+                            slice_pos,
+                            iu,
+                            iv,
+                            w,
+                            h,
+                            s,
+                            step_y,
+                            cell.y_bot_sub,
+                            cell.y_top_sub,
+                            cell.water_inset,
+                            wx_sec,
+                            wy_slice,
+                            wz_sec,
                         );
                         let positions = box_face_positions(spec.corners, min_pt, max_pt);
                         let face_rgb = if face_idx <= 1 {
@@ -383,29 +467,51 @@ fn lod_greedy_bounds(
     w: usize,
     h: usize,
     s: i32,
+    step_y: f32,
+    y_bot_sub: i8,
+    y_top_sub: u8,
+    water_inset: bool,
     wx_sec: i32,
     wy_slice: i32,
     wz_sec: i32,
 ) -> ([f32; 3], [f32; 3]) {
     let sf = s as f32;
+    let inset = if water_inset { WATER_SURFACE_INSET } else { 0.0 };
     match face_idx {
         0 | 1 => {
             let x0 = (wx_sec + (iu as i32) * s) as f32;
             let y0 = (wy_slice + (slice_pos as i32) * s) as f32;
             let z0 = (wz_sec + (iv as i32) * s) as f32;
-            ([x0, y0, z0], [x0 + (w as i32 * s) as f32, y0 + sf, z0 + (h as i32 * s) as f32])
+            let y1 = if face_idx == 1 {
+                y0 + f32::from(y_top_sub) * step_y - inset
+            } else {
+                y0 + sf
+            };
+            ([x0, y0, z0], [x0 + (w as i32 * s) as f32, y1, z0 + (h as i32 * s) as f32])
         }
         2 | 3 => {
             let x0 = (wx_sec + (iu as i32) * s) as f32;
-            let y0 = (wy_slice + (iv as i32) * s) as f32;
+            let y_base = (wy_slice + (iv as i32) * s) as f32;
             let z0 = (wz_sec + (slice_pos as i32) * s) as f32;
-            ([x0, y0, z0], [x0 + (w as i32 * s) as f32, y0 + (h as i32 * s) as f32, z0 + sf])
+            let y0 = y_base + f32::from(y_bot_sub) * step_y;
+            let y1 = if h == 1 {
+                y_base + f32::from(y_top_sub) * step_y - inset
+            } else {
+                y_base + (h as i32 * s) as f32
+            };
+            ([x0, y0, z0], [x0 + (w as i32 * s) as f32, y1, z0 + sf])
         }
         _ => {
             let x0 = (wx_sec + (slice_pos as i32) * s) as f32;
-            let y0 = (wy_slice + (iv as i32) * s) as f32;
+            let y_base = (wy_slice + (iv as i32) * s) as f32;
             let z0 = (wz_sec + (iu as i32) * s) as f32;
-            ([x0, y0, z0], [x0 + sf, y0 + (h as i32 * s) as f32, z0 + (w as i32 * s) as f32])
+            let y0 = y_base + f32::from(y_bot_sub) * step_y;
+            let y1 = if h == 1 {
+                y_base + f32::from(y_top_sub) * step_y - inset
+            } else {
+                y_base + (h as i32 * s) as f32
+            };
+            ([x0, y0, z0], [x0 + sf, y1, z0 + (w as i32 * s) as f32])
         }
     }
 }
@@ -427,6 +533,27 @@ fn slice_light(
     }
 }
 
+fn above_voxel_idx(
+    lookup: &LodLookup<'_>,
+    slice: &LodSlice,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+) -> u16 {
+    if ly + 1 < LOD_SLICE_Y {
+        let idx = (ly + 1) * LOD_SECTION_XZ * LOD_SECTION_XZ + lz * LOD_SECTION_XZ + lx;
+        slice.voxel_indices[idx]
+    } else {
+        let idx = lz * LOD_SECTION_XZ + lx;
+        match slice.slice_y.checked_add(1).and_then(|y| lookup.slice_at(y)) {
+            Some(above_slice) if above_slice.voxel_indices.len() == SLICE_VOXELS => {
+                above_slice.voxel_indices[idx]
+            }
+            _ => LOD_AIR_IDX,
+        }
+    }
+}
+
 fn is_above_opaque_or_hidden(
     lookup: &LodLookup<'_>,
     slice: &LodSlice,
@@ -434,22 +561,7 @@ fn is_above_opaque_or_hidden(
     ly: usize,
     lz: usize,
 ) -> bool {
-    let above_idx = if ly + 1 < LOD_SLICE_Y {
-        let idx = (ly + 1) * LOD_SECTION_XZ * LOD_SECTION_XZ + lz * LOD_SECTION_XZ + lx;
-        slice.voxel_indices[idx]
-    } else {
-        let idx = lz * LOD_SECTION_XZ + lx;
-        match slice
-            .slice_y
-            .checked_add(1)
-            .and_then(|y| lookup.slices_by_y.get(&y).copied())
-        {
-            Some(above_slice) if above_slice.voxel_indices.len() == SLICE_VOXELS => {
-                above_slice.voxel_indices[idx]
-            }
-            _ => LOD_AIR_IDX,
-        }
-    };
+    let above_idx = above_voxel_idx(lookup, slice, lx, ly, lz);
     above_idx == LOD_HIDDEN_IDX
         || (above_idx >= 2
             && lookup
@@ -459,6 +571,24 @@ fn is_above_opaque_or_hidden(
                 .is_some_and(|m| (m.flags & LOD_FLAG_OPAQUE) != 0))
 }
 
+fn is_above_water_or_opaque(
+    lookup: &LodLookup<'_>,
+    slice: &LodSlice,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+) -> bool {
+    let above_idx = above_voxel_idx(lookup, slice, lx, ly, lz);
+    above_idx == LOD_HIDDEN_IDX
+        || (above_idx >= 2
+            && lookup
+                .section
+                .materials
+                .get(usize::from(above_idx - 2))
+                .is_some_and(|m| (m.flags & (LOD_FLAG_OPAQUE | LOD_FLAG_WATER)) != 0))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn neighbor_state<'a>(
     self_lookup: &LodLookup<'a>,
     nbrs: &NeighborLookups<'a>,
@@ -467,6 +597,7 @@ fn neighbor_state<'a>(
     slice: &'a LodSlice,
     local: [usize; 3],
     normal: [i32; 3],
+    max_sub: u8,
 ) -> NeighborState<'a> {
     let nx = local[0] as i32 + normal[0];
     let ny = local[1] as i32 + normal[1];
@@ -479,9 +610,7 @@ fn neighbor_state<'a>(
 
     if nx < 0 || nx >= LOD_SECTION_XZ as i32 || nz < 0 || nz >= LOD_SECTION_XZ as i32 {
         if clip.contains_cell(nx, nz) {
-            return NeighborState::Cell {
-                idx: LOD_AIR_IDX,
-                mat: None,
+            return NeighborState::Clipped {
                 light: default_sky_light,
             };
         }
@@ -499,7 +628,7 @@ fn neighbor_state<'a>(
             return NeighborState::MissingSection;
         };
 
-        let target_slice = nbr.slices_by_y.get(&slice.slice_y).copied();
+        let target_slice = nbr.slice_at(slice.slice_y);
         let nidx = local[1] * LOD_SECTION_XZ * LOD_SECTION_XZ + nzu * LOD_SECTION_XZ + nxu;
         let nbr_default_sky = if (!self_lookup.has_any_light && !nbr.has_any_light)
             || self_lookup.has_skylight
@@ -523,25 +652,25 @@ fn neighbor_state<'a>(
             Some(ts) if ts.voxel_indices.len() == SLICE_VOXELS => ts.voxel_indices[nidx],
             _ => LOD_AIR_IDX,
         };
+        let top_sub = target_slice.map_or(max_sub, |ts| slice_top_sub(ts, nidx, max_sub));
         let mat = (idx >= 2)
             .then(|| nbr.section.materials.get(usize::from(idx - 2)))
             .flatten();
-        return NeighborState::Cell { idx, mat, light };
+        return NeighborState::Cell {
+            idx,
+            mat,
+            light,
+            top_sub,
+        };
     }
 
     let (target_slice, target_slice_y, ty) = if ny < 0 {
         let sy = slice.slice_y.saturating_sub(1);
-        let found = slice
-            .slice_y
-            .checked_sub(1)
-            .and_then(|y| self_lookup.slices_by_y.get(&y).copied());
+        let found = slice.slice_y.checked_sub(1).and_then(|y| self_lookup.slice_at(y));
         (found, sy, LOD_SLICE_Y - 1)
     } else if ny >= LOD_SLICE_Y as i32 {
         let sy = slice.slice_y.saturating_add(1);
-        let found = slice
-            .slice_y
-            .checked_add(1)
-            .and_then(|y| self_lookup.slices_by_y.get(&y).copied());
+        let found = slice.slice_y.checked_add(1).and_then(|y| self_lookup.slice_at(y));
         (found, sy, 0)
     } else {
         (Some(slice), slice.slice_y, ny as usize)
@@ -567,22 +696,24 @@ fn neighbor_state<'a>(
         }
     };
 
-    if clipped_xz[nzu * LOD_SECTION_XZ + nxu] {
-        return NeighborState::Cell {
-            idx: LOD_AIR_IDX,
-            mat: None,
-            light,
-        };
+    if normal[1] == 0 && clipped_xz[nzu * LOD_SECTION_XZ + nxu] {
+        return NeighborState::Clipped { light };
     }
 
     let idx = match target_slice {
         Some(ts) if ts.voxel_indices.len() == SLICE_VOXELS => ts.voxel_indices[nidx],
         _ => LOD_AIR_IDX,
     };
+    let top_sub = target_slice.map_or(max_sub, |ts| slice_top_sub(ts, nidx, max_sub));
     let mat = (idx >= 2)
         .then(|| self_lookup.section.materials.get(usize::from(idx - 2)))
         .flatten();
-    NeighborState::Cell { idx, mat, light }
+    NeighborState::Cell {
+        idx,
+        mat,
+        light,
+        top_sub,
+    }
 }
 
 #[inline]
@@ -628,6 +759,7 @@ mod tests {
             slice_y,
             voxel_indices: vec![LOD_AIR_IDX; SLICE_VOXELS],
             light: Vec::new(),
+            top_heights: Vec::new(),
         }
     }
 
@@ -692,6 +824,7 @@ mod tests {
                 slice_y: 0,
                 voxel_indices: vec![LOD_HIDDEN_IDX; SLICE_VOXELS],
                 light: Vec::new(),
+                top_heights: Vec::new(),
             }],
         };
         let hidden_mesh = mesh_lod_section(&hidden_section, 0, 0, 0, 0);
@@ -991,9 +1124,9 @@ mod tests {
             })
             .collect();
 
-        // Only the exposed surface rim at y=1..2, z=4..5 stays on x=32.
+        // Exposed surface rim at y=1..2, z=4..5 emits a 1-voxel downward skirt (y=0.0..2.0) on x=32.
         assert_eq!(x32_quads.len(), 1);
-        assert!((x32_quads[0][0] - 1.0).abs() < 1e-4);
+        assert!((x32_quads[0][0] - 0.0).abs() < 1e-4);
         assert!((x32_quads[0][1] - 2.0).abs() < 1e-4);
         assert!((x32_quads[0][2] - 4.0).abs() < 1e-4);
         assert!((x32_quads[0][3] - 5.0).abs() < 1e-4);
@@ -1081,5 +1214,94 @@ mod tests {
         let mesh_none =
             mesh_lod_section_with_neighbors(&section, LodNeighbors::default(), 0, 0, 0, 0, 0x0F);
         assert!(mesh_none.vertices.is_empty());
+    }
+
+    #[test]
+    fn hlod_v2_exact_top_heights_water_inset_step_faces_and_clipped_skirts() {
+        let stone = LodMaterial {
+            top_rgb: [120, 120, 120],
+            side_rgb: [100, 100, 100],
+            alpha: 255,
+            flags: LOD_FLAG_OPAQUE,
+        };
+        let water = LodMaterial {
+            top_rgb: [60, 120, 230],
+            side_rgb: [40, 100, 210],
+            alpha: 178,
+            flags: LOD_FLAG_WATER,
+        };
+
+        // L1 (s = 2): slice_y = 1, ly = 15 -> wy_voxel = 32 + 30 = 62 (covers Y = [62..64)).
+        let mut s = empty_slice(1);
+        s.top_heights = vec![0u8; SLICE_VOXELS];
+        // Flat ground y=62 (top_height = 0 -> top = 63.0) at (2, 15, 2) and (3, 15, 2),
+        // bordering clipped L0 at x < 4 (voxel lx=0..1 clipped -> (2,15,2) at wx=4..6 borders Clipped at wx=4).
+        set_voxel(&mut s, 2, 15, 2, 2);
+        s.top_heights[15 * 1024 + 2 * 32 + 2] = 0; // top = 63.0
+        set_voxel(&mut s, 3, 15, 2, 2);
+        s.top_heights[15 * 1024 + 2 * 32 + 3] = 1; // top = 64.0 (1-block step up!)
+        // Surface water at (6, 15, 2) with top_height = 0 -> top = 62.875.
+        set_voxel(&mut s, 6, 15, 2, 3);
+        s.top_heights[15 * 1024 + 2 * 32 + 6] = 0;
+
+        let section = LodSection {
+            level: 1,
+            sx: 0,
+            sz: 0,
+            materials: vec![stone, water],
+            slices: vec![s],
+        };
+        let mesh = mesh_lod_section(&section, 0, 4, 0, 16);
+
+        // Verify top (+Y) heights: 63.0 at x=4..6, 64.0 at x=6..8, 62.875 for water at x=12..14.
+        let mut tops = Vec::new();
+        for tri in mesh.indices.chunks_exact(6) {
+            let v0 = &mesh.vertices[tri[0] as usize * FLOATS_PER_VERTEX..];
+            let v1 = &mesh.vertices[tri[1] as usize * FLOATS_PER_VERTEX..];
+            let v2 = &mesh.vertices[tri[2] as usize * FLOATS_PER_VERTEX..];
+            if (v0[1] - v1[1]).abs() < 1e-4 && (v0[1] - v2[1]).abs() < 1e-4 && (v2[0] - v0[0]).abs() > 0.5 && (v2[2] - v0[2]).abs() > 0.5 {
+                tops.push((v0[0], v0[1]));
+            }
+        }
+        assert!(tops.iter().any(|&(x, y)| (x - 4.0).abs() < 1e-4 && (y - 63.0).abs() < 1e-4));
+        assert!(tops.iter().any(|&(x, y)| (x - 6.0).abs() < 1e-4 && (y - 64.0).abs() < 1e-4));
+        assert!(tops.iter().any(|&(x, y)| (x - 12.0).abs() < 1e-4 && (y - 62.875).abs() < 1e-4));
+
+        // Verify step face at x=6.0 spans y = 63.0..64.0 (NOT culled and NOT full 62..64).
+        let step_quad = mesh.indices.chunks_exact(6).find(|tri| {
+            [0, 1, 2, 5].iter().all(|&k| {
+                let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
+                (v[0] - 6.0).abs() < 1e-4
+            })
+        }).expect("step face at x=6.0 missing");
+        let step_ys: Vec<f32> = [0, 1, 2, 5]
+            .iter()
+            .map(|&k| mesh.vertices[step_quad[k] as usize * FLOATS_PER_VERTEX + 1])
+            .collect();
+        let step_min_y = step_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let step_max_y = step_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((step_min_y - 63.0).abs() < 1e-4);
+        assert!((step_max_y - 64.0).abs() < 1e-4);
+
+        // Verify clipped border at x=4.0 emits a 1-voxel downward skirt (62.0 - 2.0 = 60.0 .. 63.0).
+        let skirt_quad = mesh.indices.chunks_exact(6).find(|tri| {
+            [0, 1, 2, 5].iter().all(|&k| {
+                let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
+                (v[0] - 4.0).abs() < 1e-4
+            })
+        }).expect("skirt quad at x=4.0 missing");
+        let skirt_min_y = [0, 1, 2, 5]
+            .iter()
+            .map(|&k| mesh.vertices[skirt_quad[k] as usize * FLOATS_PER_VERTEX + 1])
+            .fold(f32::INFINITY, f32::min);
+        assert!((skirt_min_y - 60.0).abs() < 1e-4);
+
+        // Verify tight MeshBuffers.bounds wraps the actual geometry (not [0,0,0]).
+        assert!((mesh.bounds[0] - 4.0).abs() < 1e-4);
+        assert!((mesh.bounds[1] - 60.0).abs() < 1e-4);
+        assert!((mesh.bounds[2] - 4.0).abs() < 1e-4);
+        assert!((mesh.bounds[3] - 14.0).abs() < 1e-4);
+        assert!((mesh.bounds[4] - 64.0).abs() < 1e-4);
+        assert!((mesh.bounds[5] - 6.0).abs() < 1e-4);
     }
 }

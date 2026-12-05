@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
 pub const H3DB_MAGIC: [u8; 4] = *b"H3DB";
@@ -22,6 +23,55 @@ const VOXELS_PER_SECTION: usize = 4096;
 const LIGHT_BYTES_PER_SECTION: usize = 2048;
 const BIOMES_PER_SECTION: usize = 64;
 const ZSTD_LEVEL: i32 = 3;
+const NETHER_CUT_START_Y: i32 = 122;
+
+pub(crate) fn region_range_max_mtime(
+    world_dir: &Path,
+    dim: &DimensionId,
+    min_cx: i64,
+    max_cx: i64,
+    min_cz: i64,
+    max_cz: i64,
+) -> Result<Option<i64>, SlicerError> {
+    let min_rx = min_cx.div_euclid(32);
+    let max_rx = max_cx.div_euclid(32);
+    let min_rz = min_cz.div_euclid(32);
+    let max_rz = max_cz.div_euclid(32);
+
+    let region_dir = dim.region_dir(world_dir);
+    let mut max_mtime: Option<i64> = None;
+    for rz in min_rz..=max_rz {
+        for rx in min_rx..=max_rx {
+            let path = region_dir.join(format!("r.{rx}.{rz}.mca"));
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let mt = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+                    max_mtime = Some(max_mtime.map_or(mt, |prev| prev.max(mt)));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(SlicerError::Io(e)),
+            }
+        }
+    }
+    Ok(max_mtime)
+}
+
+fn cache_entry_with_mtime(mtime: i64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&mtime.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn cache_entry_matches(entry: &[u8], expected_mtime: i64) -> Option<&[u8]> {
+    (entry.len() >= 8 && i64::from_le_bytes(entry[..8].try_into().ok()?) == expected_mtime)
+        .then(|| &entry[8..])
+}
 
 #[derive(Debug, Error)]
 pub enum SlicerError {
@@ -126,6 +176,17 @@ impl ChunkSlicer {
             return Err(SlicerError::InvalidRadius);
         }
 
+        let border_r = i64::from(r) + 1;
+        let mtime_tag = region_range_max_mtime(
+            &self.world_dir,
+            dim,
+            i64::from(center_cx) - border_r,
+            i64::from(center_cx) + border_r,
+            i64::from(center_cz) - border_r,
+            i64::from(center_cz) + border_r,
+        )?
+        .unwrap_or(i64::MIN);
+
         let cache_key = SliceCacheKey::Area {
             dim: dim.as_id().to_string(),
             cx: center_cx,
@@ -137,6 +198,7 @@ impl ChunkSlicer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&cache_key)
+            .and_then(|entry| cache_entry_matches(&entry, mtime_tag).map(ToOwned::to_owned))
         {
             return Ok(hit);
         }
@@ -178,7 +240,7 @@ impl ChunkSlicer {
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(cache_key, compressed.clone());
+            .insert(cache_key, cache_entry_with_mtime(mtime_tag, &compressed));
 
         Ok(compressed)
     }
@@ -189,6 +251,21 @@ impl ChunkSlicer {
         tx: i32,
         tz: i32,
     ) -> Result<Option<Vec<u8>>, SlicerError> {
+        let core_min_cx = i64::from(tx) * 4;
+        let core_max_cx = core_min_cx + 3;
+        let core_min_cz = i64::from(tz) * 4;
+        let core_max_cz = core_min_cz + 3;
+
+        let mtime_tag = region_range_max_mtime(
+            &self.world_dir,
+            dim,
+            core_min_cx - 2,
+            core_max_cx + 2,
+            core_min_cz - 2,
+            core_max_cz + 2,
+        )?
+        .unwrap_or(i64::MIN);
+
         let cache_key = SliceCacheKey::Tile {
             dim: dim.as_id().to_string(),
             tx,
@@ -199,14 +276,10 @@ impl ChunkSlicer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&cache_key)
+            && let Some(payload) = cache_entry_matches(&hit, mtime_tag)
         {
-            return Ok((!hit.is_empty()).then_some(hit));
+            return Ok((!payload.is_empty()).then(|| payload.to_vec()));
         }
-
-        let core_min_cx = i64::from(tx) * 4;
-        let core_max_cx = core_min_cx + 3;
-        let core_min_cz = i64::from(tz) * 4;
-        let core_max_cz = core_min_cz + 3;
 
         // 1-chunk halo for cross-tile meshing plus 1 outer border chunk for Anti-X-Ray neighbor checks.
         let grid = ChunkGrid::load_rect(
@@ -225,7 +298,7 @@ impl ChunkSlicer {
             self.cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(cache_key, Vec::new());
+                .insert(cache_key, cache_entry_with_mtime(mtime_tag, &[]));
             return Ok(None);
         }
 
@@ -251,9 +324,108 @@ impl ChunkSlicer {
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(cache_key, compressed.clone());
+            .insert(cache_key, cache_entry_with_mtime(mtime_tag, &compressed));
 
         Ok(Some(compressed))
+    }
+
+    pub fn sample_surface_y(
+        &self,
+        dim: &DimensionId,
+        wx: i32,
+        wz: i32,
+        cut_nether_roof: bool,
+    ) -> Result<Option<i32>, SlicerError> {
+        if self.hidden_zones.iter().any(|z| z.contains(dim, wx, wz)) {
+            return Ok(None);
+        }
+
+        let cx = wx.div_euclid(16);
+        let cz = wz.div_euclid(16);
+        let lx = wx.rem_euclid(16) as usize;
+        let lz = wz.rem_euclid(16) as usize;
+        let rx = cx.div_euclid(32);
+        let rz = cz.div_euclid(32);
+
+        let mca_path = dim
+            .region_dir(&self.world_dir)
+            .join(format!("r.{rx}.{rz}.mca"));
+        let region = match RegionFile::open(&mca_path) {
+            Ok(rf) => rf,
+            Err(AnvilError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(AnvilError::InvalidHeader) => return Ok(None),
+            Err(e) => return Err(SlicerError::Anvil(e)),
+        };
+
+        let Some(chunk) = region.read_chunk(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)? else {
+            return Ok(None);
+        };
+        if !chunk.is_full() {
+            return Ok(None);
+        }
+
+        let mut order: Vec<usize> = (0..chunk.sections.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(chunk.sections[i].y));
+
+        let is_nether_cut = *dim == DimensionId::TheNether && cut_nether_roof;
+        let mut seen_cavity = false;
+        let mut prev_sec_bot = NETHER_CUT_START_Y + 1;
+
+        let section_air = |sec: &mc_anvil::ChunkSection| -> Vec<bool> {
+            sec.block_palette
+                .iter()
+                .map(|bs| {
+                    self.assets
+                        .lut_by_id(self.assets.lookup_id(&bs.canonical_key()))
+                        .is_air
+                })
+                .collect()
+        };
+
+        for idx in order {
+            let sec = &chunk.sections[idx];
+            let sec_bot = i32::from(sec.y) * 16;
+            if is_nether_cut {
+                if sec_bot > NETHER_CUT_START_Y {
+                    continue;
+                }
+                let clamped_top = (sec_bot + 15).min(NETHER_CUT_START_Y);
+                if clamped_top < prev_sec_bot - 1 {
+                    seen_cavity = true;
+                }
+                prev_sec_bot = sec_bot;
+                if sec.block_indices.is_empty() || sec.block_palette.is_empty() {
+                    seen_cavity = true;
+                    continue;
+                }
+                let is_air = section_air(sec);
+                let ly_hi = (clamped_top - sec_bot) as usize;
+                for ly in (0..=ly_hi).rev() {
+                    let pal_idx = sec.block_indices[(ly << 8) | (lz << 4) | lx] as usize;
+                    if is_air.get(pal_idx).copied().unwrap_or(true) {
+                        seen_cavity = true;
+                    } else if seen_cavity {
+                        return Ok(Some(sec_bot + ly as i32 + 1));
+                    }
+                }
+            } else {
+                if sec.block_indices.is_empty() || sec.block_palette.is_empty() {
+                    continue;
+                }
+                let is_air = section_air(sec);
+                if is_air.iter().all(|&a| a) {
+                    continue;
+                }
+                for ly in (0..16usize).rev() {
+                    let pal_idx = sec.block_indices[(ly << 8) | (lz << 4) | lx] as usize;
+                    if !is_air.get(pal_idx).copied().unwrap_or(true) {
+                        return Ok(Some(sec_bot + ly as i32 + 1));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     fn filter_chunk(
@@ -1282,5 +1454,139 @@ mod tests {
                 .is_none()
         );
         assert_eq!(slicer.cache_len(), 2);
+    }
+
+    #[test]
+    fn slicer_mtime_invalidates_l0_cache_and_samples_surface_y() {
+        let assets = build_test_assets();
+        let dir = TempDir::new("mtime_surface");
+        let ow_dir = dir.0.join("dimensions/minecraft/overworld/region");
+        let nether_dir = dir.0.join("dimensions/minecraft/the_nether/region");
+        std::fs::create_dir_all(&ow_dir).unwrap();
+        std::fs::create_dir_all(&nether_dir).unwrap();
+
+        // Overworld chunk (0,0) with grass at y=15 -> surface Y = 16.
+        let ow_a = make_tile_test_chunk_nbt(0, 0, |_| {}, Vec::new());
+        std::fs::write(ow_dir.join("r.0.0.mca"), build_mca(&[(0, 0, ow_a)])).unwrap();
+
+        // Nether chunk (0,0): bedrock ceiling at y=122..127, cavity y=70..121, netherrack floor at y=69 -> roof-cut Y = 70, roof-on Y = 128.
+        let nether_nbt = {
+            let palette = vec![
+                TestBlockEntry { name: "minecraft:air" },
+                TestBlockEntry { name: "minecraft:bedrock" },
+                TestBlockEntry { name: "minecraft:stone" },
+            ];
+            let mut sec_floor = vec![0u16; VOXELS_PER_SECTION]; // y=4 (64..79)
+            for ly in 0..=5usize {
+                sec_floor[(ly << 8) | (2 << 4) | 2] = 2;
+            }
+            let mut sec_roof = vec![0u16; VOXELS_PER_SECTION]; // y=7 (112..127)
+            for ly in 10..=15usize {
+                sec_roof[(ly << 8) | (2 << 4) | 2] = 1;
+            }
+            fastnbt::to_bytes(&TestChunk {
+                data_version: 4903,
+                x_pos: 0,
+                y_pos: -4,
+                z_pos: 0,
+                status: "minecraft:full",
+                sections: vec![
+                    TestSection {
+                        y: 4,
+                        block_states: TestBlockStates {
+                            palette: palette.clone(),
+                            data: Some(LongArray::new(pack_non_spanning(&sec_floor, 4))),
+                        },
+                        biomes: TestBiomes {
+                            palette: vec!["minecraft:nether_wastes"],
+                            data: None,
+                        },
+                        sky_light: ByteArray::new(vec![0; LIGHT_BYTES_PER_SECTION]),
+                        block_light: ByteArray::new(vec![0; LIGHT_BYTES_PER_SECTION]),
+                    },
+                    TestSection {
+                        y: 7,
+                        block_states: TestBlockStates {
+                            palette,
+                            data: Some(LongArray::new(pack_non_spanning(&sec_roof, 4))),
+                        },
+                        biomes: TestBiomes {
+                            palette: vec!["minecraft:nether_wastes"],
+                            data: None,
+                        },
+                        sky_light: ByteArray::new(vec![0; LIGHT_BYTES_PER_SECTION]),
+                        block_light: ByteArray::new(vec![0; LIGHT_BYTES_PER_SECTION]),
+                    },
+                ],
+                block_entities: Vec::new(),
+            })
+            .unwrap()
+        };
+        std::fs::write(
+            nether_dir.join("r.0.0.mca"),
+            build_mca(&[(0, 0, nether_nbt)]),
+        )
+        .unwrap();
+
+        let hidden_zones = vec![HiddenZone {
+            dimension: DimensionId::Overworld,
+            min_x: 12,
+            max_x: 12,
+            min_z: 12,
+            max_z: 12,
+        }];
+        let slicer = ChunkSlicer::new(&dir.0, Arc::clone(&assets), hidden_zones, 4);
+
+        // Surface Y queries
+        assert_eq!(
+            slicer
+                .sample_surface_y(&DimensionId::Overworld, 1, 1, true)
+                .unwrap(),
+            Some(16)
+        );
+        assert_eq!(
+            slicer
+                .sample_surface_y(&DimensionId::Overworld, 12, 12, true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            slicer
+                .sample_surface_y(&DimensionId::TheNether, 2, 2, true)
+                .unwrap(),
+            Some(70)
+        );
+        assert_eq!(
+            slicer
+                .sample_surface_y(&DimensionId::TheNether, 2, 2, false)
+                .unwrap(),
+            Some(128)
+        );
+
+        // Cache hit before edit, then invalidation after .mca mtime changes.
+        let first_area = slicer.slice_area(&DimensionId::Overworld, 0, 0, 0).unwrap();
+        let first_tile = slicer
+            .slice_tile(&DimensionId::Overworld, 0, 0)
+            .unwrap()
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let ow_b = make_tile_test_chunk_nbt(
+            0,
+            0,
+            |idx| {
+                idx[(15 << 8) | (1 << 4) | 1] = 0; // change grass_block at (1,15,1) -> stone
+            },
+            Vec::new(),
+        );
+        std::fs::write(ow_dir.join("r.0.0.mca"), build_mca(&[(0, 0, ow_b)])).unwrap();
+
+        let next_area = slicer.slice_area(&DimensionId::Overworld, 0, 0, 0).unwrap();
+        let next_tile = slicer
+            .slice_tile(&DimensionId::Overworld, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_ne!(next_area, first_area);
+        assert_ne!(next_tile, first_tile);
     }
 }

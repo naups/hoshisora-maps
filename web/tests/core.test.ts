@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  aabbInFrustum,
   clamp3dRadius,
   computeCameraPose,
   computeCameraVectors,
@@ -7,29 +8,54 @@ import {
   computeLighting,
   computePassRanges,
   convertControlModeAnchor,
+  extractFrustumPlanes,
+  intersectRayAabb,
+  lookAtViewProj,
   planQuadtreeView,
-  selectCompatibleGlsl,
-  selectCompatibleWgsl,
+  projectWorldToScreen,
+  qualityDprCap,
+  qualityMsaa,
 } from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
 import {
   clamp3dSettingRadius,
+  clampFlySpeed,
   clampLodPreset,
   formatHash,
   normalizeDimSlug,
   parse3dSettings,
   parseHash,
   parseSavedView,
+  sanitizeHexColor,
 } from '../src/types';
 
 describe('hash & dimension helpers', () => {
-  test('parses and formats full hash round-trip', () => {
-    const parsed = parseHash('#overworld:576:67:-787:-2:3d');
-    expect(parsed).toEqual({ dim: 'overworld', x: 576, y: 67, z: -787, zoom: -2, mode: '3d' });
-    expect(formatHash({ dim: 'the_nether', x: 72.4, y: 64, z: -98.6, zoom: 0, mode: '2d' })).toBe(
+  test('parses and formats full hash round-trip including optional 3D yaw/pitch', () => {
+    const parsed6 = parseHash('#overworld:576:67:-787:-2:3d');
+    expect(parsed6).toEqual({ dim: 'overworld', x: 576, y: 67, z: -787, zoom: -2, mode: '3d' });
+
+    const parsed8 = parseHash('#overworld:576:67:-787:-2:3d:1.25:-0.45');
+    expect(parsed8).toEqual({
+      dim: 'overworld',
+      x: 576,
+      y: 67,
+      z: -787,
+      zoom: -2,
+      mode: '3d',
+      yaw: 1.25,
+      pitch: -0.45,
+    });
+
+    const parsedShort = parseHash('#the_nether:-32:96');
+    expect(parsedShort).toEqual({ dim: 'the_nether', x: -32, z: 96 });
+
+    expect(formatHash({ dim: 'the_nether', x: 72.4, y: 64, z: -98.6, zoom: 0, mode: '2d', yaw: 0.7, pitch: 0.55 })).toBe(
       '#the_nether:72:64:-99:0:2d',
+    );
+    expect(formatHash({ dim: 'overworld', x: 10, y: 64, z: -20, zoom: 0, mode: '3d', yaw: 0.754, pitch: -0.456 })).toBe(
+      '#overworld:10:64:-20:0:3d:0.75:-0.46',
     );
     expect(normalizeDimSlug('minecraft:the_nether')).toBe('the_nether');
     expect(normalizeDimSlug('DIM1')).toBe('the_end');
@@ -162,37 +188,45 @@ describe('2D pixel snapping and saved view persistence', () => {
     expect(parseSavedView(null)).toBeNull();
   });
 
-  test('guards against stale WGSL/GLSL shaders missing 12-float attributes or fog uniforms', () => {
-    const oldWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) tint: vec3<f32>) {}';
-    expect(selectCompatibleWgsl(oldWgsl)).toContain('fogColor');
+  test('computes frustum culling, AABB ray intersection, projection, and quality caps', () => {
+    expect(qualityDprCap('low')).toBe(0.8);
+    expect(qualityDprCap('balanced')).toBe(1.25);
+    expect(qualityDprCap('ultra')).toBe(2.0);
+    expect(qualityMsaa('low')).toBe(1);
+    expect(qualityMsaa('balanced')).toBe(4);
+    expect(qualityMsaa('ultra')).toBe(4);
 
-    const preLodWgsl = '@vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
-    expect(selectCompatibleWgsl(preLodWgsl)).toContain('fogColor');
+    for (const zeroToOne of [true, false]) {
+      const vp = lookAtViewProj([0, 64, 40], [0, 64, 0], 16 / 9, zeroToOne);
+      const planes = extractFrustumPlanes(vp, zeroToOne);
 
-    const newWgsl = 'struct Uniforms { fogColor: vec4<f32> }; @vertex fn vs_main(@location(0) p: vec3<f32>, @location(3) tint: vec3<f32>) {}';
-    expect(selectCompatibleWgsl(newWgsl)).toBe(newWgsl);
+      expect(aabbInFrustum(planes, [-4, 60, -4, 4, 68, 4])).toBe(true);
+      expect(aabbInFrustum(planes, [-4, 60, 45, 4, 68, 50])).toBe(false); // behind camera
+      expect(aabbInFrustum(planes, [-4, 60, -2500, 4, 68, -2450])).toBe(false); // beyond far
+      expect(aabbInFrustum(planes, [-200, 60, -4, -150, 68, 4])).toBe(false); // outside left
+      expect(aabbInFrustum(planes, [150, 60, -4, 200, 68, 4])).toBe(false); // outside right
+      expect(aabbInFrustum(planes, [-4, 200, -4, 4, 210, 4])).toBe(false); // above top
+      expect(aabbInFrustum(planes, [-4, -100, -4, 4, -90, 4])).toBe(false); // below bottom
+      expect(aabbInFrustum(planes, [0, 0, 0, -1, -1, -1])).toBe(false); // degenerate empty
 
-    const oldGlsl = 'layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;';
-    expect(selectCompatibleGlsl(oldGlsl, 'void main(){}').vert).toContain('a_tile_rect');
+      const center = projectWorldToScreen(vp, 0, 64, 0, 1280, 720, zeroToOne);
+      expect(center).not.toBeNull();
+      expect(center!.x).toBeCloseTo(640, 2);
+      expect(center!.y).toBeCloseTo(360, 2);
+      expect(projectWorldToScreen(vp, 0, 64, 50, 1280, 720, zeroToOne)).toBeNull();
+    }
 
-    const preLodVert = 'layout(location=2) in vec4 a_tile_rect;';
-    expect(selectCompatibleGlsl(preLodVert, 'void main(){}').frag).toContain('u_fogColor');
-
-    const newFrag = 'uniform vec4 u_fogColor; void main(){}';
-    expect(selectCompatibleGlsl(preLodVert, newFrag)).toEqual({ vert: preLodVert, frag: newFrag });
-
-    const fallbackWgsl = selectCompatibleWgsl(undefined);
-    expect(fallbackWgsl).toContain('mix(0.88, 1.0, lod_light)');
-    expect(fallbackWgsl).toContain('clamp(i.local_uv.y, 0.05, 1.0)');
-    const fallbackGlsl = selectCompatibleGlsl(undefined, undefined);
-    expect(fallbackGlsl.frag).toContain('mix(0.88, 1.0, lod_light)');
-    expect(fallbackGlsl.frag).toContain('clamp(v_local_uv.y, 0.05, 1.0)');
+    expect(intersectRayAabb([0, 0, 10], [0, 0, -1], [-2, -2, -2, 2, 2, 2])).toBeCloseTo(8, 5);
+    expect(intersectRayAabb([0, 0, 10], [0, 1, 0], [-2, -2, -2, 2, 2, 2])).toBeNull();
+    expect(intersectRayAabb([0, 0, 0], [0, 0, -1], [-2, -2, -2, 2, 2, 2])).toBe(0);
+    expect(intersectRayAabb([5, 0, 10], [0, 0, -1], [-2, -2, -2, 2, 2, 2])).toBeNull();
   });
 });
 
 describe('3D lighting, settings, and camera mode helpers', () => {
   test('computeLighting handles Overworld, Nether, and The End Day/Night/Fullbright', () => {
     const endDay = computeLighting('the_end', false, 'auto');
+    expect(endDay.sun[0]).toBeGreaterThanOrEqual(1e4);
     expect(endDay.sun[2]).toBe(1.0);
     expect(endDay.sun[3]).toBe(1.0);
     expect(endDay.sky).toEqual([0.36, 0.28, 0.44]);
@@ -241,12 +275,22 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(endNightForcedOff.sun[3]).toBe(0.82);
   });
 
-  test('validates and clamps persisted 3D settings including lodPreset', () => {
+  test('validates and clamps persisted 3D settings, serverUi defaults, and marker hex colors', () => {
     expect(clamp3dSettingRadius(6, 4)).toBe(4);
     expect(clamp3dSettingRadius(6, 8)).toBe(6);
     expect(clamp3dSettingRadius(10, 8)).toBe(8);
     expect(clamp3dSettingRadius(0, 4)).toBe(1);
     expect(clamp3dSettingRadius(Number.NaN, 4)).toBe(2);
+
+    expect(clampFlySpeed(0.1)).toBe(0.5);
+    expect(clampFlySpeed(5.0)).toBe(3.0);
+    expect(clampFlySpeed(1.46)).toBe(1.5);
+    expect(clampFlySpeed(Number.NaN)).toBe(1.0);
+
+    expect(sanitizeHexColor('#38BDF8')).toBe('#38bdf8');
+    expect(sanitizeHexColor('  #aabbcc ')).toBe('#aabbcc');
+    expect(sanitizeHexColor('38bdf8')).toBeNull();
+    expect(sanitizeHexColor('#fff')).toBeNull();
 
     expect(clampLodPreset('far', 3)).toBe('far');
     expect(clampLodPreset('far', 2)).toBe('med');
@@ -259,39 +303,63 @@ describe('3D lighting, settings, and camera mode helpers', () => {
       controlMode: 'orbit',
       fullbright: 'auto',
       lodPreset: 'med',
+      quality: 'balanced',
+      flySpeed: 1.0,
+    });
+    expect(
+      parse3dSettings(null, 4, {
+        default_3d_radius: 6,
+        default_3d_camera: 'spectate',
+        default_3d_lod: 'far',
+        default_3d_quality: 'ultra',
+        default_fly_speed: 2.2,
+      }),
+    ).toEqual({
+      radius: 4,
+      controlMode: 'spectate',
+      fullbright: 'auto',
+      lodPreset: 'far',
+      quality: 'ultra',
+      flySpeed: 2.2,
     });
     expect(parse3dSettings(null, 1)).toEqual({
       radius: 1,
       controlMode: 'orbit',
       fullbright: 'auto',
       lodPreset: 'med',
+      quality: 'balanced',
+      flySpeed: 1.0,
     });
     expect(
       parse3dSettings(
-        JSON.stringify({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' }),
+        JSON.stringify({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far', quality: 'low', flySpeed: 1.8 }),
         8,
       ),
-    ).toEqual({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far' });
+    ).toEqual({ radius: 8, controlMode: 'spectate', fullbright: 'on', lodPreset: 'far', quality: 'low', flySpeed: 1.8 });
     expect(
       parse3dSettings(JSON.stringify({ lodPreset: 'off' }), 2),
-    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'off' });
+    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'off', quality: 'balanced', flySpeed: 1.0 });
     expect(
       parse3dSettings(
-        JSON.stringify({ radius: 4, controlMode: 'bogus', fullbright: 'nope', lodPreset: 'ultra' }),
+        JSON.stringify({ radius: 4, controlMode: 'bogus', fullbright: 'nope', lodPreset: 'ultra', quality: 'mega', flySpeed: 99 }),
         2,
       ),
-    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'med' });
+    ).toEqual({ radius: 2, controlMode: 'orbit', fullbright: 'auto', lodPreset: 'med', quality: 'balanced', flySpeed: 3.0 });
     expect(parse3dSettings('{bad', 4)).toEqual({
       radius: 2,
       controlMode: 'orbit',
       fullbright: 'auto',
       lodPreset: 'med',
+      quality: 'balanced',
+      flySpeed: 1.0,
     });
   });
 
-  test('plans aligned Voxy quadtree views (even/odd snapping, r=8, L1/L2/L3 alignment) and fog horizon', () => {
+  test('plans aligned Voxy quadtree views with exact chunk bounds, partial border L1, prefetch ring, and fog horizon', () => {
     const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
+    expect(offPlan.chunkBounds).toEqual({ minX: -2, maxX: 2, minZ: -2, maxZ: 2 });
     expect(offPlan.l0).toHaveLength(4);
+    expect(offPlan.l0.every((t) => !t.full)).toBe(true);
     expect(offPlan.l1).toEqual([]);
     expect(offPlan.l2).toEqual([]);
     expect(offPlan.l3).toEqual([]);
@@ -310,20 +378,35 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(computeFogRange('near', 3, 12)).toEqual([320 * 0.58, 320 * 0.98]);
     expect(computeFogRange('far', 1, 8)).toEqual([256 * 0.58, 256 * 0.98]);
 
-    // r=8 at origin: L0 is [-2..2] (25 tiles), L1 is [-4..5] (100 - 25 = 75),
-    // L2 is [-4..5] skipping [-2..2] (75), L3 is [-4..3] skipping [-2..2] (64 - 25 = 39)
+    // r=8 at origin: chunkBounds=[-8..8], L0 is [-2..2] (25 tiles: 16 full [-2..1], 9 partial border),
+    // L1 is [-4..5] skipping the 16 full L0 tiles (100 - 16 = 84), L1 prefetch is the 12 outer full tiles,
+    // L2 is [-4..5] skipping [-2..2] (75), L3 is [-4..3] skipping [-2..2] (39)
     const farR8 = planQuadtreeView(0, 0, 8, 'far', 3);
+    expect(farR8.chunkBounds).toEqual({ minX: -8, maxX: 8, minZ: -8, maxZ: 8 });
+    expect(farR8.l0ClipWorld).toEqual([-128, 144, -128, 144]);
     expect(farR8.bounds.l0).toEqual({ minX: -2, maxX: 2, minZ: -2, maxZ: 2 });
     expect(farR8.bounds.l1).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
     expect(farR8.bounds.l2).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
     expect(farR8.bounds.l3).toEqual({ minX: -4, maxX: 3, minZ: -4, maxZ: 3 });
     expect(farR8.l0).toHaveLength(25);
-    expect(farR8.l0[0]).toEqual({ key: 'l0:0:0', tx: 0, tz: 0 });
-    expect(farR8.l1).toHaveLength(75);
+    expect(farR8.l0[0]).toEqual({
+      key: 'l0:0:0',
+      tx: 0,
+      tz: 0,
+      minCx: 0,
+      maxCx: 3,
+      minCz: 0,
+      maxCz: 3,
+      full: true,
+      clipSig: '0:3:0:3',
+    });
+    expect(farR8.l1).toHaveLength(84);
+    expect(farR8.l1.filter((s) => s.clipBounds !== undefined).length).toBeGreaterThanOrEqual(9);
+    expect(farR8.l1Prefetch).toHaveLength(12);
     expect(farR8.l2).toHaveLength(75);
     expect(farR8.l3).toHaveLength(39);
 
-    // Asymmetric negative/positive coordinates preserve even-min / odd-max snapping and exact 2x2 partition
+    // Asymmetric negative/positive coordinates preserve even-min / odd-max snapping and exact chunk coverage
     const asym = planQuadtreeView(-5, 9, 8, 'far', 3);
     for (const b of [asym.bounds.l1!, asym.bounds.l2!]) {
       expect(b.minX & 1).toBe(0);
@@ -332,28 +415,43 @@ describe('3D lighting, settings, and camera mode helpers', () => {
       expect(b.maxZ & 1).toBe(1);
     }
 
-    // Verify exact tile partition across L0 + L1 + L2 + L3 inside L3 bounds (zero gaps, zero overlap)
+    // Verify every chunk inside L3 bounds is covered by L0 (exact chunkBounds) + clipped L1 + L2 + L3 with zero gaps
     const b3 = asym.bounds.l3!;
-    const cellHits = new Map<string, number>();
-    const markCell = (tx: number, tz: number) => {
-      const k = `${tx},${tz}`;
-      cellHits.set(k, (cellHits.get(k) ?? 0) + 1);
+    const cb = asym.chunkBounds;
+    const chunkHits = new Map<string, number>();
+    const markChunk = (cx: number, cz: number) => {
+      const k = `${cx},${cz}`;
+      chunkHits.set(k, (chunkHits.get(k) ?? 0) + 1);
     };
-    for (const t of asym.l0) markCell(t.tx, t.tz);
-    for (const s of asym.l1) markCell(s.sx, s.sz);
+    const inL0Chunks = (cx: number, cz: number) =>
+      cx >= cb.minX && cx <= cb.maxX && cz >= cb.minZ && cz <= cb.maxZ;
+    for (const t of asym.l0) {
+      for (let cx = t.minCx; cx <= t.maxCx; cx++) {
+        for (let cz = t.minCz; cz <= t.maxCz; cz++) markChunk(cx, cz);
+      }
+    }
+    for (const s of asym.l1) {
+      for (let dx = 0; dx < 4; dx++) {
+        for (let dz = 0; dz < 4; dz++) {
+          const cx = s.sx * 4 + dx;
+          const cz = s.sz * 4 + dz;
+          if (!inL0Chunks(cx, cz)) markChunk(cx, cz);
+        }
+      }
+    }
     for (const s of asym.l2) {
-      for (let dx = 0; dx < 2; dx++) {
-        for (let dz = 0; dz < 2; dz++) markCell(s.sx * 2 + dx, s.sz * 2 + dz);
+      for (let dx = 0; dx < 8; dx++) {
+        for (let dz = 0; dz < 8; dz++) markChunk(s.sx * 8 + dx, s.sz * 8 + dz);
       }
     }
     for (const s of asym.l3) {
-      for (let dx = 0; dx < 4; dx++) {
-        for (let dz = 0; dz < 4; dz++) markCell(s.sx * 4 + dx, s.sz * 4 + dz);
+      for (let dx = 0; dx < 16; dx++) {
+        for (let dz = 0; dz < 16; dz++) markChunk(s.sx * 16 + dx, s.sz * 16 + dz);
       }
     }
-    for (let tx = b3.minX * 4; tx <= b3.maxX * 4 + 3; tx++) {
-      for (let tz = b3.minZ * 4; tz <= b3.maxZ * 4 + 3; tz++) {
-        expect(cellHits.get(`${tx},${tz}`)).toBe(1);
+    for (let cx = b3.minX * 16; cx <= b3.maxX * 16 + 15; cx++) {
+      for (let cz = b3.minZ * 16; cz <= b3.maxZ * 16 + 15; cz++) {
+        expect(chunkHits.get(`${cx},${cz}`)).toBe(1);
       }
     }
 

@@ -31,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -148,6 +149,13 @@ public final class HoshisoraMapsMod implements DedicatedServerModInitializer {
                     .requires(src -> src.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
                     .then(Commands.argument("id", StringArgumentType.word())
                         .executes(this::removeMarker)))
+                .then(Commands.literal("style")
+                    .requires(src -> src.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER))
+                    .then(Commands.argument("id", StringArgumentType.word())
+                        .then(Commands.argument("category", StringArgumentType.word())
+                            .executes(ctx -> styleMarker(ctx, false))
+                            .then(Commands.argument("color", StringArgumentType.word())
+                                .executes(ctx -> styleMarker(ctx, true))))))
                 .then(Commands.literal("list").executes(this::listMarkers))));
     }
 
@@ -185,13 +193,92 @@ public final class HoshisoraMapsMod implements DedicatedServerModInitializer {
         marker.addProperty("y", Math.round(pos.y * 100.0) / 100.0);
         marker.addProperty("z", Math.round(pos.z * 100.0) / 100.0);
         marker.addProperty("kind", "pin");
+        marker.addProperty("category", "general");
 
         synchronized (markers) {
+            JsonObject existing = markers.get(id);
+            if (existing != null) {
+                if (existing.has("category") && existing.get("category").isJsonPrimitive()) {
+                    String cat = existing.get("category").getAsString().trim();
+                    if (!cat.isEmpty()) {
+                        marker.addProperty("category", cat);
+                    }
+                }
+                if (existing.has("color") && existing.get("color").isJsonPrimitive()) {
+                    String validColor = validateHexColor(existing.get("color").getAsString());
+                    if (validColor != null) {
+                        marker.addProperty("color", validColor);
+                    }
+                }
+            }
             markers.put(id, marker);
             saveMarkers();
         }
         markersRevision.incrementAndGet();
         src.sendSuccess(() -> Component.literal("Added map marker '" + id + "' (" + label + ")"), true);
+        return 1;
+    }
+
+    static String validateHexColor(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.length() != 7 || s.charAt(0) != '#') {
+            return null;
+        }
+        for (int i = 1; i < 7; i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return null;
+            }
+        }
+        return s.toLowerCase(Locale.ROOT);
+    }
+
+    private int styleMarker(CommandContext<CommandSourceStack> ctx, boolean hasColor) {
+        String id = StringArgumentType.getString(ctx, "id");
+        String category = StringArgumentType.getString(ctx, "category").trim();
+        if (category.isEmpty() || category.length() > 32) {
+            ctx.getSource().sendFailure(Component.literal("Marker category must be 1..32 characters."));
+            return 0;
+        }
+
+        String normalizedColor = null;
+        boolean clearColor = false;
+        if (hasColor) {
+            String rawColor = StringArgumentType.getString(ctx, "color").trim();
+            if ("none".equalsIgnoreCase(rawColor) || "clear".equalsIgnoreCase(rawColor)) {
+                clearColor = true;
+            } else {
+                normalizedColor = validateHexColor(rawColor);
+                if (normalizedColor == null) {
+                    ctx.getSource().sendFailure(Component.literal("Invalid color '" + rawColor + "' (expected #RRGGBB or 'clear')."));
+                    return 0;
+                }
+            }
+        }
+
+        synchronized (markers) {
+            JsonObject marker = markers.get(id);
+            if (marker == null) {
+                ctx.getSource().sendFailure(Component.literal("Marker not found: " + id));
+                return 0;
+            }
+            marker.addProperty("category", category);
+            if (clearColor) {
+                marker.remove("color");
+            } else if (normalizedColor != null) {
+                marker.addProperty("color", normalizedColor);
+            }
+            saveMarkers();
+        }
+        markersRevision.incrementAndGet();
+        String msg = hasColor
+            ? "Updated marker '" + id + "' style (category=" + category + (clearColor ? ", color cleared)" : ", color=" + normalizedColor + ")")
+            : "Updated marker '" + id + "' category to '" + category + "'";
+        ctx.getSource().sendSuccess(() -> Component.literal(msg), true);
         return 1;
     }
 
@@ -253,6 +340,20 @@ public final class HoshisoraMapsMod implements DedicatedServerModInitializer {
                 for (JsonElement item : el.getAsJsonArray()) {
                     if (item.isJsonObject() && item.getAsJsonObject().has("id")) {
                         JsonObject obj = item.getAsJsonObject();
+                        String cat = obj.has("category") && obj.get("category").isJsonPrimitive()
+                            ? obj.get("category").getAsString().trim()
+                            : "";
+                        obj.addProperty("category", cat.isEmpty() ? "general" : cat);
+                        if (obj.has("color")) {
+                            String validColor = obj.get("color").isJsonPrimitive()
+                                ? validateHexColor(obj.get("color").getAsString())
+                                : null;
+                            if (validColor != null) {
+                                obj.addProperty("color", validColor);
+                            } else {
+                                obj.remove("color");
+                            }
+                        }
                         markers.put(obj.get("id").getAsString(), obj);
                     }
                 }

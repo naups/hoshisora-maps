@@ -46,8 +46,12 @@ fn tiled_atlas_uv(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec2<f32> {
     return clamp(tiled, uv_min, uv_max);
 }
 
+fn is_lod_quad(tile_rect: vec4<f32>) -> bool {
+    return abs(tile_rect.z) < 1e-7 && abs(tile_rect.w) < 1e-7;
+}
+
 fn sample_tex(local_uv: vec2<f32>, tile_rect: vec4<f32>) -> vec4<f32> {
-    if (tile_rect.z <= 0.0) {
+    if (is_lod_quad(tile_rect)) {
         let lod_alpha = clamp(local_uv.x, 0.0, 1.0);
         return vec4<f32>(1.0, 1.0, 1.0, lod_alpha);
     }
@@ -66,7 +70,7 @@ fn shade_color(
     let day_factor = clamp((ambient - 0.32) / 0.68, 0.0, 1.0);
     let moon_tint = mix(vec3<f32>(0.78, 0.85, 1.08), vec3<f32>(1.0), day_factor);
     var rgb: vec3<f32>;
-    if (tile_rect.z <= 0.0) {
+    if (is_lod_quad(tile_rect)) {
         let lod_light = select(clamp(local_uv.y, 0.05, 1.0), 1.0, local_uv.y <= 0.0);
         if (fullbright) {
             rgb = tint * mix(0.88, 1.0, lod_light);
@@ -93,6 +97,9 @@ fn shade_color(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (u.sun.x < 1e4 && in.world_pos.y > u.sun.x) {
+        discard;
+    }
     let tex = sample_tex(in.local_uv, in.tile_rect);
     if (tex.a < 0.1) {
         discard;
@@ -101,7 +108,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_cutout(in: VsOut) -> @location(0) vec4<f32> {
+    if (u.sun.x < 1e4 && in.world_pos.y > u.sun.x) {
+        discard;
+    }
+    let tex = sample_tex(in.local_uv, in.tile_rect);
+    if (tex.a < 0.5) {
+        discard;
+    }
+    let out = shade_color(tex, in.tint, in.world_pos, in.local_uv, in.tile_rect);
+    return vec4<f32>(out.rgb, 1.0);
+}
+
+@fragment
 fn fs_translucent(in: VsOut) -> @location(0) vec4<f32> {
+    if (u.sun.x < 1e4 && in.world_pos.y > u.sun.x) {
+        discard;
+    }
     let tex = sample_tex(in.local_uv, in.tile_rect);
     if (tex.a < 0.01) {
         discard;
@@ -130,7 +153,7 @@ void main() {
 }
 "#;
 
-/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `u_fogColor`, `u_camPos`, `u_translucent`, `fragColor`).
+/// WebGL2 ES 3.00 fragment shader matching `bridge3d.ts` (`u_atlas`, `u_sun`, `u_fogColor`, `u_camPos`, `u_translucent`, `u_pass`, `fragColor`).
 pub const GLSL_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_local_uv;
@@ -142,6 +165,7 @@ uniform vec4 u_sun;
 uniform vec4 u_fogColor;
 uniform vec4 u_camPos;
 uniform float u_translucent;
+uniform int u_pass;
 out vec4 fragColor;
 vec2 tiled_atlas_uv() {
     vec2 rect_min = min(v_tile_rect.xy, v_tile_rect.xy + v_tile_rect.zw);
@@ -155,7 +179,10 @@ vec2 tiled_atlas_uv() {
     return clamp(tiled, uv_min, uv_max);
 }
 void main() {
-    bool is_lod = v_tile_rect.z <= 0.0;
+    if (u_sun.x < 1e4 && v_world_pos.y > u_sun.x) {
+        discard;
+    }
+    bool is_lod = abs(v_tile_rect.z) < 1e-7 && abs(v_tile_rect.w) < 1e-7;
     vec4 tex;
     if (is_lod) {
         float lod_alpha = clamp(v_local_uv.x, 0.0, 1.0);
@@ -163,7 +190,7 @@ void main() {
     } else {
         tex = texture(u_atlas, tiled_atlas_uv());
     }
-    float cutoff = u_translucent > 0.5 ? 0.01 : 0.1;
+    float cutoff = (u_pass == 2 || u_translucent > 0.5) ? 0.01 : (u_pass == 1 ? 0.5 : 0.1);
     if (tex.a < cutoff) {
         discard;
     }
@@ -194,6 +221,6 @@ void main() {
         float fog_t = clamp((dist - u_fogColor.w) / max(u_camPos.w - u_fogColor.w, 1.0), 0.0, 1.0);
         rgb = mix(rgb, u_fogColor.rgb, fog_t * fog_t);
     }
-    fragColor = vec4(rgb, tex.a);
+    fragColor = vec4(rgb, u_pass == 1 ? 1.0 : tex.a);
 }
 "#;

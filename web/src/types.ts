@@ -4,12 +4,24 @@ export type ConnectionMode = 'ws' | 'sse' | 'offline';
 export type ControlMode = 'orbit' | 'invert' | 'spectate';
 export type FullbrightMode = 'auto' | 'on' | 'off';
 export type LodPreset = 'off' | 'near' | 'med' | 'far';
+export type QualityPreset = 'low' | 'balanced' | 'ultra';
+
+export interface UiConfig {
+  title: string;
+  default_3d_radius: number;
+  default_3d_lod: LodPreset;
+  default_3d_quality: QualityPreset;
+  default_3d_camera: ControlMode;
+  default_fly_speed: number;
+}
 
 export interface Settings3D {
   radius: number;
   controlMode: ControlMode;
   fullbright: FullbrightMode;
   lodPreset: LodPreset;
+  quality: QualityPreset;
+  flySpeed: number;
 }
 
 export interface DimensionMeta {
@@ -43,6 +55,7 @@ export interface MapMetaResponse {
   max_3d_chunk_radius: number;
   enable_3d_lod?: boolean;
   max_3d_lod_level?: number;
+  ui?: UiConfig;
 }
 
 export interface PublicMarker {
@@ -53,6 +66,8 @@ export interface PublicMarker {
   y: number;
   z: number;
   kind: string;
+  category?: string;
+  color?: string | null;
 }
 
 export interface BrowserPlayer {
@@ -86,6 +101,7 @@ export interface Bookmark {
 export interface RulerPoint {
   x: number;
   z: number;
+  y?: number;
 }
 
 export interface CameraState {
@@ -109,6 +125,27 @@ export interface SavedView {
   pitch: number;
 }
 
+const isControlMode = (v: unknown): v is ControlMode =>
+  v === 'orbit' || v === 'invert' || v === 'spectate';
+const isFullbrightMode = (v: unknown): v is FullbrightMode =>
+  v === 'auto' || v === 'on' || v === 'off';
+const isLodPreset = (v: unknown): v is LodPreset =>
+  v === 'off' || v === 'near' || v === 'med' || v === 'far';
+const isQualityPreset = (v: unknown): v is QualityPreset =>
+  v === 'low' || v === 'balanced' || v === 'ultra';
+
+export function sanitizeHexColor(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+export function clampFlySpeed(speed: number): number {
+  if (!Number.isFinite(speed)) return 1.0;
+  const clamped = Math.min(3.0, Math.max(0.5, speed));
+  return Math.round(clamped * 10) / 10;
+}
+
 export function clamp3dSettingRadius(radius: number, maxRadius: number): number {
   const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 8;
   if (!Number.isFinite(radius)) return Math.min(2, cap);
@@ -127,35 +164,38 @@ export function clampLodPreset(preset: LodPreset, maxLodLevel: number): LodPrese
   return maxL >= 3 ? 'far' : maxL === 2 ? 'med' : 'near';
 }
 
-export function parse3dSettings(raw: string | null, maxRadius: number): Settings3D {
+export function parse3dSettings(
+  raw: string | null,
+  maxRadius: number,
+  serverUi?: Partial<UiConfig>,
+): Settings3D {
   const cap = Number.isFinite(maxRadius) ? Math.max(1, Math.trunc(maxRadius)) : 8;
   const defaults: Settings3D = {
-    radius: Math.min(2, cap),
-    controlMode: 'orbit',
+    radius:
+      typeof serverUi?.default_3d_radius === 'number'
+        ? clamp3dSettingRadius(serverUi.default_3d_radius, cap)
+        : Math.min(2, cap),
+    controlMode: isControlMode(serverUi?.default_3d_camera) ? serverUi.default_3d_camera : 'orbit',
     fullbright: 'auto',
-    lodPreset: 'med',
+    lodPreset: isLodPreset(serverUi?.default_3d_lod) ? serverUi.default_3d_lod : 'med',
+    quality: isQualityPreset(serverUi?.default_3d_quality) ? serverUi.default_3d_quality : 'balanced',
+    flySpeed: typeof serverUi?.default_fly_speed === 'number' ? clampFlySpeed(serverUi.default_fly_speed) : 1.0,
   };
   if (!raw) return defaults;
   try {
     const v = JSON.parse(raw) as Partial<Settings3D>;
     if (!v || typeof v !== 'object') return defaults;
-    const controlMode: ControlMode =
-      v.controlMode === 'orbit' || v.controlMode === 'invert' || v.controlMode === 'spectate'
-        ? v.controlMode
-        : defaults.controlMode;
-    const fullbright: FullbrightMode =
-      v.fullbright === 'auto' || v.fullbright === 'on' || v.fullbright === 'off'
-        ? v.fullbright
-        : defaults.fullbright;
-    const lodPreset: LodPreset =
-      v.lodPreset === 'off' || v.lodPreset === 'near' || v.lodPreset === 'med' || v.lodPreset === 'far'
-        ? v.lodPreset
-        : defaults.lodPreset;
-    const radius =
-      typeof v.radius === 'number' && Number.isFinite(v.radius)
-        ? clamp3dSettingRadius(v.radius, cap)
-        : defaults.radius;
-    return { radius, controlMode, fullbright, lodPreset };
+    return {
+      radius:
+        typeof v.radius === 'number' && Number.isFinite(v.radius)
+          ? clamp3dSettingRadius(v.radius, cap)
+          : defaults.radius,
+      controlMode: isControlMode(v.controlMode) ? v.controlMode : defaults.controlMode,
+      fullbright: isFullbrightMode(v.fullbright) ? v.fullbright : defaults.fullbright,
+      lodPreset: isLodPreset(v.lodPreset) ? v.lodPreset : defaults.lodPreset,
+      quality: isQualityPreset(v.quality) ? v.quality : defaults.quality,
+      flySpeed: typeof v.flySpeed === 'number' && Number.isFinite(v.flySpeed) ? clampFlySpeed(v.flySpeed) : defaults.flySpeed,
+    };
   } catch {
     return defaults;
   }
@@ -213,22 +253,28 @@ export function normalizeDimSlug(raw: string): string {
   }
 }
 
-export function parseHash(hash: string): Partial<CameraState> | null {
+export function parseHash(hash: string): Partial<CameraState & { yaw: number; pitch: number }> | null {
   const clean = hash.startsWith('#') ? hash.slice(1) : hash;
   if (!clean) return null;
   const parts = clean.split(':');
   if (parts.length < 3 || !parts[0]) return null;
 
-  const out: Partial<CameraState> = { dim: normalizeDimSlug(parts[0]) };
+  const out: Partial<CameraState & { yaw: number; pitch: number }> = { dim: normalizeDimSlug(parts[0]) };
   const nums = parts.slice(1, 5).map(Number);
 
-  // Support #dim:x:y:z:zoom:mode as well as short #dim:x:z
+  // Support #dim:x:y:z:zoom:3d[:yaw:pitch] as well as short #dim:x:z
   if (parts.length >= 4 && Number.isFinite(nums[0]) && Number.isFinite(nums[1]) && Number.isFinite(nums[2])) {
     out.x = nums[0];
     out.y = nums[1];
     out.z = nums[2];
     if (Number.isFinite(nums[3])) out.zoom = nums[3];
     if (parts[5] === '3d' || parts[5] === '2d') out.mode = parts[5];
+    if (parts[5] === '3d' && parts.length >= 8) {
+      const yaw = Number(parts[6]);
+      const pitch = Number(parts[7]);
+      if (Number.isFinite(yaw)) out.yaw = yaw;
+      if (Number.isFinite(pitch)) out.pitch = pitch;
+    }
   } else if (Number.isFinite(nums[0]) && Number.isFinite(nums[1])) {
     out.x = nums[0];
     out.z = nums[1];
@@ -236,7 +282,13 @@ export function parseHash(hash: string): Partial<CameraState> | null {
   return out;
 }
 
-export function formatHash(s: Pick<CameraState, 'dim' | 'x' | 'y' | 'z' | 'zoom' | 'mode'>): string {
+export function formatHash(
+  s: Pick<CameraState, 'dim' | 'x' | 'y' | 'z' | 'zoom' | 'mode'> & { yaw?: number; pitch?: number },
+): string {
   const zoom = Math.round(s.zoom * 100) / 100;
-  return `#${s.dim}:${Math.round(s.x)}:${Math.round(s.y)}:${Math.round(s.z)}:${zoom}:${s.mode}`;
+  const head = `#${s.dim}:${Math.round(s.x)}:${Math.round(s.y)}:${Math.round(s.z)}:${zoom}:${s.mode}`;
+  if (s.mode === '3d' && s.yaw !== undefined && s.pitch !== undefined && Number.isFinite(s.yaw) && Number.isFinite(s.pitch)) {
+    return `${head}:${Math.round(s.yaw * 100) / 100}:${Math.round(s.pitch * 100) / 100}`;
+  }
+  return head;
 }

@@ -124,6 +124,45 @@
     font-size: 0.86rem;
   }
 
+  .switch-row-compact {
+    margin-block-start: 0;
+    padding-block-start: 0;
+    border-block-start: 0;
+  }
+
+  .cut-range-wrap {
+    margin-block-start: 0.55rem;
+  }
+
+  .cat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.28rem 0.25rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.84rem;
+    cursor: pointer;
+  }
+
+  .cat-row:hover {
+    background: rgba(30, 41, 59, 0.45);
+  }
+
+  .cat-row-left {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-inline-size: 0;
+  }
+
+  .cat-swatch {
+    inline-size: 0.65rem;
+    block-size: 0.65rem;
+    border-radius: 50%;
+    flex: none;
+  }
+
   .setting-block + .setting-block {
     margin-block-start: 0.75rem;
     padding-block-start: 0.7rem;

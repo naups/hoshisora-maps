@@ -87,12 +87,23 @@
     view-transition-name: map-stage;
   }
 
-  .map-canvas {
+  .map-canvas,
+  .overlay-canvas {
+    position: absolute;
+    inset: 0;
     inline-size: 100%;
     block-size: 100%;
+  }
+
+  .map-canvas {
     touch-action: none;
     cursor: grab;
     outline: none;
+  }
+
+  .overlay-canvas {
+    pointer-events: none;
+    z-index: 1;
   }
 
   .map-canvas:active {

@@ -71,7 +71,9 @@
   .mini-btn:focus-visible,
   .action-btn:focus-visible,
   .seg-btn:focus-visible,
-  .list-btn:focus-visible {
+  .list-btn:focus-visible,
+  .compass-3d:focus-visible,
+  input[type="checkbox"]:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
@@ -229,6 +231,47 @@
     pointer-events: auto;
     font-variant-numeric: tabular-nums;
   }
+
+  .compass-3d {
+    grid-row: 2;
+    justify-self: start;
+    align-self: start;
+    inline-size: 3rem;
+    block-size: 3rem;
+    padding: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  .compass-3d:hover {
+    background: var(--surface-elevated);
+    border-color: var(--border-strong);
+  }
+
+  .compass-dial {
+    position: relative;
+    inline-size: 2.4rem;
+    block-size: 2.4rem;
+    display: block;
+    font-size: 0.62rem;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0;
+  }
+
+  .compass-dial span {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    color: var(--text-muted);
+  }
+
+  .compass-n { inset-block-start: 16%; inset-inline-start: 50%; color: var(--danger) !important; font-size: 0.72rem; }
+  .compass-e { inset-block-start: 50%; inset-inline-start: 84%; }
+  .compass-s { inset-block-start: 84%; inset-inline-start: 50%; }
+  .compass-w { inset-block-start: 50%; inset-inline-start: 16%; }
 
   .touch-3d-pad {
     display: none;

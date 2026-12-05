@@ -10,7 +10,7 @@ use mesher::{MeshBuffers, mesh_chunks_in_bounds};
 use std::collections::{HashMap, VecDeque};
 use wasm_bindgen::prelude::*;
 
-const LOD_CACHE_CAP: usize = 192;
+const LOD_CACHE_CAP: usize = 384;
 
 #[wasm_bindgen]
 pub struct ChunkMesh {
@@ -37,6 +37,11 @@ impl ChunkMesh {
     #[wasm_bindgen(getter)]
     pub fn cutout_index_count(&self) -> u32 {
         self.buffers.cutout_index_count
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn bounds(&self) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(self.buffers.bounds.as_slice())
     }
 }
 
@@ -100,7 +105,7 @@ impl MeshEngine {
         ))
     }
 
-    /// Decompresses and inserts an `HLOD` section into the bounded LRU cache (`192` entries max).
+    /// Decompresses and inserts an `HLOD` section into the bounded LRU cache (`384` entries max).
     pub fn put_lod_zst_bytes(&mut self, zst_bytes: &[u8]) -> Result<(), Wasm3dError> {
         let raw = decompress_zstd(zst_bytes)?;
         let section = decode_lod_payload(&raw)?;
@@ -122,12 +127,17 @@ impl MeshEngine {
         Ok(())
     }
 
-    /// Meshes a cached `HLOD` section using its cached cardinal neighbors and `quad_mask`.
+    /// Meshes a cached `HLOD` section using its cached cardinal neighbors, optional inner clip bounds, and `quad_mask`.
+    #[allow(clippy::too_many_arguments)]
     pub fn mesh_cached_lod_buffers(
         &self,
         level: u8,
         sx: i32,
         sz: i32,
+        clip_min_x: i32,
+        clip_max_x: i32,
+        clip_min_z: i32,
+        clip_max_z: i32,
         quad_mask: u8,
     ) -> Result<MeshBuffers, Wasm3dError> {
         let Some(section) = self.lod_cache.get(&(level, sx, sz)) else {
@@ -148,7 +158,13 @@ impl MeshEngine {
                 .and_then(|z| self.lod_cache.get(&(level, sx, z))),
         };
         Ok(mesh_lod_section_with_neighbors(
-            section, neighbors, 0, 0, 0, 0, quad_mask,
+            section,
+            neighbors,
+            clip_min_x,
+            clip_max_x,
+            clip_min_z,
+            clip_max_z,
+            quad_mask,
         ))
     }
 }
@@ -205,15 +221,22 @@ impl MeshEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mesh_cached_lod(
         &self,
         level: u8,
         sx: i32,
         sz: i32,
+        clip_min_x: i32,
+        clip_max_x: i32,
+        clip_min_z: i32,
+        clip_max_z: i32,
         quad_mask: u8,
     ) -> Result<ChunkMesh, JsValue> {
         let buffers = self
-            .mesh_cached_lod_buffers(level, sx, sz, quad_mask)
+            .mesh_cached_lod_buffers(
+                level, sx, sz, clip_min_x, clip_max_x, clip_min_z, clip_max_z, quad_mask,
+            )
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         Ok(ChunkMesh { buffers })
     }
@@ -259,7 +282,10 @@ mod tests {
         assert!(wgsl.contains("texture_2d<f32>"));
         assert!(wgsl.contains("fn vs_main"));
         assert!(wgsl.contains("fn fs_main"));
+        assert!(wgsl.contains("fn fs_cutout"));
         assert!(wgsl.contains("fn fs_translucent"));
+        assert!(wgsl.contains("fn is_lod_quad"));
+        assert!(wgsl.contains("u.sun.x < 1e4"));
         assert!(wgsl.contains("@location(0)"));
         assert!(wgsl.contains("@location(1)"));
         assert!(wgsl.contains("@location(2)"));
@@ -271,7 +297,8 @@ mod tests {
         assert!(wgsl.contains("fract("));
         assert!(wgsl.contains("textureDimensions("));
         assert!(wgsl.contains("u.sun.z"));
-        assert!(wgsl.contains("tile_rect.z <= 0.0"));
+        assert!(wgsl.contains("abs(tile_rect.z) < 1e-7 && abs(tile_rect.w) < 1e-7"));
+        assert!(!wgsl.contains("tile_rect.z <= 0.0"));
         assert!(wgsl.contains("clamp(local_uv.y, 0.05, 1.0)"));
         assert!(wgsl.contains("mix(0.88, 1.0, lod_light)"));
         assert!(wgsl.contains("0.015"));
@@ -297,12 +324,15 @@ mod tests {
         assert!(frag.contains("uniform vec4 u_fogColor"));
         assert!(frag.contains("uniform vec4 u_camPos"));
         assert!(frag.contains("uniform float u_translucent"));
+        assert!(frag.contains("uniform int u_pass"));
+        assert!(frag.contains("u_sun.x < 1e4"));
         assert!(frag.contains("out vec4 fragColor"));
         assert!(frag.contains("in vec3 v_world_pos"));
         assert!(frag.contains("fract("));
         assert!(frag.contains("textureSize("));
         assert!(frag.contains("u_sun.z"));
-        assert!(frag.contains("v_tile_rect.z <= 0.0"));
+        assert!(frag.contains("abs(v_tile_rect.z) < 1e-7 && abs(v_tile_rect.w) < 1e-7"));
+        assert!(!frag.contains("v_tile_rect.z <= 0.0"));
         assert!(frag.contains("clamp(v_local_uv.y, 0.05, 1.0)"));
         assert!(frag.contains("mix(0.88, 1.0, lod_light)"));
         assert!(frag.contains("0.015"));
@@ -384,6 +414,7 @@ mod tests {
             slice_y: 0,
             voxel_indices: vec![LOD_AIR_IDX; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
             light: Vec::new(),
+            top_heights: Vec::new(),
         };
         slice.voxel_indices[0] = 2; // (0,0,0) -> world [0..2)
         slice.voxel_indices[1] = 2; // (1,0,0) -> world [2..4)
@@ -482,7 +513,7 @@ mod tests {
 
         // Cache miss before put.
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 0, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 0,
@@ -500,6 +531,7 @@ mod tests {
             slice_y: 0,
             voxel_indices: vec![LOD_AIR_IDX; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
             light: Vec::new(),
+            top_heights: Vec::new(),
         };
         s0.voxel_indices[31] = 2; // (31, 0, 0)
         let sec0 = LodSection {
@@ -513,6 +545,7 @@ mod tests {
             slice_y: 0,
             voxel_indices: vec![LOD_AIR_IDX; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
             light: Vec::new(),
+            top_heights: Vec::new(),
         };
         s1.voxel_indices[0] = 2; // (0, 0, 0) in sx=1
         let sec1 = LodSection {
@@ -531,13 +564,13 @@ mod tests {
             .unwrap();
 
         // Cross-section neighbor culling leaves 5 faces (30 indices) on sec0.
-        let cached_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0).unwrap();
+        let cached_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0).unwrap();
         assert_eq!(cached_mesh.indices.len(), 30);
         // Masking Q1 (bit 1, lx >= 16 && lz < 16) hides (31, 0, 0).
-        let masked_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0b0010).unwrap();
+        let masked_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0b0010).unwrap();
         assert!(masked_mesh.indices.is_empty());
 
-        // Fill remaining capacity up to 192 entries, refresh (0, 0, 0), then insert 193rd -> (0, 1, 0) evicted.
+        // Fill remaining capacity up to LOD_CACHE_CAP entries, refresh (0, 0, 0), then insert next -> (0, 1, 0) evicted.
         for sx in 2..LOD_CACHE_CAP as i32 {
             let dummy = LodSection {
                 level: 0,
@@ -564,9 +597,9 @@ mod tests {
             .put_lod_zst_bytes(&wrap_zstd_raw_frame(&extra.encode().unwrap()))
             .unwrap();
 
-        assert!(engine.mesh_cached_lod_buffers(0, 0, 0, 0).is_ok());
+        assert!(engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0).is_ok());
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 1, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 1, 0, 0, 0, 0, 0, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 1,
@@ -574,12 +607,12 @@ mod tests {
             })
         ));
         assert!(engine
-            .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0, 0)
+            .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0, 0, 0, 0, 0, 0)
             .is_ok());
 
         engine.clear_lod_cache();
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 0, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 0,

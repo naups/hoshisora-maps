@@ -40,6 +40,7 @@ struct GridCell {
     tier: u8,
     hidden: bool,
     light: u8,
+    top_dy: u8,
 }
 
 impl Default for GridCell {
@@ -52,6 +53,7 @@ impl Default for GridCell {
             tier: TIER_AIR,
             hidden: false,
             light: 0,
+            top_dy: 0,
         }
     }
 }
@@ -172,33 +174,7 @@ impl LodBuilder {
         let max_cx = min_cx + chunks_per_side - 1;
         let min_cz = i64::from(sz) * chunks_per_side;
         let max_cz = min_cz + chunks_per_side - 1;
-
-        let min_rx = min_cx.div_euclid(32);
-        let max_rx = max_cx.div_euclid(32);
-        let min_rz = min_cz.div_euclid(32);
-        let max_rz = max_cz.div_euclid(32);
-
-        let region_dir = dim.region_dir(&self.world_dir);
-        let mut max_mtime: Option<i64> = None;
-        for rz in min_rz..=max_rz {
-            for rx in min_rx..=max_rx {
-                let path = region_dir.join(format!("r.{rx}.{rz}.mca"));
-                match std::fs::metadata(&path) {
-                    Ok(meta) if meta.is_file() => {
-                        let mt = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
-                        max_mtime = Some(max_mtime.map_or(mt, |prev| prev.max(mt)));
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(SlicerError::Io(e)),
-                }
-            }
-        }
-        Ok(max_mtime)
+        crate::region_range_max_mtime(&self.world_dir, dim, min_cx, max_cx, min_cz, max_cz)
     }
 
     fn ram_get(
@@ -253,7 +229,8 @@ impl LodBuilder {
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
                  PRAGMA busy_timeout=5000;
-                 CREATE TABLE IF NOT EXISTS lod_sections (
+                 DROP TABLE IF EXISTS lod_sections;
+                 CREATE TABLE IF NOT EXISTS lod_sections_v2 (
                      level INTEGER NOT NULL,
                      sx INTEGER NOT NULL,
                      sz INTEGER NOT NULL,
@@ -262,7 +239,7 @@ impl LodBuilder {
                      last_access INTEGER NOT NULL,
                      PRIMARY KEY (level, sx, sz)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_lod_last_access ON lod_sections (last_access);",
+                 CREATE INDEX IF NOT EXISTS idx_lod_v2_last_access ON lod_sections_v2 (last_access);",
             )?;
             guard.insert(dim_slug.to_string(), conn);
         }
@@ -281,7 +258,7 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         let row: Option<(i64, Vec<u8>)> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT mtime, payload FROM lod_sections WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                "SELECT mtime, payload FROM lod_sections_v2 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
             )?;
             stmt.query_row(params![level, sx, sz], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?
@@ -294,7 +271,7 @@ impl LodBuilder {
         }
         let stamp = self.next_access_stamp();
         let mut upd = conn.prepare_cached(
-            "UPDATE lod_sections SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
+            "UPDATE lod_sections_v2 SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
         )?;
         upd.execute(params![stamp, level, sx, sz])?;
         Ok(Some(payload))
@@ -314,14 +291,14 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         {
             let mut ins = conn.prepare_cached(
-                "INSERT OR REPLACE INTO lod_sections (level, sx, sz, mtime, payload, last_access)
+                "INSERT OR REPLACE INTO lod_sections_v2 (level, sx, sz, mtime, payload, last_access)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             ins.execute(params![level, sx, sz, mtime, payload, stamp])?;
         }
         if self.max_disk_bytes > 0 {
             let total_bytes: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections",
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v2",
                 [],
                 |r| r.get(0),
             )?;
@@ -330,7 +307,7 @@ impl LodBuilder {
                 let mut to_delete: Vec<(u8, i32, i32)> = Vec::new();
                 {
                     let mut stmt = conn.prepare_cached(
-                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections ORDER BY last_access ASC",
+                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v2 ORDER BY last_access ASC",
                     )?;
                     let mut rows = stmt.query([])?;
                     while excess > 0 {
@@ -349,7 +326,7 @@ impl LodBuilder {
                     let tx = conn.transaction()?;
                     {
                         let mut del = tx.prepare_cached(
-                            "DELETE FROM lod_sections WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                            "DELETE FROM lod_sections_v2 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
                         )?;
                         for (lvl, rsx, rsz) in to_delete {
                             del.execute(params![lvl, rsx, rsz])?;
@@ -702,7 +679,7 @@ impl LodBuilder {
                                     };
 
                                     acc.push_material(
-                                        tier, flags, top_rgb, side_rgb, alpha, sky, blk,
+                                        tier, flags, top_rgb, side_rgb, alpha, sky, blk, dy as u8,
                                     );
                                 }
                             }
@@ -724,6 +701,8 @@ fn cascade_child_quadrant(
 ) {
     let px_base = ox * 16;
     let pz_base = oz * 16;
+    let child_scale = 1usize << child.level;
+    let default_child_top = (child_scale - 1).min(15) as u8;
 
     for c_slice in &child.slices {
         if c_slice.voxel_indices.is_empty() && c_slice.light.is_empty() {
@@ -761,10 +740,19 @@ fn cascade_child_quadrant(
                                     .get(cidx)
                                     .copied()
                                     .unwrap_or(LOD_AIR_IDX);
+                                let child_top = c_slice
+                                    .top_heights
+                                    .get(cidx)
+                                    .copied()
+                                    .unwrap_or(default_child_top)
+                                    .min(default_child_top);
+                                let parent_sub_dy = (dy * child_scale) + usize::from(child_top);
+                                debug_assert!(parent_sub_dy <= 15);
+                                let parent_sub_dy = parent_sub_dy.min(15) as u8;
 
                                 match vidx {
                                     LOD_AIR_IDX => acc.push_air(sky, blk),
-                                    LOD_HIDDEN_IDX => acc.push_hidden_opaque(sky, blk),
+                                    LOD_HIDDEN_IDX => acc.push_hidden_opaque(sky, blk, parent_sub_dy),
                                     mat_i => {
                                         if let Some(mat) =
                                             child.materials.get(usize::from(mat_i - 2))
@@ -778,6 +766,7 @@ fn cascade_child_quadrant(
                                                 mat.alpha,
                                                 sky,
                                                 blk,
+                                                parent_sub_dy,
                                             );
                                         } else {
                                             acc.push_air(sky, blk);
@@ -896,6 +885,7 @@ fn quantize_and_pack(
         let slice_cells = &grid[base..base + SLICE_VOXELS];
         let mut voxel_indices = Vec::with_capacity(SLICE_VOXELS);
         let mut light = Vec::with_capacity(SLICE_VOXELS);
+        let mut top_heights = Vec::with_capacity(SLICE_VOXELS);
         let mut any_light = false;
 
         for cell in slice_cells {
@@ -906,8 +896,10 @@ fn quantize_and_pack(
 
             if cell.tier == TIER_AIR {
                 voxel_indices.push(LOD_AIR_IDX);
+                top_heights.push(0);
             } else if cell.hidden {
                 voxel_indices.push(LOD_HIDDEN_IDX);
+                top_heights.push(0);
             } else {
                 let mat = quantize_cell_material(cell, chosen_bits);
                 let key = mat_key(&mat);
@@ -924,6 +916,7 @@ fn quantize_and_pack(
                     nearest
                 };
                 voxel_indices.push(idx);
+                top_heights.push(cell.top_dy.min(15));
             }
         }
 
@@ -935,6 +928,7 @@ fn quantize_and_pack(
             slice_y,
             voxel_indices,
             light,
+            top_heights,
         });
     }
 
@@ -957,6 +951,7 @@ struct ClusterAccum {
     flags: u8,
     max_sky: u8,
     max_blk: u8,
+    top_dy: u8,
 }
 
 impl ClusterAccum {
@@ -967,7 +962,7 @@ impl ClusterAccum {
     }
 
     #[inline]
-    fn push_hidden_opaque(&mut self, sky: u8, blk: u8) {
+    fn push_hidden_opaque(&mut self, sky: u8, blk: u8, sub_top_dy: u8) {
         self.max_sky = self.max_sky.max(sky);
         self.max_blk = self.max_blk.max(blk);
         if TIER_OPAQUE > self.best_tier {
@@ -977,6 +972,9 @@ impl ClusterAccum {
             self.sum_alpha = 0;
             self.color_count = 0;
             self.flags = LOD_FLAG_OPAQUE;
+            self.top_dy = sub_top_dy;
+        } else {
+            self.top_dy = self.top_dy.max(sub_top_dy);
         }
     }
 
@@ -991,6 +989,7 @@ impl ClusterAccum {
         alpha: u8,
         sky: u8,
         blk: u8,
+        sub_top_dy: u8,
     ) {
         self.max_sky = self.max_sky.max(sky);
         self.max_blk = self.max_blk.max(blk);
@@ -1004,6 +1003,9 @@ impl ClusterAccum {
             self.sum_alpha = 0;
             self.color_count = 0;
             self.flags = base_flags_for_tier(tier);
+            self.top_dy = sub_top_dy;
+        } else {
+            self.top_dy = self.top_dy.max(sub_top_dy);
         }
         self.sum_top[0] += SRGB_LUT[usize::from(top_rgb[0])];
         self.sum_top[1] += SRGB_LUT[usize::from(top_rgb[1])];
@@ -1034,6 +1036,7 @@ impl ClusterAccum {
                 tier: TIER_OPAQUE,
                 hidden: true,
                 light,
+                top_dy: self.top_dy.min(15),
             };
         }
         let inv = 1.0 / self.color_count as f32;
@@ -1060,6 +1063,7 @@ impl ClusterAccum {
             tier: self.best_tier,
             hidden: false,
             light,
+            top_dy: self.top_dy.min(15),
         }
     }
 }
@@ -1645,7 +1649,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v2 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1661,7 +1665,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v2 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1700,7 +1704,7 @@ mod tests {
         let count: i64 = {
             let guard = lru_builder.conns.lock().unwrap();
             guard["testdim"]
-                .query_row("SELECT COUNT(*) FROM lod_sections", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM lod_sections_v2", [], |r| r.get(0))
                 .unwrap()
         };
         assert_eq!(count, 1);
@@ -1716,6 +1720,103 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hlod_v2_top_heights_cascade_exact_across_l1_to_l4_and_drops_v1_table() {
+        let tmp = TempDir::new("top_heights");
+        let world_dir = tmp.0.join("world");
+        let data_dir = tmp.0.join("data");
+        let region_dir = world_dir.join("dimensions/minecraft/overworld/region");
+
+        // Pre-create legacy v1 lod_sections table in sqlite and verify ensure_conn drops it.
+        std::fs::create_dir_all(&data_dir).unwrap();
+        {
+            let conn = Connection::open(data_dir.join("lod_overworld.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE lod_sections (level INTEGER, sx INTEGER, sz INTEGER, mtime INTEGER, payload BLOB, last_access INTEGER);",
+            )
+            .unwrap();
+        }
+
+        // Fill y=0..=14 (world y=48..=62 if section y=3, so let's place section y=3, ly=0..=14 stone + air at ly=15 -> y=62 ground, y=63 air!).
+        let palette = vec![
+            TestBlockEntry { name: "minecraft:air" },
+            TestBlockEntry { name: "minecraft:stone" },
+        ];
+        let mut indices = vec![0u16; 4096];
+        for ly in 0..=14usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    indices[(ly << 8) | (lz << 4) | lx] = 1;
+                }
+            }
+        }
+        let sky = vec![0xFFu8 as i8; 2048];
+        let blk = vec![0i8; 2048];
+        let nbt = fastnbt::to_bytes(&TestChunk {
+            data_version: 4903,
+            x_pos: 0,
+            y_pos: -4,
+            z_pos: 0,
+            status: "minecraft:full",
+            sections: vec![TestSection {
+                y: 3, // world Y = 48..=63
+                block_states: TestBlockStates {
+                    palette,
+                    data: Some(LongArray::new(pack_non_spanning(&indices, 4))),
+                },
+                biomes: TestBiomes {
+                    palette: vec!["minecraft:plains"],
+                    data: None,
+                },
+                sky_light: ByteArray::new(sky),
+                block_light: ByteArray::new(blk),
+            }],
+        })
+        .unwrap();
+        write_test_chunk(&region_dir, &[(0, 0, nbt)]);
+
+        let builder = LodBuilder::new(&world_dir, &data_dir, build_test_assets(), Vec::new(), 4, 16);
+        let l1 = decode_lod(&builder.get_section(&DimensionId::Overworld, 1, 0, 0).unwrap().unwrap());
+        {
+            let guard = builder.conns.lock().unwrap();
+            let v1_exists: i64 = guard["overworld"]
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lod_sections'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(v1_exists, 0);
+        }
+
+        // Verify y=62 ground -> exact Y=63.0 across L1 (scale=2), L2 (scale=4), L3 (scale=8), L4 (scale=16).
+        let check_level_top = |sec: &LodSection, expected_top_y: i32| {
+            let s = 1i32 << sec.level;
+            let step_y = (s / 16).max(1);
+            let sl = sec.slices.last().unwrap();
+            // Highest occupied voxel in column (0, 0)
+            let mut found = None;
+            for ly in (0..LOD_SLICE_Y).rev() {
+                let idx = ly * 1024;
+                if sl.voxel_indices[idx] >= 2 {
+                    let wy_voxel = i32::from(sl.slice_y) * (LOD_SLICE_Y as i32) * s + (ly as i32) * s;
+                    let top_nibble = i32::from(sl.top_heights[idx]);
+                    found = Some(wy_voxel + (top_nibble + 1) * step_y);
+                    break;
+                }
+            }
+            assert_eq!(found, Some(expected_top_y), "level {} mismatch", sec.level);
+        };
+
+        check_level_top(&l1, 63);
+        let l2 = decode_lod(&builder.get_section(&DimensionId::Overworld, 2, 0, 0).unwrap().unwrap());
+        check_level_top(&l2, 63);
+        let l3 = decode_lod(&builder.get_section(&DimensionId::Overworld, 3, 0, 0).unwrap().unwrap());
+        check_level_top(&l3, 63);
+        let l4 = decode_lod(&builder.get_section(&DimensionId::Overworld, 4, 0, 0).unwrap().unwrap());
+        check_level_top(&l4, 63);
     }
 
     #[test]
@@ -1738,6 +1839,7 @@ mod tests {
                 tier: TIER_OPAQUE,
                 hidden: false,
                 light: 0xF0,
+                top_dy: 0,
             };
         }
         let section = quantize_and_pack(1, 0, 0, 0, 1, &grid);

@@ -189,6 +189,7 @@ pub(crate) mod tests {
                 slice_y: 2,
                 voxel_indices: vec![2; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
                 light: Vec::new(),
+                top_heights: vec![1; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
             }],
         };
         let zst = wrap_zstd_raw_frame(&section.encode().unwrap());

@@ -99,9 +99,9 @@ export function saveBookmarks(items: Bookmark[]): void {
 export interface ToolsDeps {
   getState: () => { dim: string; x: number; y: number; z: number; zoom: number };
   is3dMode: () => boolean;
-  exit3dMode: () => void;
   focusActiveMap: () => void;
   onRulerActivate?: () => void;
+  onBookmarksChange?: () => void;
   getMarkers: () => PublicMarker[];
   getPlayers: () => BrowserPlayer[];
   jumpTo: (target: { dim?: string; x: number; y?: number; z: number; zoom?: number; followUuid?: string }) => void;
@@ -111,9 +111,11 @@ export interface ToolsDeps {
 
 export function initTools(deps: ToolsDeps): {
   isRulerActive: () => boolean;
-  addRulerPoint: (x: number, z: number) => void;
+  addRulerPoint: (x: number, z: number, y?: number) => void;
   undoRulerPoint: () => void;
   refreshRuler: () => void;
+  getRulerPoints: () => readonly RulerPoint[];
+  getBookmarks: () => readonly Bookmark[];
 } {
   let rulerActive = false;
   let rulerPoints: RulerPoint[] = [];
@@ -121,6 +123,7 @@ export function initTools(deps: ToolsDeps): {
 
   const rulerBtn = document.getElementById('ruler-btn') as HTMLButtonElement;
   const rulerCard = document.getElementById('ruler-card') as HTMLElement;
+  const rulerHelp = rulerCard.querySelector<HTMLElement>('.ruler-help');
   const rulerStats = document.getElementById('ruler-stats') as HTMLElement;
   const rulerUndo = document.getElementById('ruler-undo') as HTMLButtonElement;
   const rulerClear = document.getElementById('ruler-clear') as HTMLButtonElement;
@@ -133,6 +136,11 @@ export function initTools(deps: ToolsDeps): {
       return;
     }
     rulerCard.hidden = false;
+    if (rulerHelp) {
+      rulerHelp.textContent = deps.is3dMode()
+        ? 'Click terrain to add points · Right-click to undo · Esc or Done to finish'
+        : 'Click map to add points · Right-click to undo · Esc or Done to finish';
+    }
     const m = calcRulerMetrics(rulerPoints, deps.getState().dim);
     const rows: Array<[string, string]> = [
       ['Points', String(m.points)],
@@ -158,10 +166,6 @@ export function initTools(deps: ToolsDeps): {
     rulerBtn.setAttribute('aria-pressed', String(rulerActive));
     if (rulerActive) {
       deps.onRulerActivate?.();
-      if (deps.is3dMode()) {
-        deps.exit3dMode();
-        deps.showToast('Switched to 2D mode for Ruler');
-      }
     }
     renderRuler();
   };
@@ -220,6 +224,7 @@ export function initTools(deps: ToolsDeps): {
           bookmarks = bookmarks.filter((x) => x.id !== b.id);
           saveBookmarks(bookmarks);
           renderBookmarks();
+          deps.onBookmarksChange?.();
         });
         li.append(go, del);
         return li;
@@ -245,6 +250,7 @@ export function initTools(deps: ToolsDeps): {
     saveBookmarks(bookmarks);
     bmInput.value = '';
     renderBookmarks();
+    deps.onBookmarksChange?.();
     deps.showToast(`Saved "${label}"`);
   });
 
@@ -410,11 +416,17 @@ export function initTools(deps: ToolsDeps): {
 
   return {
     isRulerActive: () => rulerActive,
-    addRulerPoint: (x, z) => {
-      rulerPoints.push({ x: Math.round(x), z: Math.round(z) });
+    addRulerPoint: (x, z, y) => {
+      rulerPoints.push({
+        x: Math.round(x),
+        z: Math.round(z),
+        ...(y !== undefined && Number.isFinite(y) ? { y: Math.round(y * 10) / 10 } : {}),
+      });
       renderRuler();
     },
     undoRulerPoint,
     refreshRuler: renderRuler,
+    getRulerPoints: () => rulerPoints,
+    getBookmarks: () => bookmarks,
   };
 }

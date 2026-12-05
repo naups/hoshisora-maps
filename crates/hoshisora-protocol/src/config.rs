@@ -1,4 +1,4 @@
-use crate::{DimensionId, HiddenZone, ProtocolError, PublicMarker};
+use crate::{DimensionId, HiddenZone, ProtocolError, PublicMarker, UiConfig};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -10,6 +10,8 @@ pub struct AppConfig {
     pub minecraft: MinecraftConfig,
     #[serde(default)]
     pub render: RenderConfig,
+    #[serde(default)]
+    pub ui: UiConfig,
     #[serde(default)]
     pub privacy: PrivacyConfig,
     #[serde(default)]
@@ -187,7 +189,41 @@ mod tests {
         assert!(cfg.render.enable_3d_lod);
         assert_eq!(cfg.render.max_3d_lod_level, 3);
         assert_eq!(cfg.render.lod_cache_mb, 256);
+        assert_eq!(cfg.render.max_3d_chunk_radius, 8);
+        assert_eq!(cfg.ui, UiConfig::default());
         assert_eq!(cfg.minecraft.dimensions.len(), 3);
+    }
+
+    #[test]
+    fn parse_ui_config_overrides() {
+        let raw = r##"
+[ui]
+title = "Hoshisora Live"
+default_3d_radius = 4
+default_3d_lod = "far"
+default_3d_quality = "ultra"
+default_3d_camera = "spectate"
+default_fly_speed = 1.75
+
+[[markers]]
+id = "spawn"
+label = "Spawn"
+dimension = "minecraft:overworld"
+x = 0.0
+y = 64.0
+z = 0.0
+category = "hub"
+color = "#38bdf8"
+"##;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.ui.title, "Hoshisora Live");
+        assert_eq!(cfg.ui.default_3d_radius, 4);
+        assert_eq!(cfg.ui.default_3d_lod, "far");
+        assert_eq!(cfg.ui.default_3d_quality, "ultra");
+        assert_eq!(cfg.ui.default_3d_camera, "spectate");
+        assert_eq!(cfg.ui.default_fly_speed, 1.75);
+        assert_eq!(cfg.markers[0].category, "hub");
+        assert_eq!(cfg.markers[0].color.as_deref(), Some("#38bdf8"));
     }
 
     #[test]

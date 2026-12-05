@@ -23,6 +23,7 @@ public final class CompanionTests {
         testPrivacyFilterAllFiveRules();
         testPrivacyFilterOptOutPersistence();
         testPrivacyFilterReflectionSafety();
+        testMarkerHexColorValidation();
         System.out.println("All companion-mod unit tests passed.");
     }
 
@@ -132,5 +133,14 @@ public final class CompanionTests {
         assert PrivacyFilter.isEasyAuthAuthenticated(nonPlayer);
         assert !PrivacyFilter.isVanished(nonPlayer);
         assert !PrivacyFilter.isVanished(null);
+    }
+
+    private static void testMarkerHexColorValidation() {
+        assert Objects.equals(HoshisoraMapsMod.validateHexColor("#38BDF8"), "#38bdf8");
+        assert Objects.equals(HoshisoraMapsMod.validateHexColor(" #00ffaa "), "#00ffaa");
+        assert HoshisoraMapsMod.validateHexColor("38bdf8") == null;
+        assert HoshisoraMapsMod.validateHexColor("#12345") == null;
+        assert HoshisoraMapsMod.validateHexColor("#12345g") == null;
+        assert HoshisoraMapsMod.validateHexColor(null) == null;
     }
 }

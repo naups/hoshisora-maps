@@ -1,5 +1,6 @@
 use crate::live_ingest::SharedLiveState;
 use crate::proxy_gen::normalize_base_path;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
@@ -10,7 +11,8 @@ use axum::{Json, Router};
 use chunk_slicer::{ChunkSlicer, LodBuilder};
 use futures_util::stream::{self, StreamExt};
 use hoshisora_protocol::{
-    AppConfig, DimensionId, DimensionMeta, MapMetaResponse, PublicMarker,
+    AppConfig, DimensionId, DimensionMeta, MapMetaResponse, PublicMarker, SurfaceHeightResponse,
+    sanitize_marker_color,
 };
 use image::ExtendedColorType;
 use polymer_assets::AssetRegistry;
@@ -38,10 +40,10 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
-    const CAPACITY: f64 = 16.0;
-    const REFILL_PER_SEC: f64 = 8.0;
-    const LOD3D_CAPACITY: f64 = 64.0;
-    const LOD3D_REFILL_PER_SEC: f64 = 24.0;
+    const CAPACITY: f64 = 40.0;
+    const REFILL_PER_SEC: f64 = 12.0;
+    const LOD3D_CAPACITY: f64 = 96.0;
+    const LOD3D_REFILL_PER_SEC: f64 = 32.0;
 
     #[cfg(test)]
     fn new(now: Instant) -> Self {
@@ -77,6 +79,8 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub base_path: String,
     pub assets: Arc<AssetRegistry>,
+    pub atlas_webp: Bytes,
+    pub models_bin: Bytes,
     pub slicer: Arc<ChunkSlicer>,
     pub lod_builder: Arc<LodBuilder>,
     pub tile_pools: RwLock<HashMap<String, Arc<ReadOnlyTilePool>>>,
@@ -136,10 +140,15 @@ impl AppState {
             .build()
             .unwrap_or_default();
 
+        let atlas_webp = Bytes::copy_from_slice(assets.atlas_webp());
+        let models_bin = Bytes::copy_from_slice(assets.models_bin());
+
         Self {
             config: Arc::new(config),
             base_path,
             assets,
+            atlas_webp,
+            models_bin,
             slicer,
             lod_builder,
             tile_pools: RwLock::new(pools),
@@ -256,6 +265,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/chunk3d/{dim}/{cx}/{cz}", get(get_chunk3d))
         .route("/api/v1/chunk3d-tile/{dim}/{tx}/{tz}", get(get_chunk3d_tile))
         .route("/api/v1/lod3d/{dim}/{level}/{sx}/{sz}", get(get_lod3d))
+        .route("/api/v1/surface/{dim}/{x}/{z}", get(get_surface))
         .route("/api/v1/assets/atlas.webp", get(get_atlas_webp))
         .route("/api/v1/assets/models.bin", get(get_models_bin))
         .route("/api/v1/avatar/{skin_hash}", get(get_avatar))
@@ -325,6 +335,10 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> Json<MapMetaResponse> {
         max_3d_chunk_radius: state.config.render.max_3d_chunk_radius,
         enable_3d_lod: state.config.render.enable_3d_lod,
         max_3d_lod_level: state.config.render.max_3d_lod_level,
+        ui: state
+            .config
+            .ui
+            .normalized(state.config.render.max_3d_chunk_radius),
     })
 }
 
@@ -548,6 +562,45 @@ async fn get_lod3d(
     }
 }
 
+#[derive(Deserialize)]
+struct SurfaceQuery {
+    roof: Option<u8>,
+}
+
+async fn get_surface(
+    State(state): State<Arc<AppState>>,
+    Path((dim_raw, x, z)): Path<(String, i32, i32)>,
+    Query(query): Query<SurfaceQuery>,
+) -> Response {
+    let dim = DimensionId::from_str_loose(&dim_raw);
+    if !state.config.minecraft.dimensions.contains(&dim) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let cut_nether_roof = query.roof != Some(1);
+    let slicer = Arc::clone(&state.slicer);
+    let res =
+        tokio::task::spawn_blocking(move || slicer.sample_surface_y(&dim, x, z, cut_nether_roof))
+            .await;
+    match res {
+        Ok(Ok(Some(y))) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "public, max-age=60")],
+            Json(SurfaceHeightResponse { x, y, z }),
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("surface query error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(e) => {
+            tracing::warn!("surface task join error: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn get_atlas_webp(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -562,7 +615,7 @@ async fn get_atlas_webp(State(state): State<Arc<AppState>>) -> impl IntoResponse
                 format!("\"{}\"", state.assets.revision_hash()),
             ),
         ],
-        state.assets.atlas_webp().to_vec(),
+        state.atlas_webp.clone(),
     )
 }
 
@@ -580,7 +633,7 @@ async fn get_models_bin(State(state): State<Arc<AppState>>) -> impl IntoResponse
                 format!("\"{}\"", state.assets.revision_hash()),
             ),
         ],
-        state.assets.models_bin().to_vec(),
+        state.models_bin.clone(),
     )
 }
 
@@ -724,6 +777,16 @@ async fn get_markers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 );
             }
         }
+    }
+
+    for m in &mut merged {
+        let cat = m.category.trim();
+        m.category = if cat.is_empty() {
+            "general".to_string()
+        } else {
+            cat.to_string()
+        };
+        m.color = sanitize_marker_color(m.color.as_deref());
     }
 
     ([(header::CACHE_CONTROL, "no-cache")], Json(merged))
@@ -1022,14 +1085,14 @@ mod tests {
     fn token_bucket_enforces_burst_and_refills() {
         let t0 = Instant::now();
         let mut bucket = TokenBucket::new(t0);
-        for _ in 0..16 {
+        for _ in 0..40 {
             assert!(bucket.take(t0));
         }
         assert!(!bucket.take(t0));
-        assert!(bucket.take(t0 + Duration::from_millis(200)));
+        assert!(bucket.take(t0 + Duration::from_millis(100)));
 
         let mut lod_bucket = TokenBucket::new_with(t0, TokenBucket::LOD3D_CAPACITY);
-        for _ in 0..64 {
+        for _ in 0..96 {
             assert!(lod_bucket.take_with(
                 t0,
                 TokenBucket::LOD3D_CAPACITY,

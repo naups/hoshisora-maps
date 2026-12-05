@@ -107,6 +107,8 @@ pub struct MeshBuffers {
     pub opaque_index_count: u32,
     /// Number of indices belonging to `Cutout` pass: `[opaque_index_count .. opaque_index_count + cutout_index_count)`.
     pub cutout_index_count: u32,
+    /// Tight world-space AABB `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub bounds: [f32; 6],
 }
 
 impl MeshBuffers {
@@ -121,6 +123,24 @@ impl MeshBuffers {
         let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
+        if self.vertices.is_empty() {
+            self.bounds = [
+                positions[0][0],
+                positions[0][1],
+                positions[0][2],
+                positions[0][0],
+                positions[0][1],
+                positions[0][2],
+            ];
+        }
+        for p in &positions {
+            self.bounds[0] = self.bounds[0].min(p[0]);
+            self.bounds[1] = self.bounds[1].min(p[1]);
+            self.bounds[2] = self.bounds[2].min(p[2]);
+            self.bounds[3] = self.bounds[3].max(p[0]);
+            self.bounds[4] = self.bounds[4].max(p[1]);
+            self.bounds[5] = self.bounds[5].max(p[2]);
+        }
         for ((p, luv), t) in positions.iter().zip(&local_uvs).zip(&tints) {
             self.vertices.extend_from_slice(&[
                 p[0],
@@ -169,11 +189,20 @@ impl MeshBuffers {
         if other.indices.is_empty() {
             return;
         }
+        let was_empty = self.indices.is_empty() && self.vertices.is_empty();
         let Ok(offset) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
         self.vertices.extend_from_slice(&other.vertices);
         self.indices.extend(other.indices.iter().map(|&i| i + offset));
+        if was_empty {
+            self.bounds = other.bounds;
+        } else {
+            for i in 0..3 {
+                self.bounds[i] = self.bounds[i].min(other.bounds[i]);
+                self.bounds[3 + i] = self.bounds[3 + i].max(other.bounds[3 + i]);
+            }
+        }
     }
 }
 
@@ -2486,5 +2515,67 @@ mod tests {
         let empty = mesh_chunks_in_bounds(&models, &[core, halo], 1, 0, 0, 0);
         assert!(empty.vertices.is_empty());
         assert!(empty.indices.is_empty());
+    }
+
+    #[test]
+    fn mirrored_uv_crop_preserves_negative_du_and_cutout_mesh_bounds_stay_tight() {
+        let carrots_id = 3u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: carrots_id,
+                pass: RenderPass::Cutout,
+                is_full_cube: false,
+                opaque: false,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: vec![ModelCuboid {
+                    from: [0.0, 0.0, 0.25],
+                    to: [1.0, 1.0, 0.25],
+                    faces: [
+                        None,
+                        None,
+                        Some(FaceUv {
+                            u0: 0.25,
+                            v0: 0.0,
+                            u1: 0.0, // mirrored UVs (du < 0) like crop.json
+                            v1: 0.25,
+                            tint: false,
+                            cull_face: 255,
+                        }),
+                        None,
+                        None,
+                        None,
+                    ],
+                    rot_axis: 0,
+                    rot_angle: 0.0,
+                    rot_origin: [0.5, 0.5, 0.5],
+                }],
+            }],
+        };
+
+        let mut sec = empty_section(4);
+        set_block(&mut sec, 5, 2, 7, carrots_id);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 3,
+                cz: -2,
+                min_section: 4,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.opaque_index_count, 0);
+        assert_eq!(mesh.cutout_index_count, 6);
+        assert_eq!(&mesh.vertices[5..9], &[0.25, 0.0, -0.25, 0.25]);
+        // Cutout-only chunk far from origin (x=53, y=66, z=-25) must NOT include [0,0,0] in bounds.
+        assert!((mesh.bounds[0] - 53.0).abs() < 1e-4);
+        assert!((mesh.bounds[1] - 66.0).abs() < 1e-4);
+        assert!((mesh.bounds[2] - (-24.75)).abs() < 1e-4);
+        assert!((mesh.bounds[3] - 54.0).abs() < 1e-4);
+        assert!((mesh.bounds[4] - 67.0).abs() < 1e-4);
+        assert!((mesh.bounds[5] - (-24.75)).abs() < 1e-4);
     }
 }

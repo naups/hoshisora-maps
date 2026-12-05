@@ -190,10 +190,119 @@ pub struct PublicMarker {
     pub z: f64,
     #[serde(default = "default_marker_kind")]
     pub kind: String,
+    #[serde(default = "default_marker_category")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 fn default_marker_kind() -> String {
     "pin".to_string()
+}
+
+fn default_marker_category() -> String {
+    "general".to_string()
+}
+
+#[must_use]
+pub fn sanitize_marker_color(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_ascii_lowercase()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceHeightResponse {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default = "default_ui_title")]
+    pub title: String,
+    #[serde(default = "default_ui_3d_radius")]
+    pub default_3d_radius: u8,
+    #[serde(default = "default_ui_3d_lod")]
+    pub default_3d_lod: String,
+    #[serde(default = "default_ui_3d_quality")]
+    pub default_3d_quality: String,
+    #[serde(default = "default_ui_3d_camera")]
+    pub default_3d_camera: String,
+    #[serde(default = "default_ui_fly_speed")]
+    pub default_fly_speed: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            title: default_ui_title(),
+            default_3d_radius: default_ui_3d_radius(),
+            default_3d_lod: default_ui_3d_lod(),
+            default_3d_quality: default_ui_3d_quality(),
+            default_3d_camera: default_ui_3d_camera(),
+            default_fly_speed: default_ui_fly_speed(),
+        }
+    }
+}
+
+impl UiConfig {
+    #[must_use]
+    pub fn normalized(&self, max_3d_radius: u8) -> Self {
+        let title = self.title.trim();
+        let lod = self.default_3d_lod.trim();
+        let quality = self.default_3d_quality.trim();
+        let camera = self.default_3d_camera.trim();
+        Self {
+            title: if title.is_empty() {
+                default_ui_title()
+            } else {
+                title.to_string()
+            },
+            default_3d_radius: self.default_3d_radius.clamp(1, max_3d_radius.max(1)),
+            default_3d_lod: if matches!(lod, "off" | "near" | "med" | "far") {
+                lod.to_string()
+            } else {
+                default_ui_3d_lod()
+            },
+            default_3d_quality: if matches!(quality, "low" | "balanced" | "ultra") {
+                quality.to_string()
+            } else {
+                default_ui_3d_quality()
+            },
+            default_3d_camera: if matches!(camera, "orbit" | "invert" | "spectate") {
+                camera.to_string()
+            } else {
+                default_ui_3d_camera()
+            },
+            default_fly_speed: if self.default_fly_speed.is_finite() {
+                self.default_fly_speed.clamp(0.5, 3.0)
+            } else {
+                default_ui_fly_speed()
+            },
+        }
+    }
+}
+
+fn default_ui_title() -> String {
+    "Hoshisora".to_string()
+}
+fn default_ui_3d_radius() -> u8 {
+    2
+}
+fn default_ui_3d_lod() -> String {
+    "med".to_string()
+}
+fn default_ui_3d_quality() -> String {
+    "balanced".to_string()
+}
+fn default_ui_3d_camera() -> String {
+    "orbit".to_string()
+}
+fn default_ui_fly_speed() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +328,8 @@ pub struct MapMetaResponse {
     pub enable_3d_lod: bool,
     #[serde(default)]
     pub max_3d_lod_level: u8,
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 #[cfg(test)]
@@ -274,6 +385,7 @@ mod tests {
         let legacy: MapMetaResponse = serde_json::from_str(legacy_json).unwrap();
         assert!(!legacy.enable_3d_lod);
         assert_eq!(legacy.max_3d_lod_level, 0);
+        assert_eq!(legacy.ui, UiConfig::default());
 
         let with_lod = MapMetaResponse {
             enable_3d_lod: true,
@@ -284,5 +396,52 @@ mod tests {
         let decoded: MapMetaResponse = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.enable_3d_lod);
         assert_eq!(decoded.max_3d_lod_level, 3);
+        assert_eq!(decoded.ui, UiConfig::default());
+    }
+
+    #[test]
+    fn marker_color_sanitization_and_ui_config_normalization() {
+        assert_eq!(
+            sanitize_marker_color(Some(" #38BDF8 ")),
+            Some("#38bdf8".to_string())
+        );
+        assert_eq!(sanitize_marker_color(Some("38bdf8")), None);
+        assert_eq!(sanitize_marker_color(Some("#12345g")), None);
+        assert_eq!(sanitize_marker_color(None), None);
+
+        let legacy_marker: PublicMarker = serde_json::from_str(
+            r##"{"id":"s","label":"Spawn","dimension":"minecraft:overworld","x":0,"y":64,"z":0}"##,
+        )
+        .unwrap();
+        assert_eq!(legacy_marker.kind, "pin");
+        assert_eq!(legacy_marker.category, "general");
+        assert_eq!(legacy_marker.color, None);
+
+        let normalized = UiConfig {
+            title: "  ".into(),
+            default_3d_radius: 12,
+            default_3d_lod: "bogus".into(),
+            default_3d_quality: "ultra".into(),
+            default_3d_camera: "nope".into(),
+            default_fly_speed: 9.0,
+        }
+        .normalized(6);
+        assert_eq!(normalized.title, "Hoshisora");
+        assert_eq!(normalized.default_3d_radius, 6);
+        assert_eq!(normalized.default_3d_lod, "med");
+        assert_eq!(normalized.default_3d_quality, "ultra");
+        assert_eq!(normalized.default_3d_camera, "orbit");
+        assert_eq!(normalized.default_fly_speed, 3.0);
+
+        let surf = SurfaceHeightResponse {
+            x: 10,
+            y: 65,
+            z: -20,
+        };
+        let sjson = serde_json::to_string(&surf).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SurfaceHeightResponse>(&sjson).unwrap(),
+            surf
+        );
     }
 }

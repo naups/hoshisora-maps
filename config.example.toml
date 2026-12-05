@@ -17,7 +17,18 @@ dimensions = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"
 worker_threads = 2
 scan_interval_secs = 300
 chunk3d_cache_mb = 64
-max_3d_chunk_radius = 4
+max_3d_chunk_radius = 8
+enable_3d_lod = true
+max_3d_lod_level = 3
+lod_cache_mb = 256
+
+[ui]
+title = "Hoshisora"
+default_3d_radius = 2
+default_3d_lod = "med"
+default_3d_quality = "balanced"
+default_3d_camera = "orbit"
+default_fly_speed = 1.0
 
 # [[markers]]
 # id = "spawn"
@@ -27,6 +38,8 @@ max_3d_chunk_radius = 4
 # y = 64.0
 # z = 0.0
 # kind = "spawn"
+# category = "general"
+# color = "#38bdf8"
 
 # [[privacy.hidden_zones]]
 # dimension = "minecraft:overworld"

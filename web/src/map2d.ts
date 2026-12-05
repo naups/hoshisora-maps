@@ -1,6 +1,6 @@
 import type { BrowserPlayer, LayerId, PublicMarker, RulerPoint, WorldBorderInfo } from './types';
 import type { LiveClient } from './live';
-import { normalizeDimSlug } from './types';
+import { normalizeDimSlug, sanitizeHexColor } from './types';
 
 export const TILE_PX = 512;
 const CACHE_LIMIT = 256;
@@ -96,6 +96,7 @@ export class Map2D {
   private reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   private markers: PublicMarker[] = [];
+  private hiddenCategories = new Set<string>();
   private border: WorldBorderInfo | null = null;
   private rulerPoints: RulerPoint[] = [];
   private picked: { dim: string; x: number; z: number } | null = null;
@@ -144,6 +145,11 @@ export class Map2D {
 
   setMarkers(markers: PublicMarker[]): void {
     this.markers = markers;
+    this.dirty = true;
+  }
+
+  setHiddenCategories(hidden: ReadonlySet<string>): void {
+    this.hiddenCategories = new Set(hidden);
     this.dirty = true;
   }
 
@@ -526,12 +532,13 @@ export class Map2D {
 
     for (const m of this.markers) {
       if (normalizeDimSlug(m.dimension) !== this.dim) continue;
+      if (this.hiddenCategories.has(m.category?.trim() || 'general')) continue;
       const p = this.worldToScreen(m.x, m.z);
       if (p.x < -80 || p.y < -40 || p.x > this.width + 80 || p.y > this.height + 40) continue;
 
       ctx.beginPath();
       ctx.arc(p.x, p.y, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#fbbf24';
+      ctx.fillStyle = sanitizeHexColor(m.color) ?? '#fbbf24';
       ctx.fill();
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 2;

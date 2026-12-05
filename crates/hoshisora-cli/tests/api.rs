@@ -4,8 +4,8 @@ use chunk_slicer::H3DB_MAGIC;
 use hoshisora_cli::live_ingest::LiveStateInner;
 use hoshisora_cli::server::{AppState, build_router};
 use hoshisora_protocol::{
-    AppConfig, CompanionFrame, DimensionId, FilteredChunkShell, LodSection, MapMetaResponse,
-    PublicMarker, SpawnPos, WorldBorderInfo,
+    AppConfig, CompanionFrame, DimensionId, FilteredChunkShell, HiddenZone, LodSection,
+    MapMetaResponse, PublicMarker, SpawnPos, SurfaceHeightResponse, WorldBorderInfo,
 };
 use image::{Rgba, RgbaImage};
 use polymer_assets::AssetRegistry;
@@ -81,6 +81,8 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
         y: 64.0,
         z: 0.0,
         kind: "spawn".into(),
+        category: "spawn".into(),
+        color: Some("#38BDF8".into()),
     });
 
     // Write world markers override/supplement file.
@@ -92,6 +94,8 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
         y: 70.0,
         z: -64.0,
         kind: "pin".into(),
+        category: "  ".into(),
+        color: Some("not-hex".into()),
     }];
     std::fs::write(
         cfg.minecraft.world_dir.join("hoshisora-maps-markers.json"),
@@ -169,6 +173,12 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
     assert_eq!(meta.assets_revision, assets.revision_hash());
     assert!(meta.enable_3d_lod);
     assert_eq!(meta.max_3d_lod_level, 3);
+    assert_eq!(meta.ui.title, "Hoshisora");
+    assert_eq!(meta.ui.default_3d_radius, 2);
+    assert_eq!(meta.ui.default_3d_lod, "med");
+    assert_eq!(meta.ui.default_3d_quality, "balanced");
+    assert_eq!(meta.ui.default_3d_camera, "orbit");
+    assert!((meta.ui.default_fly_speed - 1.0).abs() < f32::EPSILON);
     assert!(meta.dimensions.iter().any(|d| d.slug == "the_nether" && d.has_nether_roof));
 
     // 3. /api/v1/tiles/overworld/0/0/0/0.webp -> 200 + ETag -> 304
@@ -264,8 +274,12 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
     let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
     let markers: Vec<PublicMarker> = serde_json::from_slice(&body).unwrap();
     assert_eq!(markers.len(), 2);
-    assert!(markers.iter().any(|m| m.id == "spawn"));
-    assert!(markers.iter().any(|m| m.id == "town"));
+    let spawn = markers.iter().find(|m| m.id == "spawn").unwrap();
+    assert_eq!(spawn.category, "spawn");
+    assert_eq!(spawn.color.as_deref(), Some("#38bdf8"));
+    let town = markers.iter().find(|m| m.id == "town").unwrap();
+    assert_eq!(town.category, "general");
+    assert_eq!(town.color, None);
 
     // 5. /api/v1/avatar/..%2Fetc%2Fpasswd -> 400
     let res_bad_avatar = app
@@ -731,7 +745,7 @@ async fn lod3d_endpoint_and_favicon_mime() {
     assert!(!meta.enable_3d_lod);
 }
 
-fn build_minimal_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
+fn build_sections_chunk_nbt(cx: i32, cz: i32, sections: &[(i8, &str)]) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u16).to_be_bytes());
         out.extend_from_slice(s.as_bytes());
@@ -742,7 +756,7 @@ fn build_minimal_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
         out.extend_from_slice(&val.to_be_bytes());
     }
 
-    let mut out = Vec::with_capacity(160);
+    let mut out = Vec::with_capacity(160 + sections.len() * 64);
     out.push(10); // TAG_Compound (root)
     push_str(&mut out, "");
     push_int(&mut out, "DataVersion", 4903);
@@ -756,22 +770,24 @@ fn build_minimal_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
     out.push(9); // TAG_List
     push_str(&mut out, "sections");
     out.push(10); // TAG_Compound elements
-    out.extend_from_slice(&1i32.to_be_bytes());
-    out.push(1); // TAG_Byte
-    push_str(&mut out, "Y");
-    out.push(0);
-    out.push(10); // TAG_Compound
-    push_str(&mut out, "block_states");
-    out.push(9); // TAG_List
-    push_str(&mut out, "palette");
-    out.push(10); // TAG_Compound elements
-    out.extend_from_slice(&1i32.to_be_bytes());
-    out.push(8); // TAG_String
-    push_str(&mut out, "Name");
-    push_str(&mut out, "minecraft:stone");
-    out.push(0); // end palette entry
-    out.push(0); // end block_states
-    out.push(0); // end section
+    out.extend_from_slice(&(sections.len() as i32).to_be_bytes());
+    for &(sy, block_name) in sections {
+        out.push(1); // TAG_Byte
+        push_str(&mut out, "Y");
+        out.push(sy as u8);
+        out.push(10); // TAG_Compound
+        push_str(&mut out, "block_states");
+        out.push(9); // TAG_List
+        push_str(&mut out, "palette");
+        out.push(10); // TAG_Compound elements
+        out.extend_from_slice(&1i32.to_be_bytes());
+        out.push(8); // TAG_String
+        push_str(&mut out, "Name");
+        push_str(&mut out, block_name);
+        out.push(0); // end palette entry
+        out.push(0); // end block_states
+        out.push(0); // end section
+    }
     out.push(0); // end root
     out
 }
@@ -825,7 +841,7 @@ async fn chunk3d_tile_endpoint_returns_h3db_and_204_when_empty() {
     std::fs::create_dir_all(&region_dir).unwrap();
     std::fs::write(
         region_dir.join("r.0.0.mca"),
-        build_uncompressed_mca(&[(0, 0, build_minimal_chunk_nbt(0, 0))]),
+        build_uncompressed_mca(&[(0, 0, build_sections_chunk_nbt(0, 0, &[(0, "minecraft:stone")]))]),
     )
     .unwrap();
 
@@ -886,4 +902,158 @@ async fn chunk3d_tile_endpoint_returns_h3db_and_204_when_empty() {
         .await
         .unwrap();
     assert_eq!(res_bad_dim.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn surface_endpoint_handles_overworld_nether_roof_hidden_zones_and_rate_limit_headers() {
+    let tmp = TempDir::new("surface_rate_limit");
+    let mut cfg = setup_test_config(&tmp.0, "/");
+    cfg.privacy.hidden_zones.push(HiddenZone {
+        dimension: DimensionId::Overworld,
+        min_x: 10,
+        max_x: 12,
+        min_z: 10,
+        max_z: 12,
+    });
+
+    let ow_region_dir = cfg
+        .minecraft
+        .world_dir
+        .join("dimensions/minecraft/overworld/region");
+    std::fs::create_dir_all(&ow_region_dir).unwrap();
+    std::fs::write(
+        ow_region_dir.join("r.0.0.mca"),
+        build_uncompressed_mca(&[(0, 0, build_sections_chunk_nbt(0, 0, &[(0, "minecraft:stone")]))]),
+    )
+    .unwrap();
+
+    let nether_region_dir = cfg
+        .minecraft
+        .world_dir
+        .join("dimensions/minecraft/the_nether/region");
+    std::fs::create_dir_all(&nether_region_dir).unwrap();
+    std::fs::write(
+        nether_region_dir.join("r.0.0.mca"),
+        build_uncompressed_mca(&[(
+            0,
+            0,
+            build_sections_chunk_nbt(0, 0, &[(2, "minecraft:netherrack"), (7, "minecraft:bedrock")]),
+        )]),
+    )
+    .unwrap();
+
+    let assets = Arc::new(AssetRegistry::build(None, None, None).unwrap());
+    let live = LiveStateInner::new_shared();
+    let app = build_router(Arc::new(AppState::new(cfg, assets, live)));
+
+    // 1. Overworld surface -> Y = 16
+    let res_ow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/overworld/2/2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ow.status(), StatusCode::OK);
+    assert_eq!(res_ow.headers()[header::CACHE_CONTROL], "public, max-age=60");
+    let body = to_bytes(res_ow.into_body(), 64 * 1024).await.unwrap();
+    let surf_ow: SurfaceHeightResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(surf_ow, SurfaceHeightResponse { x: 2, y: 16, z: 2 });
+
+    // 2. HiddenZone -> 204; ungenerated -> 204; unknown dim -> 404
+    let res_hidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/overworld/11/11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_hidden.status(), StatusCode::NO_CONTENT);
+
+    let res_absent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/overworld/500/500")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_absent.status(), StatusCode::NO_CONTENT);
+
+    let res_bad_dim = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/unknown/0/0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad_dim.status(), StatusCode::NOT_FOUND);
+
+    // 3. Nether roof-cut (default) -> 48 vs ?roof=1 -> 128
+    let res_nether_cut = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/the_nether/2/2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_nether_cut.status(), StatusCode::OK);
+    let body = to_bytes(res_nether_cut.into_body(), 64 * 1024).await.unwrap();
+    let surf_cut: SurfaceHeightResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(surf_cut, SurfaceHeightResponse { x: 2, y: 48, z: 2 });
+
+    let res_nether_roof = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/surface/the_nether/2/2?roof=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_nether_roof.status(), StatusCode::OK);
+    let body = to_bytes(res_nether_roof.into_body(), 64 * 1024).await.unwrap();
+    let surf_roof: SurfaceHeightResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(surf_roof, SurfaceHeightResponse { x: 2, y: 128, z: 2 });
+
+    // 4. Exhaust chunk3d burst (40) -> 41st returns 429 with Retry-After: 1
+    for i in 0..40 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/chunk3d/overworld/0/0?r=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "request {i} unexpectedly limited");
+    }
+    let limited = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d/overworld/0/0?r=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()[header::RETRY_AFTER], "1");
 }

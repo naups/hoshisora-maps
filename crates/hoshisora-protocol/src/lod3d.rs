@@ -3,7 +3,7 @@ use crate::chunk3d::{pack_indices, unpack_indices};
 use serde::{Deserialize, Serialize};
 
 pub const HLOD_MAGIC: [u8; 4] = *b"HLOD";
-pub const HLOD_VERSION: u8 = 1;
+pub const HLOD_VERSION: u8 = 2;
 pub const LOD_SECTION_XZ: usize = 32;
 pub const LOD_SLICE_Y: usize = 16;
 pub const LOD_AIR_IDX: u16 = 0;
@@ -14,12 +14,14 @@ pub const LOD_FLAG_CUTOUT: u8 = 4;
 pub const LOD_FLAG_EMISSIVE: u8 = 8;
 
 const SLICE_VOXELS: usize = LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y;
+const HEIGHT_NIBBLE_BYTES: usize = SLICE_VOXELS / 2;
 // 12-bit packing caps total palette entries (2 reserved + materials) at 4096.
 const MAX_LOD_MATERIALS: usize = 4094;
 const HEADER_LEN: usize = 18;
 const MATERIAL_BYTES: usize = 8;
 const SLICE_HEADER_LEN: usize = 4;
 const SLICE_FLAG_LIGHT: u8 = 1;
+const SLICE_FLAG_HEIGHTS: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LodMaterial {
@@ -36,6 +38,9 @@ pub struct LodSlice {
     pub voxel_indices: Vec<u16>,
     /// `0` or `16_384` entries packed `(sky << 4) | block`.
     pub light: Vec<u8>,
+    /// `0` or `16_384` entries in `0..=15` recording highest occupied sub-layer `dy`.
+    #[serde(default)]
+    pub top_heights: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +103,18 @@ impl LodSection {
                     "lod slice light must be 0 or {SLICE_VOXELS}"
                 )));
             }
+            if !slice.top_heights.is_empty() && slice.top_heights.len() != SLICE_VOXELS {
+                return Err(ProtocolError::InvalidData(format!(
+                    "lod slice top_heights must be 0 or {SLICE_VOXELS}"
+                )));
+            }
+            for &h in &slice.top_heights {
+                if h > 15 {
+                    return Err(ProtocolError::InvalidData(format!(
+                        "lod top_height {h} exceeds 15"
+                    )));
+                }
+            }
             for &idx in &slice.voxel_indices {
                 if usize::from(idx) >= palette_total {
                     return Err(ProtocolError::InvalidData(format!(
@@ -112,11 +129,15 @@ impl LodSection {
             } else {
                 bits_for_lod_palette(palette_total)
             };
-            let flags = if slice.light.is_empty() {
+            let flags = (if slice.light.is_empty() {
                 0
             } else {
                 SLICE_FLAG_LIGHT
-            };
+            }) | (if slice.top_heights.is_empty() {
+                0
+            } else {
+                SLICE_FLAG_HEIGHTS
+            });
 
             out.extend_from_slice(&slice.slice_y.to_le_bytes());
             out.push(bits);
@@ -126,6 +147,11 @@ impl LodSection {
             }
             if !slice.light.is_empty() {
                 out.extend_from_slice(&slice.light);
+            }
+            if !slice.top_heights.is_empty() {
+                for pair in slice.top_heights.chunks_exact(2) {
+                    out.push((pair[0] & 0x0F) | ((pair[1] & 0x0F) << 4));
+                }
             }
         }
 
@@ -225,10 +251,26 @@ impl LodSection {
                 Vec::new()
             };
 
+            let top_heights = if flags & SLICE_FLAG_HEIGHTS != 0 {
+                if buf.len() - pos < HEIGHT_NIBBLE_BYTES {
+                    return Err(ProtocolError::UnexpectedEof);
+                }
+                let mut v = Vec::with_capacity(SLICE_VOXELS);
+                for &b in &buf[pos..pos + HEIGHT_NIBBLE_BYTES] {
+                    v.push(b & 0x0F);
+                    v.push(b >> 4);
+                }
+                pos += HEIGHT_NIBBLE_BYTES;
+                v
+            } else {
+                Vec::new()
+            };
+
             slices.push(LodSlice {
                 slice_y,
                 voxel_indices,
                 light,
+                top_heights,
             });
         }
 
@@ -290,6 +332,12 @@ mod tests {
                 Vec::new()
             };
 
+            let top_heights = if idx % 2 == 0 {
+                (0..SLICE_VOXELS).map(|v| (v % 16) as u8).collect()
+            } else {
+                Vec::new()
+            };
+
             let section = LodSection {
                 level: (idx % 4 + 1) as u8,
                 sx: -7,
@@ -300,11 +348,13 @@ mod tests {
                         slice_y: -2,
                         voxel_indices: Vec::new(),
                         light: Vec::new(),
+                        top_heights: Vec::new(),
                     },
                     LodSlice {
                         slice_y: 4,
                         voxel_indices,
                         light,
+                        top_heights,
                     },
                 ],
             };
@@ -338,6 +388,7 @@ mod tests {
                 slice_y: 0,
                 voxel_indices: vec![LOD_AIR_IDX; 10],
                 light: Vec::new(),
+                top_heights: Vec::new(),
             }],
         };
         assert!(matches!(
@@ -354,10 +405,49 @@ mod tests {
                 slice_y: 0,
                 voxel_indices: Vec::new(),
                 light: vec![0xFF; 128],
+                top_heights: Vec::new(),
             }],
         };
         assert!(matches!(
             bad_light_len.encode(),
+            Err(ProtocolError::InvalidData(_))
+        ));
+
+        let bad_heights_len = LodSection {
+            level: 1,
+            sx: 0,
+            sz: 0,
+            materials: vec![sample_material(0)],
+            slices: vec![LodSlice {
+                slice_y: 0,
+                voxel_indices: Vec::new(),
+                light: Vec::new(),
+                top_heights: vec![0; 128],
+            }],
+        };
+        assert!(matches!(
+            bad_heights_len.encode(),
+            Err(ProtocolError::InvalidData(_))
+        ));
+
+        let oob_height = LodSection {
+            level: 1,
+            sx: 0,
+            sz: 0,
+            materials: vec![sample_material(0)],
+            slices: vec![LodSlice {
+                slice_y: 0,
+                voxel_indices: Vec::new(),
+                light: Vec::new(),
+                top_heights: {
+                    let mut v = vec![0u8; SLICE_VOXELS];
+                    v[5] = 16;
+                    v
+                },
+            }],
+        };
+        assert!(matches!(
+            oob_height.encode(),
             Err(ProtocolError::InvalidData(_))
         ));
 
@@ -374,6 +464,7 @@ mod tests {
                     v
                 },
                 light: Vec::new(),
+                top_heights: Vec::new(),
             }],
         };
         assert!(matches!(
@@ -389,11 +480,15 @@ mod tests {
             Err(ProtocolError::InvalidMagic)
         ));
         assert!(matches!(
-            LodSection::decode(b"HLOD\x02\x00"),
-            Err(ProtocolError::UnsupportedVersion(2))
+            LodSection::decode(b"HLOD\x01\x00"),
+            Err(ProtocolError::UnsupportedVersion(1))
         ));
         assert!(matches!(
-            LodSection::decode(b"HLOD\x01\x01\x00"),
+            LodSection::decode(b"HLOD\x03\x00"),
+            Err(ProtocolError::UnsupportedVersion(3))
+        ));
+        assert!(matches!(
+            LodSection::decode(b"HLOD\x02\x01\x00"),
             Err(ProtocolError::UnexpectedEof)
         ));
 
@@ -407,7 +502,7 @@ mod tests {
             Err(ProtocolError::TooLarge(4095))
         ));
 
-        // Valid encoded section with light, then corrupt / truncate.
+        // Valid encoded section with light + top_heights, then corrupt / truncate.
         let valid = LodSection {
             level: 2,
             sx: 1,
@@ -417,13 +512,19 @@ mod tests {
                 slice_y: 0,
                 voxel_indices: vec![2; SLICE_VOXELS],
                 light: vec![0xF0; SLICE_VOXELS],
+                top_heights: vec![7; SLICE_VOXELS],
             }],
         };
         let enc = valid.encode().unwrap();
 
-        // Truncated inside light payload.
+        // Truncated inside top_heights payload.
         assert!(matches!(
             LodSection::decode(&enc[..enc.len() - 1]),
+            Err(ProtocolError::UnexpectedEof)
+        ));
+        // Truncated inside light payload.
+        assert!(matches!(
+            LodSection::decode(&enc[..enc.len() - HEIGHT_NIBBLE_BYTES - 1]),
             Err(ProtocolError::UnexpectedEof)
         ));
         // Truncated inside packed voxel payload.
