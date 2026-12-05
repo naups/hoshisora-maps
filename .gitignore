@@ -38,6 +38,10 @@ config.*.toml
 /PROMPT*.md
 /prompt*.md
 *.prompt.md
+/PLAN.md
+/PLAN2.md
+/skills-lock.json
+.agents/
 .gemini/
 .claude/
 .codex/
