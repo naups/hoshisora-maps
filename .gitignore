@@ -40,6 +40,7 @@ config.*.toml
 *.prompt.md
 /PLAN.md
 /PLAN2.md
+/AGENTS.md
 /skills-lock.json
 .agents/
 .gemini/
