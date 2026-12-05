@@ -12,20 +12,44 @@ node_modules/
 /companion-mod/.gradle/
 /companion-mod/build/
 
-# Runtime Data, Tile Containers & Mojang Asset Cache
+# Development / Runtime Data, Caches & Local Configs
 /data/
 *.tiles.db
 *.tiles.db-shm
 *.tiles.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
 /assets-cache/
 *.sock
+dist-ci/
+config.*.toml
+!config.example.toml
+*.local.toml
+*.log
+
+# Local Prompts & AI Workspace State
+/prompts/
+/prompt/
+/PROMPT*.md
+/prompt*.md
+*.prompt.md
+.gemini/
+.claude/
+.codex/
+.cursor/
+.opencode/
+
+# CodeGraph
+.codegraph/
 
 # Local Secrets & OS
 .env
 .env.*
 !.env.example
 .DS_Store
-dist-ci/
-config.local.toml
-config.staging.toml
 
