@@ -230,7 +230,8 @@ impl LodBuilder {
                  PRAGMA synchronous=NORMAL;
                  PRAGMA busy_timeout=5000;
                  DROP TABLE IF EXISTS lod_sections;
-                 CREATE TABLE IF NOT EXISTS lod_sections_v2 (
+                 DROP TABLE IF EXISTS lod_sections_v2;
+                 CREATE TABLE IF NOT EXISTS lod_sections_v3 (
                      level INTEGER NOT NULL,
                      sx INTEGER NOT NULL,
                      sz INTEGER NOT NULL,
@@ -239,7 +240,7 @@ impl LodBuilder {
                      last_access INTEGER NOT NULL,
                      PRIMARY KEY (level, sx, sz)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_lod_v2_last_access ON lod_sections_v2 (last_access);",
+                 CREATE INDEX IF NOT EXISTS idx_lod_v3_last_access ON lod_sections_v3 (last_access);",
             )?;
             guard.insert(dim_slug.to_string(), conn);
         }
@@ -258,7 +259,7 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         let row: Option<(i64, Vec<u8>)> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT mtime, payload FROM lod_sections_v2 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                "SELECT mtime, payload FROM lod_sections_v3 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
             )?;
             stmt.query_row(params![level, sx, sz], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?
@@ -271,7 +272,7 @@ impl LodBuilder {
         }
         let stamp = self.next_access_stamp();
         let mut upd = conn.prepare_cached(
-            "UPDATE lod_sections_v2 SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
+            "UPDATE lod_sections_v3 SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
         )?;
         upd.execute(params![stamp, level, sx, sz])?;
         Ok(Some(payload))
@@ -291,14 +292,14 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         {
             let mut ins = conn.prepare_cached(
-                "INSERT OR REPLACE INTO lod_sections_v2 (level, sx, sz, mtime, payload, last_access)
+                "INSERT OR REPLACE INTO lod_sections_v3 (level, sx, sz, mtime, payload, last_access)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             ins.execute(params![level, sx, sz, mtime, payload, stamp])?;
         }
         if self.max_disk_bytes > 0 {
             let total_bytes: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v2",
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v3",
                 [],
                 |r| r.get(0),
             )?;
@@ -307,7 +308,7 @@ impl LodBuilder {
                 let mut to_delete: Vec<(u8, i32, i32)> = Vec::new();
                 {
                     let mut stmt = conn.prepare_cached(
-                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v2 ORDER BY last_access ASC",
+                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v3 ORDER BY last_access ASC",
                     )?;
                     let mut rows = stmt.query([])?;
                     while excess > 0 {
@@ -326,7 +327,7 @@ impl LodBuilder {
                     let tx = conn.transaction()?;
                     {
                         let mut del = tx.prepare_cached(
-                            "DELETE FROM lod_sections_v2 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                            "DELETE FROM lod_sections_v3 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
                         )?;
                         for (lvl, rsx, rsz) in to_delete {
                             del.execute(params![lvl, rsx, rsz])?;
@@ -442,7 +443,7 @@ impl LodBuilder {
             grid[off..off + SLICE_VOXELS].copy_from_slice(&cells);
         }
 
-        apply_anti_xray(&mut grid, height);
+        apply_anti_xray(&mut grid, height, 1usize << level);
 
         Ok(quantize_and_pack(level, sx, sz, min_slice, slice_count, &grid))
     }
@@ -561,7 +562,94 @@ impl LodBuilder {
         let sections_per_slice = scale as i32;
         let voxels_per_sec_y = 16 / scale;
 
+        let col_min_y: Option<[i32; 256]> = (*dim == DimensionId::Overworld).then(|| {
+            let raw_surface = crate::compute_overworld_surface_y(chunk, &self.assets);
+            let depth = crate::OVERWORLD_SURFACE_DEPTH.max(scale as i32);
+            let mut mins = [i32::MIN; 256];
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let mut local_min = i32::MAX;
+                    for dz in -1i32..=1 {
+                        let nz = lz as i32 + dz;
+                        if !(0..16).contains(&nz) {
+                            continue;
+                        }
+                        for dx in -1i32..=1 {
+                            let nx = lx as i32 + dx;
+                            if !(0..16).contains(&nx) {
+                                continue;
+                            }
+                            let sy = raw_surface[((nz as usize) << 4) | (nx as usize)];
+                            if sy != i32::MIN {
+                                local_min = local_min.min(sy);
+                            }
+                        }
+                    }
+                    if local_min != i32::MAX {
+                        mins[(lz << 4) | lx] = local_min.saturating_sub(depth);
+                    }
+                }
+            }
+            mins
+        });
+        let chunk_min_cut =
+            col_min_y.and_then(|mins| mins.into_iter().filter(|&v| v != i32::MIN).min());
+
         for sec in &chunk.sections {
+            let sec_bot_y = i32::from(sec.y) * 16;
+            let sec_top_y = sec_bot_y + 15;
+            if let Some(m) = chunk_min_cut
+                && sec_top_y < m
+            {
+                if sec_top_y < m - 32 {
+                    continue;
+                }
+                let slice_y = i32::from(sec.y).div_euclid(sections_per_slice) as i16;
+                let sec_in_slice = i32::from(sec.y).rem_euclid(sections_per_slice) as usize;
+                let slice_vy_base = sec_in_slice * voxels_per_sec_y;
+                let slice_buf = slices_map
+                    .entry(slice_y)
+                    .or_insert_with(|| vec![GridCell::default(); SLICE_VOXELS]);
+                let full_top_dy = (scale.min(16) - 1) as u8;
+                let solid_cell = GridCell {
+                    top_rgb: [128; 3],
+                    side_rgb: [128; 3],
+                    alpha: 255,
+                    flags: LOD_FLAG_OPAQUE,
+                    tier: TIER_OPAQUE,
+                    hidden: true,
+                    light: 0,
+                    top_dy: full_top_dy,
+                };
+                for vz_local in 0..voxels_per_chunk {
+                    let vz = base_vz + vz_local;
+                    let lz_base = vz_local * scale;
+                    for vx_local in 0..voxels_per_chunk {
+                        let vx = base_vx + vx_local;
+                        let lx_base = vx_local * scale;
+                        let mut any_visible = false;
+                        'col_vis: for dz in (0..scale).step_by(step_xz) {
+                            let lz = lz_base + dz;
+                            for dx in (0..scale).step_by(step_xz) {
+                                let lx = lx_base + dx;
+                                if !hidden_cols[(lz << 4) | lx] {
+                                    any_visible = true;
+                                    break 'col_vis;
+                                }
+                            }
+                        }
+                        if !any_visible {
+                            continue;
+                        }
+                        for vy_local in 0..voxels_per_sec_y {
+                            let slice_vy = slice_vy_base + vy_local;
+                            slice_buf[slice_vy * 1024 + vz * 32 + vx] = solid_cell;
+                        }
+                    }
+                }
+                continue;
+            }
+
             let resolved_blocks: Vec<BlockColorInfo> = sec
                 .block_palette
                 .iter()
@@ -618,18 +706,27 @@ impl LodBuilder {
                         let mut acc = ClusterAccum::default();
                         for dy in 0..scale {
                             let ly = ly_base + dy;
+                            let wy = sec_bot_y + ly as i32;
                             for dz in (0..scale).step_by(step_xz) {
                                 let lz = lz_base + dz;
                                 for dx in (0..scale).step_by(step_xz) {
                                     let lx = lx_base + dx;
-                                    if hidden_cols[(lz << 4) | lx] {
+                                    let col = (lz << 4) | lx;
+                                    if hidden_cols[col] {
                                         continue;
                                     }
-                                    let idx = (ly << 8) | (lz << 4) | lx;
+                                    let idx = (ly << 8) | col;
                                     let sky = sec
                                         .sky_light
                                         .as_deref()
                                         .map_or(default_sky, |arr| nibble_at(arr, idx));
+                                    if col_min_y
+                                        .is_some_and(|mins| mins[col] != i32::MIN && wy < mins[col])
+                                        && sky == 0
+                                    {
+                                        acc.push_hidden_opaque(0, 0, dy.min(15) as u8);
+                                        continue;
+                                    }
                                     let mut blk = sec
                                         .block_light
                                         .as_deref()
@@ -784,7 +881,10 @@ fn cascade_child_quadrant(
     }
 }
 
-fn apply_anti_xray(grid: &mut [GridCell], height: usize) {
+fn apply_anti_xray(grid: &mut [GridCell], height: usize, scale: usize) {
+    let full_top_dy = (scale.min(16) - 1) as u8;
+    let is_full_opaque = |c: &GridCell| c.tier == TIER_OPAQUE && c.top_dy >= full_top_dy;
+
     let mut hidden_mask = vec![false; grid.len()];
     for y in 0..height {
         let y_off = y * 1024;
@@ -792,7 +892,7 @@ fn apply_anti_xray(grid: &mut [GridCell], height: usize) {
             let z_off = y_off + z * 32;
             for x in 0..LOD_SECTION_XZ {
                 let idx = z_off + x;
-                if grid[idx].tier != TIER_OPAQUE {
+                if grid[idx].hidden || !is_full_opaque(&grid[idx]) {
                     continue;
                 }
                 let enclosed = x > 0
@@ -801,11 +901,11 @@ fn apply_anti_xray(grid: &mut [GridCell], height: usize) {
                     && z + 1 < LOD_SECTION_XZ
                     && y > 0
                     && y + 1 < height
-                    && grid[idx - 1].tier == TIER_OPAQUE
-                    && grid[idx + 1].tier == TIER_OPAQUE
-                    && grid[idx - 32].tier == TIER_OPAQUE
-                    && grid[idx + 32].tier == TIER_OPAQUE
-                    && grid[idx - 1024].tier == TIER_OPAQUE
+                    && is_full_opaque(&grid[idx - 1])
+                    && is_full_opaque(&grid[idx + 1])
+                    && is_full_opaque(&grid[idx - 32])
+                    && is_full_opaque(&grid[idx + 32])
+                    && is_full_opaque(&grid[idx - 1024])
                     && grid[idx + 1024].tier == TIER_OPAQUE;
                 if enclosed {
                     hidden_mask[idx] = true;
@@ -817,9 +917,9 @@ fn apply_anti_xray(grid: &mut [GridCell], height: usize) {
     for (cell, is_hidden) in grid.iter_mut().zip(hidden_mask) {
         if is_hidden {
             cell.hidden = true;
+        }
+        if cell.hidden {
             cell.light = 0;
-        } else {
-            cell.hidden = false;
         }
     }
 }
@@ -899,7 +999,7 @@ fn quantize_and_pack(
                 top_heights.push(0);
             } else if cell.hidden {
                 voxel_indices.push(LOD_HIDDEN_IDX);
-                top_heights.push(0);
+                top_heights.push(cell.top_dy.min(15));
             } else {
                 let mat = quantize_cell_material(cell, chosen_bits);
                 let key = mat_key(&mat);
@@ -1649,7 +1749,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections_v2 WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v3 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1665,7 +1765,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections_v2 WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v3 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1704,7 +1804,7 @@ mod tests {
         let count: i64 = {
             let guard = lru_builder.conns.lock().unwrap();
             guard["testdim"]
-                .query_row("SELECT COUNT(*) FROM lod_sections_v2", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM lod_sections_v3", [], |r| r.get(0))
                 .unwrap()
         };
         assert_eq!(count, 1);
@@ -1848,5 +1948,133 @@ mod tests {
         let encoded = section.encode().unwrap();
         let decoded = LodSection::decode(&encoded).unwrap();
         assert_eq!(decoded.materials.len(), section.materials.len());
+    }
+
+    #[test]
+    fn anti_xray_preserves_partial_height_slopes_and_overworld_lod_strips_deep_caves() {
+        // 1. Partial-height opaque slope voxel (top_dy = 0 < full_top_dy = 1 at level=1) must NEVER be hidden!
+        let mut grid = vec![GridCell::default(); 3 * SLICE_VOXELS];
+        let full_cell = GridCell {
+            top_rgb: [100, 150, 80],
+            side_rgb: [90, 90, 90],
+            alpha: 255,
+            flags: LOD_FLAG_OPAQUE,
+            tier: TIER_OPAQUE,
+            hidden: false,
+            light: 0xF0,
+            top_dy: 1,
+        };
+        let half_cell = GridCell { top_dy: 0, ..full_cell };
+        for y in 0..3usize {
+            for z in 0..4usize {
+                for x in 0..4usize {
+                    grid[y * 1024 + z * 32 + x] = full_cell;
+                }
+            }
+        }
+        // Center of 3x3x3 at (1, 1, 1) has top_dy = 0 -> partial height slope!
+        grid[1024 + 32 + 1] = half_cell;
+        // Full opaque surrounded at (2, 1, 2) -> gets hidden while keeping top_dy = 1!
+        apply_anti_xray(&mut grid, 3 * LOD_SLICE_Y, 2);
+        assert!(!grid[1024 + 32 + 1].hidden);
+        assert!(grid[1024 + 64 + 2].hidden);
+
+        let sec = quantize_and_pack(1, 0, 0, 0, 3, &grid);
+        let idx_half = 1024 + 32 + 1;
+        let idx_hid = 1024 + 64 + 2;
+        assert!(sec.slices[0].voxel_indices[idx_half] >= 2);
+        assert_eq!(sec.slices[0].top_heights[idx_half], 0);
+        assert_eq!(sec.slices[0].voxel_indices[idx_hid], LOD_HIDDEN_IDX);
+        assert_eq!(sec.slices[0].top_heights[idx_hid], 1);
+
+        // 2. Overworld LOD strips deep dark cave (y=10 under y=70 surface) while preserving Nether cave.
+        let tmp = TempDir::new("lod_ow_depth");
+        let world_dir = tmp.0.join("world");
+        let data_dir = tmp.0.join("data");
+        let ow_dir = world_dir.join("dimensions/minecraft/overworld/region");
+        let nether_dir = world_dir.join("dimensions/minecraft/the_nether/region");
+
+        let palette = vec![
+            TestBlockEntry { name: "minecraft:air" },
+            TestBlockEntry { name: "minecraft:stone" },
+        ];
+        let mut s0 = vec![1u16; 4096]; // y=0..15
+        for ly in 10..=11usize {
+            for lz in 4..=5usize {
+                for lx in 4..=5usize {
+                    s0[(ly << 8) | (lz << 4) | lx] = 0; // 2x2x2 cave at y=10..11 -> LOD (2, 5, 2)
+                }
+            }
+        }
+        let mut s4 = vec![0u16; 4096]; // y=64..79
+        for ly in 0..=6usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    s4[(ly << 8) | (lz << 4) | lx] = 1; // surface y=70
+                }
+            }
+        }
+        let sky0 = vec![0i8; 2048];
+        let mut sky4 = vec![0i8; 2048];
+        for ly in 7..16usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let idx = (ly << 8) | (lz << 4) | lx;
+                    sky4[idx >> 1] = -1; // 0xFF
+                }
+            }
+        }
+        let blk = vec![0i8; 2048];
+
+        let make_nbt = |s0_arr: &[u16], s4_arr: &[u16]| {
+            fastnbt::to_bytes(&TestChunk {
+                data_version: 4903,
+                x_pos: 0,
+                y_pos: -4,
+                z_pos: 0,
+                status: "minecraft:full",
+                sections: vec![
+                    TestSection {
+                        y: 0,
+                        block_states: TestBlockStates {
+                            palette: palette.clone(),
+                            data: Some(LongArray::new(pack_non_spanning(s0_arr, 4))),
+                        },
+                        biomes: TestBiomes {
+                            palette: vec!["minecraft:plains"],
+                            data: None,
+                        },
+                        sky_light: ByteArray::new(sky0.clone()),
+                        block_light: ByteArray::new(blk.clone()),
+                    },
+                    TestSection {
+                        y: 4,
+                        block_states: TestBlockStates {
+                            palette: palette.clone(),
+                            data: Some(LongArray::new(pack_non_spanning(s4_arr, 4))),
+                        },
+                        biomes: TestBiomes {
+                            palette: vec!["minecraft:plains"],
+                            data: None,
+                        },
+                        sky_light: ByteArray::new(sky4.clone()),
+                        block_light: ByteArray::new(blk.clone()),
+                    },
+                ],
+            })
+            .unwrap()
+        };
+
+        write_test_chunk(&ow_dir, &[(0, 0, make_nbt(&s0, &s4))]);
+        write_test_chunk(&nether_dir, &[(0, 0, make_nbt(&s0, &s4))]);
+
+        let builder = LodBuilder::new(&world_dir, &data_dir, build_test_assets(), Vec::new(), 3, 16);
+        let ow_lod = decode_lod(&builder.get_section(&DimensionId::Overworld, 1, 0, 0).unwrap().unwrap());
+        // Deep section y=0 (slice_y=0, top_y=15 < 70 - 16 - 32 = 22) is completely skipped in Overworld LOD!
+        assert!(!ow_lod.slices.iter().any(|sl| sl.slice_y == 0));
+
+        // Nether keeps deep cavern slice_y=0 with cave air at (2, 5, 2)
+        let nether_lod = decode_lod(&builder.get_section(&DimensionId::TheNether, 1, 0, 0).unwrap().unwrap());
+        assert_eq!(voxel_at(&nether_lod, 0, 2, 5, 2).0, LOD_AIR_IDX);
     }
 }

@@ -57,7 +57,6 @@ type WorkerReq =
       maxCx: number;
       minCz: number;
       maxCz: number;
-      clipSig: string;
     }
   | {
       type: 'lod_fetch';
@@ -67,7 +66,6 @@ type WorkerReq =
       level: number;
       sx: number;
       sz: number;
-      quadMask: number;
       clipBounds?: ClipRect;
       clipSig?: string;
       prefetchOnly?: boolean;
@@ -80,7 +78,6 @@ type WorkerReq =
       level: number;
       sx: number;
       sz: number;
-      quadMask: number;
       clipBounds?: ClipRect;
       clipSig?: string;
     };
@@ -201,7 +198,6 @@ function postTileMesh(
       epoch: msg.epoch,
       tx: msg.tx,
       tz: msg.tz,
-      clipSig: msg.clipSig,
       ...buffers,
     },
     [buffers.vertices.buffer, buffers.indices.buffer, buffers.bounds.buffer],
@@ -215,7 +211,6 @@ function postLodMesh(
     level: number;
     sx: number;
     sz: number;
-    quadMask: number;
     clipSig?: string;
   },
   empty: boolean,
@@ -229,7 +224,6 @@ function postLodMesh(
       level: msg.level,
       sx: msg.sx,
       sz: msg.sz,
-      quadMask: msg.quadMask,
       clipSig: msg.clipSig ?? '',
       empty,
       ...buffers,
@@ -239,7 +233,7 @@ function postLodMesh(
 }
 
 function postLodError(
-  msg: { key: string; epoch: number; dim?: string; level: number; sx: number; sz: number; quadMask: number },
+  msg: { key: string; epoch: number; dim?: string; level: number; sx: number; sz: number },
   err: unknown,
 ): void {
   if (msg.dim) {
@@ -257,7 +251,6 @@ function postLodError(
     level: msg.level,
     sx: msg.sx,
     sz: msg.sz,
-    quadMask: msg.quadMask,
     message: err instanceof Error ? err.message : String(err),
   });
 }
@@ -268,7 +261,6 @@ function meshLodBuffers(
   sx: number,
   sz: number,
   clipBounds: ClipRect | undefined,
-  quadMask: number,
 ) {
   return extractMeshBuffers(
     inst.mesh_cached_lod(
@@ -279,7 +271,7 @@ function meshLodBuffers(
       clipBounds?.[1] ?? 0,
       clipBounds?.[2] ?? 0,
       clipBounds?.[3] ?? 0,
-      quadMask,
+      0,
     ),
   );
 }
@@ -412,7 +404,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
         postLodMesh(msg, true, emptyBuffers());
         return;
       }
-      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds, msg.quadMask));
+      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds));
     } catch (err) {
       if (isAbortError(err)) return;
       postLodError(msg, err);
@@ -422,7 +414,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
 
   if (msg.type === 'lod_remesh') {
     try {
-      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds, msg.quadMask));
+      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds));
     } catch (err) {
       postLodError(msg, err);
     }

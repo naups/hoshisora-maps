@@ -271,8 +271,6 @@ export interface TileCoord {
   maxCx: number;
   minCz: number;
   maxCz: number;
-  full: boolean;
-  clipSig: string;
 }
 
 export interface LodSectionCoord {
@@ -299,12 +297,30 @@ export interface QuadtreePlan {
   l1Prefetch: LodSectionCoord[];
   chunkBounds: SectionBounds;
   l0ClipWorld: [number, number, number, number];
+  anchor: [number, number];
+  isEvenSpan: boolean;
   bounds: {
     l0: SectionBounds;
     l1: SectionBounds | null;
     l2: SectionBounds | null;
     l3: SectionBounds | null;
   };
+}
+
+export function l0TileSpan(r0: number): number {
+  return r0 <= 3 ? 3 : r0 <= 5 ? 4 : 5;
+}
+
+export function updateGridAnchor(
+  posBlocks: number,
+  prevAnchor: number | null,
+  isEven: boolean,
+  hysteresis = 12,
+): number {
+  const compute = () => (isEven ? Math.round(posBlocks / 64) : Math.floor(posBlocks / 64));
+  if (prevAnchor === null) return compute();
+  const center = (prevAnchor + (isEven ? 0 : 0.5)) * 64;
+  return Math.abs(posBlocks - center) <= 32 + hysteresis ? prevAnchor : compute();
 }
 
 function lodHorizonChunks(level: 1 | 2 | 3, r0: number): number {
@@ -355,6 +371,7 @@ export function planQuadtreeView(
   l0Radius: number,
   lodPreset: LodPreset,
   maxLodLevel: number,
+  anchorOverride?: readonly [number, number],
 ): QuadtreePlan {
   const baseCx = Math.trunc(cx);
   const baseCz = Math.trunc(cz);
@@ -365,31 +382,39 @@ export function planQuadtreeView(
   const camX = (baseCx + 0.5) * 16;
   const camZ = (baseCz + 0.5) * 16;
 
-  const chunkBounds: SectionBounds = {
-    minX: baseCx - r0,
-    maxX: baseCx + r0,
-    minZ: baseCz - r0,
-    maxZ: baseCz + r0,
-  };
-  const l0ClipWorld: [number, number, number, number] = [
-    chunkBounds.minX * 16,
-    (chunkBounds.maxX + 1) * 16,
-    chunkBounds.minZ * 16,
-    (chunkBounds.maxZ + 1) * 16,
-  ];
-  const l0ClipSig = l0ClipWorld.join(',');
+  const span = l0TileSpan(r0);
+  const isEvenSpan = (span & 1) === 0;
+  const half = span >> 1;
+  const ax = anchorOverride
+    ? Math.trunc(anchorOverride[0])
+    : isEvenSpan
+      ? Math.round((baseCx + 0.5) / 4)
+      : Math.floor(baseCx / 4);
+  const az = anchorOverride
+    ? Math.trunc(anchorOverride[1])
+    : isEvenSpan
+      ? Math.round((baseCz + 0.5) / 4)
+      : Math.floor(baseCz / 4);
 
   const l0Bounds: SectionBounds = {
-    minX: Math.floor(chunkBounds.minX / 4),
-    maxX: Math.floor(chunkBounds.maxX / 4),
-    minZ: Math.floor(chunkBounds.minZ / 4),
-    maxZ: Math.floor(chunkBounds.maxZ / 4),
+    minX: ax - half,
+    maxX: isEvenSpan ? ax + half - 1 : ax + half,
+    minZ: az - half,
+    maxZ: isEvenSpan ? az + half - 1 : az + half,
   };
-  const isFullL0 = (tx: number, tz: number) =>
-    tx * 4 >= chunkBounds.minX &&
-    tx * 4 + 3 <= chunkBounds.maxX &&
-    tz * 4 >= chunkBounds.minZ &&
-    tz * 4 + 3 <= chunkBounds.maxZ;
+  const chunkBounds: SectionBounds = {
+    minX: l0Bounds.minX * 4,
+    maxX: l0Bounds.maxX * 4 + 3,
+    minZ: l0Bounds.minZ * 4,
+    maxZ: l0Bounds.maxZ * 4 + 3,
+  };
+  const l0ClipWorld: [number, number, number, number] = [
+    l0Bounds.minX * 64,
+    (l0Bounds.maxX + 1) * 64,
+    l0Bounds.minZ * 64,
+    (l0Bounds.maxZ + 1) * 64,
+  ];
+  const l0ClipSig = l0ClipWorld.join(',');
 
   const l0 = collectSortedGrid(
     l0Bounds,
@@ -397,23 +422,15 @@ export function planQuadtreeView(
     64,
     camX,
     camZ,
-    (tx, tz) => {
-      const minCx = Math.max(tx * 4, chunkBounds.minX);
-      const maxCx = Math.min(tx * 4 + 3, chunkBounds.maxX);
-      const minCz = Math.max(tz * 4, chunkBounds.minZ);
-      const maxCz = Math.min(tz * 4 + 3, chunkBounds.maxZ);
-      return {
-        key: `l0:${tx}:${tz}`,
-        tx,
-        tz,
-        minCx,
-        maxCx,
-        minCz,
-        maxCz,
-        full: minCx === tx * 4 && maxCx === tx * 4 + 3 && minCz === tz * 4 && maxCz === tz * 4 + 3,
-        clipSig: `${minCx}:${maxCx}:${minCz}:${maxCz}`,
-      };
-    },
+    (tx, tz) => ({
+      key: `l0:${tx}:${tz}`,
+      tx,
+      tz,
+      minCx: tx * 4,
+      maxCx: tx * 4 + 3,
+      minCz: tz * 4,
+      maxCz: tz * 4 + 3,
+    }),
   );
 
   let l1Bounds: SectionBounds | null = null;
@@ -424,27 +441,30 @@ export function planQuadtreeView(
   let l3: LodSectionCoord[] = [];
   let l1Prefetch: LodSectionCoord[] = [];
 
+  const touchesBounds = (b: SectionBounds, sx: number, sz: number): boolean =>
+    !inSectionBounds(b, sx, sz) &&
+    sx >= b.minX - 1 &&
+    sx <= b.maxX + 1 &&
+    sz >= b.minZ - 1 &&
+    sz <= b.maxZ + 1 &&
+    (sx >= b.minX && sx <= b.maxX || sz >= b.minZ && sz <= b.maxZ);
+
   if (targetLevel >= 1) {
     const r1 = lodHorizonChunks(1, r0);
     l1Bounds = {
-      minX: Math.floor((baseCx - r1) / 4) & ~1,
-      maxX: Math.floor((baseCx + r1) / 4) | 1,
-      minZ: Math.floor((baseCz - r1) / 4) & ~1,
-      maxZ: Math.floor((baseCz + r1) / 4) | 1,
+      minX: Math.min(Math.floor((baseCx - r1) / 4), l0Bounds.minX - 1) & ~1,
+      maxX: Math.max(Math.floor((baseCx + r1) / 4), l0Bounds.maxX + 1) | 1,
+      minZ: Math.min(Math.floor((baseCz - r1) / 4), l0Bounds.minZ - 1) & ~1,
+      maxZ: Math.max(Math.floor((baseCz + r1) / 4), l0Bounds.maxZ + 1) | 1,
     };
-    const [clipMinX, clipMaxX, clipMinZ, clipMaxZ] = l0ClipWorld;
     l1 = collectSortedGrid(
       l1Bounds,
-      (sx, sz) => isFullL0(sx, sz),
+      (sx, sz) => inSectionBounds(l0Bounds, sx, sz),
       64,
       camX,
       camZ,
       (sx, sz) => {
-        const wMinX = sx * 64 - 2;
-        const wMaxX = sx * 64 + 66;
-        const wMinZ = sz * 64 - 2;
-        const wMaxZ = sz * 64 + 66;
-        const touchesL0 = wMaxX > clipMinX && wMinX < clipMaxX && wMaxZ > clipMinZ && wMinZ < clipMaxZ;
+        const touchesL0 = touchesBounds(l0Bounds, sx, sz);
         return {
           key: `lod:1:${sx}:${sz}`,
           level: 1 as const,
@@ -456,18 +476,13 @@ export function planQuadtreeView(
       },
     );
 
-    const b1 = l1Bounds;
     l1Prefetch = collectSortedGrid(
       l0Bounds,
-      (tx, tz) => {
-        if (!isFullL0(tx, tz) || !inSectionBounds(b1, tx, tz)) return true;
-        const touchesNonFull =
-          (inSectionBounds(b1, tx - 1, tz) && !isFullL0(tx - 1, tz)) ||
-          (inSectionBounds(b1, tx + 1, tz) && !isFullL0(tx + 1, tz)) ||
-          (inSectionBounds(b1, tx, tz - 1) && !isFullL0(tx, tz - 1)) ||
-          (inSectionBounds(b1, tx, tz + 1) && !isFullL0(tx, tz + 1));
-        return !touchesNonFull;
-      },
+      (tx, tz) =>
+        tx !== l0Bounds.minX &&
+        tx !== l0Bounds.maxX &&
+        tz !== l0Bounds.minZ &&
+        tz !== l0Bounds.maxZ,
       64,
       camX,
       camZ,
@@ -482,59 +497,83 @@ export function planQuadtreeView(
 
   if (targetLevel >= 2 && l1Bounds) {
     const r2 = lodHorizonChunks(2, r0);
-    l2Bounds = {
-      minX: Math.floor((baseCx - r2) / 8) & ~1,
-      maxX: Math.floor((baseCx + r2) / 8) | 1,
-      minZ: Math.floor((baseCz - r2) / 8) & ~1,
-      maxZ: Math.floor((baseCz + r2) / 8) | 1,
-    };
     const l1InL2: SectionBounds = {
       minX: l1Bounds.minX >> 1,
       maxX: l1Bounds.maxX >> 1,
       minZ: l1Bounds.minZ >> 1,
       maxZ: l1Bounds.maxZ >> 1,
     };
+    l2Bounds = {
+      minX: Math.min(Math.floor((baseCx - r2) / 8), l1InL2.minX - 1) & ~1,
+      maxX: Math.max(Math.floor((baseCx + r2) / 8), l1InL2.maxX + 1) | 1,
+      minZ: Math.min(Math.floor((baseCz - r2) / 8), l1InL2.minZ - 1) & ~1,
+      maxZ: Math.max(Math.floor((baseCz + r2) / 8), l1InL2.maxZ + 1) | 1,
+    };
+    const l1ClipWorld: [number, number, number, number] = [
+      l1Bounds.minX * 64,
+      (l1Bounds.maxX + 1) * 64,
+      l1Bounds.minZ * 64,
+      (l1Bounds.maxZ + 1) * 64,
+    ];
+    const l1ClipSig = l1ClipWorld.join(',');
     l2 = collectSortedGrid(
       l2Bounds,
       (sx, sz) => inSectionBounds(l1InL2, sx, sz),
       128,
       camX,
       camZ,
-      (sx, sz) => ({
-        key: `lod:2:${sx}:${sz}`,
-        level: 2 as const,
-        sx,
-        sz,
-      }),
+      (sx, sz) => {
+        const touchesL1 = touchesBounds(l1InL2, sx, sz);
+        return {
+          key: `lod:2:${sx}:${sz}`,
+          level: 2 as const,
+          sx,
+          sz,
+          clipBounds: touchesL1 ? l1ClipWorld : undefined,
+          clipSig: touchesL1 ? l1ClipSig : '',
+        };
+      },
     );
   }
 
   if (targetLevel >= 3 && l2Bounds) {
     const r3 = lodHorizonChunks(3, r0);
-    l3Bounds = {
-      minX: Math.floor((baseCx - r3) / 16),
-      maxX: Math.floor((baseCx + r3) / 16),
-      minZ: Math.floor((baseCz - r3) / 16),
-      maxZ: Math.floor((baseCz + r3) / 16),
-    };
     const l2InL3: SectionBounds = {
       minX: l2Bounds.minX >> 1,
       maxX: l2Bounds.maxX >> 1,
       minZ: l2Bounds.minZ >> 1,
       maxZ: l2Bounds.maxZ >> 1,
     };
+    l3Bounds = {
+      minX: Math.min(Math.floor((baseCx - r3) / 16), l2InL3.minX - 1),
+      maxX: Math.max(Math.floor((baseCx + r3) / 16), l2InL3.maxX + 1),
+      minZ: Math.min(Math.floor((baseCz - r3) / 16), l2InL3.minZ - 1),
+      maxZ: Math.max(Math.floor((baseCz + r3) / 16), l2InL3.maxZ + 1),
+    };
+    const l2ClipWorld: [number, number, number, number] = [
+      l2Bounds.minX * 128,
+      (l2Bounds.maxX + 1) * 128,
+      l2Bounds.minZ * 128,
+      (l2Bounds.maxZ + 1) * 128,
+    ];
+    const l2ClipSig = l2ClipWorld.join(',');
     l3 = collectSortedGrid(
       l3Bounds,
       (sx, sz) => inSectionBounds(l2InL3, sx, sz),
       256,
       camX,
       camZ,
-      (sx, sz) => ({
-        key: `lod:3:${sx}:${sz}`,
-        level: 3 as const,
-        sx,
-        sz,
-      }),
+      (sx, sz) => {
+        const touchesL2 = touchesBounds(l2InL3, sx, sz);
+        return {
+          key: `lod:3:${sx}:${sz}`,
+          level: 3 as const,
+          sx,
+          sz,
+          clipBounds: touchesL2 ? l2ClipWorld : undefined,
+          clipSig: touchesL2 ? l2ClipSig : '',
+        };
+      },
     );
   }
 
@@ -546,6 +585,8 @@ export function planQuadtreeView(
     l1Prefetch,
     chunkBounds,
     l0ClipWorld,
+    anchor: [ax, az],
+    isEvenSpan,
     bounds: { l0: l0Bounds, l1: l1Bounds, l2: l2Bounds, l3: l3Bounds },
   };
 }
@@ -1213,24 +1254,31 @@ export async function mountBridge3D(opts: {
   let areaTimer: number | null = null;
   let lastPlanKey = '';
   let activeBounds: QuadtreePlan['bounds'] | null = null;
-  let activeL1ClipWorld: [number, number, number, number] = [0, 0, 0, 0];
-  let activeL1ClipSig = '';
+  let anchorX: number | null = null;
+  let anchorZ: number | null = null;
   const desiredL0 = new Set<string>();
-  const desiredL0Map = new Map<string, TileCoord>();
-  const readyL0 = new Map<string, string>();
-  const desiredL1 = new Set<string>();
-  const desiredL1Map = new Map<string, LodSectionCoord>();
-  const desiredL2 = new Set<string>();
-  const desiredL3 = new Set<string>();
+  const readyL0 = new Set<string>();
+  const desiredLod = new Map<string, LodSectionCoord>();
   const readyLodData = new Set<string>();
-  const uploadedLodState = new Map<string, { mask: number; clipSig: string }>();
+  const uploadedLod = new Map<string, string>();
   const emptyLod = new Set<string>();
-  const l0InFlight = new Map<string, string>();
+  const l0InFlight = new Set<string>();
   let l0Queue: TileCoord[] = [];
   const lodFetchInFlight = new Set<string>();
   const lodPrefetchInFlight = new Set<string>();
   const lodRemeshInFlight = new Map<string, string>();
   let lodQueue: Array<LodSectionCoord & { secKey: string; prefetchOnly?: boolean }> = [];
+  interface StagedMesh {
+    key: string;
+    vertices: Float32Array;
+    indices: Uint32Array;
+    opaqueIndexCount: number;
+    cutoutIndexCount: number;
+    bounds: Float32Array;
+    clipSig: string;
+  }
+  const stagedL0 = new Map<string, StagedMesh>();
+  const stagedLod = new Map<string, StagedMesh>();
   const meshBounds = new Map<string, Float32Array>();
   const keys = new Set<string>();
   const padActions = new Set<string>();
@@ -1244,52 +1292,6 @@ export async function mountBridge3D(opts: {
     epoch++;
     worker.postMessage({ type: 'abort_epoch', epoch: prev });
   };
-
-  const isDesiredLod = (level: 1 | 2 | 3, secKey: string): boolean =>
-    level === 1 ? desiredL1.has(secKey) : level === 2 ? desiredL2.has(secKey) : desiredL3.has(secKey);
-
-  const isL1ChildCovered = (cx1: number, cz1: number): boolean => {
-    const tKey = `${cx1},${cz1}`;
-    const d0 = desiredL0Map.get(tKey);
-    if (d0?.full && readyL0.has(tKey)) return true;
-    const sKey = `1:${cx1}:${cz1}`;
-    const lodReady = uploadedLodState.has(sKey) || emptyLod.has(sKey);
-    if (d0 && !d0.full) return readyL0.has(tKey) && lodReady;
-    return desiredL1.has(sKey) && lodReady;
-  };
-
-  const computeL2QuadMask = (sx2: number, sz2: number): number => {
-    let mask = 0;
-    for (let dz = 0; dz < 2; dz++) {
-      for (let dx = 0; dx < 2; dx++) {
-        if (isL1ChildCovered(sx2 * 2 + dx, sz2 * 2 + dz)) {
-          mask |= 1 << ((dz << 1) | dx);
-        }
-      }
-    }
-    return mask;
-  };
-
-  const isL2ChildCovered = (cx2: number, cz2: number): boolean => {
-    const sKey = `2:${cx2}:${cz2}`;
-    if (desiredL2.has(sKey) && (uploadedLodState.has(sKey) || emptyLod.has(sKey))) return true;
-    return inSectionBounds(activeBounds?.l1, cx2 * 2, cz2 * 2) && computeL2QuadMask(cx2, cz2) === 15;
-  };
-
-  const computeL3QuadMask = (sx3: number, sz3: number): number => {
-    let mask = 0;
-    for (let dz = 0; dz < 2; dz++) {
-      for (let dx = 0; dx < 2; dx++) {
-        if (isL2ChildCovered(sx3 * 2 + dx, sz3 * 2 + dz)) {
-          mask |= 1 << ((dz << 1) | dx);
-        }
-      }
-    }
-    return mask;
-  };
-
-  const computeDesiredQuadMask = (level: 1 | 2 | 3, sx: number, sz: number): number =>
-    level === 1 ? 0 : level === 2 ? computeL2QuadMask(sx, sz) : computeL3QuadMask(sx, sz);
 
   const removeBackendMesh = (key: string) => {
     meshBounds.delete(key);
@@ -1318,19 +1320,199 @@ export async function mountBridge3D(opts: {
     backend?.uploadMesh(key, vertices, indices, opaqueCount, cutoutCount, copyBounds);
   };
 
+  const isL0OrL1Ready = (tx: number, tz: number): boolean => {
+    const tKey = `${tx},${tz}`;
+    if (readyL0.has(tKey) || stagedL0.has(tKey)) return true;
+    const s1 = `1:${tx}:${tz}`;
+    return uploadedLod.has(s1) || stagedLod.has(s1) || emptyLod.has(s1);
+  };
+
+  const isL2Ready = (sx2: number, sz2: number): boolean => {
+    const s2 = `2:${sx2}:${sz2}`;
+    if (uploadedLod.has(s2) || stagedLod.has(s2) || emptyLod.has(s2)) return true;
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        if (!isL0OrL1Ready(sx2 * 2 + dx, sz2 * 2 + dz)) return false;
+      }
+    }
+    return true;
+  };
+
+  const isParentChildrenReady = (pLevel: 2 | 3, psx: number, psz: number): boolean => {
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const cxChild = psx * 2 + dx;
+        const czChild = psz * 2 + dz;
+        const ok = pLevel === 2 ? isL0OrL1Ready(cxChild, czChild) : isL2Ready(cxChild, czChild);
+        if (!ok) return false;
+      }
+    }
+    return true;
+  };
+
+  const hasUploadedAncestor = (
+    level: 0 | 1 | 2,
+    x: number,
+    z: number,
+  ): { level: 2 | 3; sx: number; sz: number } | null => {
+    if (level <= 1) {
+      const x2 = x >> 1;
+      const z2 = z >> 1;
+      if (uploadedLod.has(`2:${x2}:${z2}`)) return { level: 2, sx: x2, sz: z2 };
+      const x3 = x >> 2;
+      const z3 = z >> 2;
+      if (uploadedLod.has(`3:${x3}:${z3}`)) return { level: 3, sx: x3, sz: z3 };
+    } else {
+      const x3 = x >> 1;
+      const z3 = z >> 1;
+      if (uploadedLod.has(`3:${x3}:${z3}`)) return { level: 3, sx: x3, sz: z3 };
+    }
+    return null;
+  };
+
+  const isCoveredByUploadedLod = (level: 0 | 1 | 2, x: number, z: number): boolean => {
+    if (level === 0) {
+      const k1 = `1:${x}:${z}`;
+      if (uploadedLod.has(k1) || emptyLod.has(k1)) return true;
+    }
+    if (level <= 1) {
+      const k2 = `2:${x >> 1}:${z >> 1}`;
+      if (uploadedLod.has(k2) || emptyLod.has(k2)) return true;
+      const k3 = `3:${x >> 2}:${z >> 2}`;
+      if (uploadedLod.has(k3) || emptyLod.has(k3)) return true;
+      return false;
+    }
+    const k3 = `3:${x >> 1}:${z >> 1}`;
+    return uploadedLod.has(k3) || emptyLod.has(k3);
+  };
+
+  const flushStagedL1OrL0 = (cx1: number, cz1: number) => {
+    const tKey = `${cx1},${cz1}`;
+    const k1 = `1:${cx1}:${cz1}`;
+    const m0 = stagedL0.get(tKey);
+    const m1 = stagedLod.get(k1);
+    if (desiredL0.has(tKey) && m0) {
+      stagedL0.delete(tKey);
+      stagedLod.delete(k1);
+      uploadOrRemoveMesh(m0.key, m0.vertices, m0.indices, m0.opaqueIndexCount, m0.cutoutIndexCount, m0.bounds);
+      readyL0.add(tKey);
+      if (uploadedLod.has(k1)) {
+        removeBackendMesh(`lod:${k1}`);
+        uploadedLod.delete(k1);
+      }
+      return;
+    }
+    if (desiredLod.has(k1) && m1) {
+      stagedLod.delete(k1);
+      uploadOrRemoveMesh(m1.key, m1.vertices, m1.indices, m1.opaqueIndexCount, m1.cutoutIndexCount, m1.bounds);
+      uploadedLod.set(k1, m1.clipSig);
+      if (readyL0.has(tKey)) {
+        removeBackendMesh(`l0:${cx1}:${cz1}`);
+        readyL0.delete(tKey);
+      }
+      return;
+    }
+    if (m0) {
+      stagedL0.delete(tKey);
+      uploadOrRemoveMesh(m0.key, m0.vertices, m0.indices, m0.opaqueIndexCount, m0.cutoutIndexCount, m0.bounds);
+      readyL0.add(tKey);
+    } else if (m1) {
+      stagedLod.delete(k1);
+      uploadOrRemoveMesh(m1.key, m1.vertices, m1.indices, m1.opaqueIndexCount, m1.cutoutIndexCount, m1.bounds);
+      uploadedLod.set(k1, m1.clipSig);
+    }
+  };
+
+  const tryCommitParentSplit = (pLevel: 2 | 3, psx: number, psz: number) => {
+    const pKey = `${pLevel}:${psx}:${psz}`;
+    if (!uploadedLod.has(pKey) || !isParentChildrenReady(pLevel, psx, psz)) return;
+    removeBackendMesh(`lod:${pKey}`);
+    uploadedLod.delete(pKey);
+
+    if (pLevel === 2) {
+      for (let dz = 0; dz < 2; dz++) {
+        for (let dx = 0; dx < 2; dx++) {
+          flushStagedL1OrL0(psx * 2 + dx, psz * 2 + dz);
+        }
+      }
+    } else {
+      for (let dz2 = 0; dz2 < 2; dz2++) {
+        for (let dx2 = 0; dx2 < 2; dx2++) {
+          const cx2 = psx * 2 + dx2;
+          const cz2 = psz * 2 + dz2;
+          const k2 = `2:${cx2}:${cz2}`;
+          const m2 = stagedLod.get(k2);
+          if (desiredLod.has(k2) && m2) {
+            stagedLod.delete(k2);
+            uploadOrRemoveMesh(m2.key, m2.vertices, m2.indices, m2.opaqueIndexCount, m2.cutoutIndexCount, m2.bounds);
+            uploadedLod.set(k2, m2.clipSig);
+          } else {
+            stagedLod.delete(k2);
+            for (let dz1 = 0; dz1 < 2; dz1++) {
+              for (let dx1 = 0; dx1 < 2; dx1++) {
+                flushStagedL1OrL0(cx2 * 2 + dx1, cz2 * 2 + dz1);
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const evictNonDesiredDescendants = (pLevel: 2 | 3, psx: number, psz: number) => {
+    if (pLevel === 2) {
+      for (let dz = 0; dz < 2; dz++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const cx1 = psx * 2 + dx;
+          const cz1 = psz * 2 + dz;
+          const tKey = `${cx1},${cz1}`;
+          const k1 = `1:${cx1}:${cz1}`;
+          if (!desiredL0.has(tKey)) {
+            if (readyL0.has(tKey)) {
+              removeBackendMesh(`l0:${cx1}:${cz1}`);
+              readyL0.delete(tKey);
+            }
+            stagedL0.delete(tKey);
+          }
+          if (!desiredLod.has(k1)) {
+            if (uploadedLod.has(k1)) {
+              removeBackendMesh(`lod:${k1}`);
+              uploadedLod.delete(k1);
+            }
+            stagedLod.delete(k1);
+          }
+        }
+      }
+      return;
+    }
+    for (let dz = 0; dz < 2; dz++) {
+      for (let dx = 0; dx < 2; dx++) {
+        const cx2 = psx * 2 + dx;
+        const cz2 = psz * 2 + dz;
+        const k2 = `2:${cx2}:${cz2}`;
+        if (!desiredLod.has(k2)) {
+          if (uploadedLod.has(k2)) {
+            removeBackendMesh(`lod:${k2}`);
+            uploadedLod.delete(k2);
+          }
+          stagedLod.delete(k2);
+          evictNonDesiredDescendants(2, cx2, cz2);
+        }
+      }
+    }
+  };
+
   const requestLodRemesh = (
     level: 1 | 2 | 3,
     sx: number,
     sz: number,
-    quadMask: number,
     clipBounds?: [number, number, number, number],
     clipSig = '',
   ) => {
     const secKey = `${level}:${sx}:${sz}`;
     if (!readyLodData.has(secKey) || emptyLod.has(secKey)) return;
-    const inflightSig = `${quadMask}:${clipSig}`;
-    if (lodRemeshInFlight.get(secKey) === inflightSig) return;
-    lodRemeshInFlight.set(secKey, inflightSig);
+    if (lodRemeshInFlight.get(secKey) === clipSig) return;
+    lodRemeshInFlight.set(secKey, clipSig);
     worker.postMessage({
       type: 'lod_remesh',
       key: `lod:${secKey}`,
@@ -1339,51 +1521,9 @@ export async function mountBridge3D(opts: {
       level,
       sx,
       sz,
-      quadMask,
       clipBounds,
       clipSig,
     });
-  };
-
-  const reconcileSection = (level: 2 | 3, sx: number, sz: number) => {
-    const secKey = `${level}:${sx}:${sz}`;
-    const curState = uploadedLodState.get(secKey);
-    if (!curState) return;
-    const nextMask = computeDesiredQuadMask(level, sx, sz);
-    if (nextMask >= 15) {
-      removeBackendMesh(`lod:${secKey}`);
-      uploadedLodState.delete(secKey);
-      markDirty();
-    } else if (nextMask !== curState.mask && readyLodData.has(secKey)) {
-      requestLodRemesh(level, sx, sz, nextMask);
-    }
-  };
-
-  const evictChildIfUnmasked = (
-    parentLevel: 2 | 3,
-    psx: number,
-    psz: number,
-    uploadedMask: number,
-  ) => {
-    const childLevel = (parentLevel - 1) as 1 | 2;
-    for (let dz = 0; dz < 2; dz++) {
-      for (let dx = 0; dx < 2; dx++) {
-        const bit = (dz << 1) | dx;
-        if ((uploadedMask & (1 << bit)) !== 0) continue;
-        const cxChild = psx * 2 + dx;
-        const czChild = psz * 2 + dz;
-        const cKey = `${childLevel}:${cxChild}:${czChild}`;
-        if (!isDesiredLod(childLevel, cKey) && uploadedLodState.has(cKey)) {
-          removeBackendMesh(`lod:${cKey}`);
-          uploadedLodState.delete(cKey);
-        }
-      }
-    }
-  };
-
-  const reconcileAncestorsFromL1 = (sx1: number, sz1: number) => {
-    reconcileSection(2, sx1 >> 1, sz1 >> 1);
-    reconcileSection(3, sx1 >> 2, sz1 >> 2);
   };
 
   const resetStreamState = (clearLodCacheData: boolean) => {
@@ -1393,14 +1533,14 @@ export async function mountBridge3D(opts: {
     }
     lastPlanKey = '';
     activeBounds = null;
+    anchorX = null;
+    anchorZ = null;
     desiredL0.clear();
-    desiredL0Map.clear();
     readyL0.clear();
-    desiredL1.clear();
-    desiredL1Map.clear();
-    desiredL2.clear();
-    desiredL3.clear();
-    uploadedLodState.clear();
+    desiredLod.clear();
+    uploadedLod.clear();
+    stagedL0.clear();
+    stagedLod.clear();
     l0InFlight.clear();
     l0Queue = [];
     lodFetchInFlight.clear();
@@ -1418,10 +1558,10 @@ export async function mountBridge3D(opts: {
     while (l0InFlight.size < MAX_IN_FLIGHT_L0 && l0Queue.length > 0) {
       const next = l0Queue.shift()!;
       const tKey = `${next.tx},${next.tz}`;
-      if (!desiredL0.has(tKey) || readyL0.get(tKey) === next.clipSig || l0InFlight.get(tKey) === next.clipSig) {
+      if (!desiredL0.has(tKey) || readyL0.has(tKey) || l0InFlight.has(tKey)) {
         continue;
       }
-      l0InFlight.set(tKey, next.clipSig);
+      l0InFlight.add(tKey);
       worker.postMessage({
         type: 'tile',
         key: next.key,
@@ -1433,7 +1573,6 @@ export async function mountBridge3D(opts: {
         maxCx: next.maxCx,
         minCz: next.minCz,
         maxCz: next.maxCz,
-        clipSig: next.clipSig,
       });
     }
   };
@@ -1453,19 +1592,16 @@ export async function mountBridge3D(opts: {
           level: next.level,
           sx: next.sx,
           sz: next.sz,
-          quadMask: 0,
           prefetchOnly: true,
         });
         continue;
       }
 
-      const quadMask = computeDesiredQuadMask(next.level, next.sx, next.sz);
-      if (quadMask >= 15) continue;
       const wantClipSig = next.clipSig ?? '';
       if (readyLodData.has(next.secKey)) {
-        const cur = uploadedLodState.get(next.secKey);
-        if (!cur || cur.mask !== quadMask || cur.clipSig !== wantClipSig) {
-          requestLodRemesh(next.level, next.sx, next.sz, quadMask, next.clipBounds, wantClipSig);
+        const curSig = uploadedLod.get(next.secKey);
+        if (curSig !== wantClipSig) {
+          requestLodRemesh(next.level, next.sx, next.sz, next.clipBounds, wantClipSig);
         }
         continue;
       }
@@ -1478,7 +1614,6 @@ export async function mountBridge3D(opts: {
         level: next.level,
         sx: next.sx,
         sz: next.sz,
-        quadMask,
         clipBounds: next.clipBounds,
         clipSig: wantClipSig,
       });
@@ -1488,100 +1623,96 @@ export async function mountBridge3D(opts: {
   const syncView = () => {
     const cx = Math.floor(targetX / 16);
     const cz = Math.floor(targetZ / 16);
-    const planKey = `${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}`;
+    const span = l0TileSpan(reqRadius);
+    const isEven = (span & 1) === 0;
+    const nextAx = updateGridAnchor(targetX, anchorX, isEven);
+    const nextAz = updateGridAnchor(targetZ, anchorZ, isEven);
+    const planKey = `${dim}:${nextAx}:${nextAz}:${span}:${lodPreset}:${maxLodLevel}`;
     if (planKey === lastPlanKey) return;
     lastPlanKey = planKey;
+    anchorX = nextAx;
+    anchorZ = nextAz;
 
-    const plan = planQuadtreeView(cx, cz, reqRadius, lodPreset, maxLodLevel);
+    const plan = planQuadtreeView(cx, cz, reqRadius, lodPreset, maxLodLevel, [nextAx, nextAz]);
     activeBounds = plan.bounds;
-    activeL1ClipWorld = plan.l0ClipWorld;
-    activeL1ClipSig = plan.l0ClipWorld.join(',');
 
     desiredL0.clear();
-    desiredL0Map.clear();
-    for (const t of plan.l0) {
-      const k = `${t.tx},${t.tz}`;
-      desiredL0.add(k);
-      desiredL0Map.set(k, t);
+    for (const t of plan.l0) desiredL0.add(`${t.tx},${t.tz}`);
+    desiredLod.clear();
+    for (const s of [...plan.l1, ...plan.l2, ...plan.l3]) {
+      desiredLod.set(`${s.level}:${s.sx}:${s.sz}`, s);
     }
-    desiredL1.clear();
-    desiredL1Map.clear();
-    for (const s of plan.l1) {
-      const k = `${s.level}:${s.sx}:${s.sz}`;
-      desiredL1.add(k);
-      desiredL1Map.set(k, s);
+
+    for (const k of [...stagedL0.keys()]) {
+      if (!desiredL0.has(k)) stagedL0.delete(k);
     }
-    desiredL2.clear();
-    for (const s of plan.l2) desiredL2.add(`${s.level}:${s.sx}:${s.sz}`);
-    desiredL3.clear();
-    for (const s of plan.l3) desiredL3.add(`${s.level}:${s.sx}:${s.sz}`);
+    for (const k of [...stagedLod.keys()]) {
+      if (!desiredLod.has(k)) stagedLod.delete(k);
+    }
 
     let removedAny = false;
-    for (const tKey of [...readyL0.keys()]) {
+    const outerBounds = activeBounds.l3 ?? activeBounds.l2 ?? activeBounds.l1;
+    const outerShift = activeBounds.l3 ? 2 : activeBounds.l2 ? 1 : 0;
+
+    for (const tKey of [...readyL0]) {
       if (desiredL0.has(tKey)) continue;
       const [txStr, tzStr] = tKey.split(',');
       const tx = Number(txStr);
       const tz = Number(tzStr);
-      const l1Key = `1:${tx}:${tz}`;
-      if (
+      const outOfOuter =
         lodPreset === 'off' ||
-        !inSectionBounds(activeBounds.l1, tx, tz) ||
-        uploadedLodState.has(l1Key) ||
-        emptyLod.has(l1Key)
-      ) {
+        !outerBounds ||
+        !inSectionBounds(outerBounds, tx >> outerShift, tz >> outerShift);
+      if (outOfOuter || isCoveredByUploadedLod(0, tx, tz)) {
         removeBackendMesh(`l0:${tx}:${tz}`);
         readyL0.delete(tKey);
         removedAny = true;
       }
     }
 
-    for (const [secKey, curState] of [...uploadedLodState.entries()]) {
+    for (const [secKey, curSig] of [...uploadedLod.entries()]) {
       const [lStr, sxStr, szStr] = secKey.split(':');
       const level = Number(lStr) as 1 | 2 | 3;
       const sx = Number(sxStr);
       const sz = Number(szStr);
-      const b = level === 1 ? activeBounds.l1 : level === 2 ? activeBounds.l2 : activeBounds.l3;
+      const desired = desiredLod.get(secKey);
 
-      if (!inSectionBounds(b, sx, sz)) {
-        let keepForParent = false;
-        if (level < 3) {
-          const pLevel = (level + 1) as 2 | 3;
-          const pBounds = pLevel === 2 ? activeBounds.l2 : activeBounds.l3;
-          const px = sx >> 1;
-          const pz = sz >> 1;
-          const pKey = `${pLevel}:${px}:${pz}`;
-          if (inSectionBounds(pBounds, px, pz)) {
-            const pExpected = computeDesiredQuadMask(pLevel, px, pz);
-            keepForParent = !emptyLod.has(pKey) && uploadedLodState.get(pKey)?.mask !== pExpected;
-          }
+      if (desired) {
+        const wantSig = desired.clipSig ?? '';
+        if (curSig !== wantSig && readyLodData.has(secKey)) {
+          requestLodRemesh(level, sx, sz, desired.clipBounds, wantSig);
         }
-        if (!keepForParent) {
-          removeBackendMesh(`lod:${secKey}`);
-          uploadedLodState.delete(secKey);
-          removedAny = true;
-        }
-      } else if (level === 1) {
+        continue;
+      }
+
+      if (lodPreset === 'off') {
+        removeBackendMesh(`lod:${secKey}`);
+        uploadedLod.delete(secKey);
+        removedAny = true;
+        continue;
+      }
+
+      if (level === 1) {
         const tKey = `${sx},${sz}`;
-        const d0 = desiredL0Map.get(tKey);
-        if (d0?.full && readyL0.get(tKey) === d0.clipSig) {
+        const outOfOuter = !outerBounds || !inSectionBounds(outerBounds, sx >> outerShift, sz >> outerShift);
+        if (outOfOuter || readyL0.has(tKey) || isCoveredByUploadedLod(1, sx, sz)) {
           removeBackendMesh(`lod:${secKey}`);
-          uploadedLodState.delete(secKey);
+          uploadedLod.delete(secKey);
           removedAny = true;
-        } else {
-          const d1 = desiredL1Map.get(secKey);
-          const wantClipSig = d1?.clipSig ?? '';
-          if (curState.clipSig !== wantClipSig && readyLodData.has(secKey)) {
-            requestLodRemesh(1, sx, sz, 0, d1?.clipBounds, wantClipSig);
-          }
+        }
+      } else if (level === 2) {
+        const outOfOuter = !outerBounds || !inSectionBounds(outerBounds, sx >> (outerShift > 1 ? 1 : 0), sz >> (outerShift > 1 ? 1 : 0));
+        if (outOfOuter || isCoveredByUploadedLod(2, sx, sz) || isParentChildrenReady(2, sx, sz)) {
+          removeBackendMesh(`lod:${secKey}`);
+          uploadedLod.delete(secKey);
+          removedAny = true;
         }
       } else {
-        const nextMask = computeDesiredQuadMask(level, sx, sz);
-        if (nextMask >= 15) {
+        const outOfL3 = !activeBounds.l3 || !inSectionBounds(activeBounds.l3, sx, sz);
+        if (outOfL3 || isParentChildrenReady(3, sx, sz)) {
           removeBackendMesh(`lod:${secKey}`);
-          uploadedLodState.delete(secKey);
+          uploadedLod.delete(secKey);
           removedAny = true;
-        } else if (nextMask !== curState.mask && readyLodData.has(secKey)) {
-          requestLodRemesh(level, sx, sz, nextMask);
         }
       }
     }
@@ -1589,7 +1720,7 @@ export async function mountBridge3D(opts: {
 
     l0Queue = plan.l0.filter((t) => {
       const k = `${t.tx},${t.tz}`;
-      return readyL0.get(k) !== t.clipSig && l0InFlight.get(k) !== t.clipSig;
+      return !readyL0.has(k) && !l0InFlight.has(k);
     });
     pumpL0Queue();
 
@@ -1597,13 +1728,11 @@ export async function mountBridge3D(opts: {
     for (const req of [...plan.l1, ...plan.l2, ...plan.l3]) {
       const secKey = `${req.level}:${req.sx}:${req.sz}`;
       if (emptyLod.has(secKey)) continue;
-      const quadMask = computeDesiredQuadMask(req.level, req.sx, req.sz);
-      if (quadMask >= 15) continue;
       const wantClipSig = req.clipSig ?? '';
       if (readyLodData.has(secKey)) {
-        const cur = uploadedLodState.get(secKey);
-        if (!cur || cur.mask !== quadMask || cur.clipSig !== wantClipSig) {
-          requestLodRemesh(req.level, req.sx, req.sz, quadMask, req.clipBounds, wantClipSig);
+        const curSig = uploadedLod.get(secKey);
+        if (curSig !== wantClipSig && !stagedLod.has(secKey)) {
+          requestLodRemesh(req.level, req.sx, req.sz, req.clipBounds, wantClipSig);
         }
       } else if (!lodFetchInFlight.has(secKey)) {
         nextLodQueue.push({ ...req, secKey });
@@ -1611,7 +1740,12 @@ export async function mountBridge3D(opts: {
     }
     for (const pre of plan.l1Prefetch) {
       const secKey = `${pre.level}:${pre.sx}:${pre.sz}`;
-      if (readyLodData.has(secKey) || emptyLod.has(secKey) || lodFetchInFlight.has(secKey) || lodPrefetchInFlight.has(secKey)) {
+      if (
+        readyLodData.has(secKey) ||
+        emptyLod.has(secKey) ||
+        lodFetchInFlight.has(secKey) ||
+        lodPrefetchInFlight.has(secKey)
+      ) {
         continue;
       }
       nextLodQueue.push({ ...pre, secKey, prefetchOnly: true });
@@ -1629,9 +1763,11 @@ export async function mountBridge3D(opts: {
       syncView();
       return;
     }
-    const cx = Math.floor(targetX / 16);
-    const cz = Math.floor(targetZ / 16);
-    if (`${dim}:${cx}:${cz}:${reqRadius}:${lodPreset}:${maxLodLevel}` === lastPlanKey) return;
+    const span = l0TileSpan(reqRadius);
+    const isEven = (span & 1) === 0;
+    const nextAx = updateGridAnchor(targetX, anchorX, isEven);
+    const nextAz = updateGridAnchor(targetZ, anchorZ, isEven);
+    if (`${dim}:${nextAx}:${nextAz}:${span}:${lodPreset}:${maxLodLevel}` === lastPlanKey) return;
     if (areaTimer !== null) return;
     const reqEpoch = epoch;
     areaTimer = window.setTimeout(() => {
@@ -1898,31 +2034,23 @@ export async function mountBridge3D(opts: {
     if (ev.data.type === 'tile_mesh') {
       const tx = ev.data.tx as number;
       const tz = ev.data.tz as number;
-      const clipSig = (ev.data.clipSig as string) ?? '';
       const tKey = `${tx},${tz}`;
-      if (l0InFlight.get(tKey) === clipSig) l0InFlight.delete(tKey);
+      l0InFlight.delete(tKey);
 
-      const d0 = desiredL0Map.get(tKey);
-      if (d0 && d0.clipSig === clipSig) {
-        uploadOrRemoveMesh(
-          ev.data.key,
-          ev.data.vertices,
-          ev.data.indices,
-          ev.data.opaqueIndexCount,
-          ev.data.cutoutIndexCount,
-          ev.data.bounds,
-        );
-        readyL0.set(tKey, clipSig);
-        const l1Key = `1:${tx}:${tz}`;
-        if (d0.full && uploadedLodState.has(l1Key)) {
-          removeBackendMesh(`lod:${l1Key}`);
-          uploadedLodState.delete(l1Key);
-        }
-        reconcileAncestorsFromL1(tx, tz);
-        markDirty();
-      } else if (!d0 && lodPreset !== 'off' && inSectionBounds(activeBounds?.l1, tx, tz)) {
-        const l1Key = `1:${tx}:${tz}`;
-        if (!uploadedLodState.has(l1Key) && !emptyLod.has(l1Key)) {
+      if (desiredL0.has(tKey)) {
+        const anc = hasUploadedAncestor(0, tx, tz);
+        if (anc) {
+          stagedL0.set(tKey, {
+            key: ev.data.key,
+            vertices: ev.data.vertices,
+            indices: ev.data.indices,
+            opaqueIndexCount: ev.data.opaqueIndexCount,
+            cutoutIndexCount: ev.data.cutoutIndexCount,
+            bounds: ev.data.bounds,
+            clipSig: '',
+          });
+          tryCommitParentSplit(anc.level, anc.sx, anc.sz);
+        } else {
           uploadOrRemoveMesh(
             ev.data.key,
             ev.data.vertices,
@@ -1931,25 +2059,15 @@ export async function mountBridge3D(opts: {
             ev.data.cutoutIndexCount,
             ev.data.bounds,
           );
-          readyL0.set(tKey, clipSig);
-          if (readyLodData.has(l1Key)) {
-            const d1 = desiredL1Map.get(l1Key);
-            requestLodRemesh(1, tx, tz, 0, d1?.clipBounds, d1?.clipSig ?? '');
-          } else if (!lodFetchInFlight.has(l1Key) && !lodQueue.some((q) => q.secKey === l1Key && !q.prefetchOnly)) {
-            const d1 = desiredL1Map.get(l1Key);
-            lodQueue.unshift({
-              key: `lod:${l1Key}`,
-              level: 1,
-              sx: tx,
-              sz: tz,
-              secKey: l1Key,
-              clipBounds: d1?.clipBounds,
-              clipSig: d1?.clipSig ?? '',
-            });
-            pumpLodQueue();
+          readyL0.add(tKey);
+          const l1Key = `1:${tx}:${tz}`;
+          if (uploadedLod.has(l1Key)) {
+            removeBackendMesh(`lod:${l1Key}`);
+            uploadedLod.delete(l1Key);
           }
-          markDirty();
+          stagedLod.delete(l1Key);
         }
+        markDirty();
       }
       pumpL0Queue();
     } else if (ev.data.type === 'tile_error') {
@@ -1968,16 +2086,14 @@ export async function mountBridge3D(opts: {
         readyLodData.add(secKey);
         for (const [nx, nz] of [[sx - 1, sz], [sx + 1, sz], [sx, sz - 1], [sx, sz + 1]] as const) {
           const nKey = `${level}:${nx}:${nz}`;
-          const nState = uploadedLodState.get(nKey);
-          if (nState && nState.mask < 15 && readyLodData.has(nKey)) {
-            const nD1 = level === 1 ? desiredL1Map.get(nKey) : undefined;
-            requestLodRemesh(level, nx, nz, nState.mask, nD1?.clipBounds, nD1?.clipSig ?? '');
+          if (uploadedLod.has(nKey) && readyLodData.has(nKey)) {
+            const nDesired = desiredLod.get(nKey);
+            requestLodRemesh(level, nx, nz, nDesired?.clipBounds, nDesired?.clipSig ?? '');
           }
         }
-        if (isDesiredLod(level, secKey) && !uploadedLodState.has(secKey)) {
-          const d1 = level === 1 ? desiredL1Map.get(secKey) : undefined;
-          const qm = computeDesiredQuadMask(level, sx, sz);
-          if (qm < 15) requestLodRemesh(level, sx, sz, qm, d1?.clipBounds, d1?.clipSig ?? '');
+        const desired = desiredLod.get(secKey);
+        if (desired && !uploadedLod.has(secKey) && !stagedLod.has(secKey)) {
+          requestLodRemesh(level, sx, sz, desired.clipBounds, desired.clipSig ?? '');
         }
       }
       pumpLodQueue();
@@ -1985,82 +2101,91 @@ export async function mountBridge3D(opts: {
       const level = ev.data.level as 1 | 2 | 3;
       const sx = ev.data.sx as number;
       const sz = ev.data.sz as number;
-      const quadMask = ev.data.quadMask as number;
       const clipSig = (ev.data.clipSig as string) ?? '';
       const secKey = `${level}:${sx}:${sz}`;
       lodFetchInFlight.delete(secKey);
       lodPrefetchInFlight.delete(secKey);
-      if (lodRemeshInFlight.get(secKey) === `${quadMask}:${clipSig}`) {
+      if (lodRemeshInFlight.get(secKey) === clipSig) {
         lodRemeshInFlight.delete(secKey);
       }
 
       if (ev.data.empty) {
         emptyLod.add(secKey);
         removeBackendMesh(ev.data.key);
-        uploadedLodState.delete(secKey);
+        uploadedLod.delete(secKey);
+        stagedLod.delete(secKey);
         if (level === 1) {
           const tKey = `${sx},${sz}`;
           if (!desiredL0.has(tKey) && readyL0.has(tKey)) {
             removeBackendMesh(`l0:${sx}:${sz}`);
             readyL0.delete(tKey);
           }
-          reconcileAncestorsFromL1(sx, sz);
+          const anc = hasUploadedAncestor(1, sx, sz);
+          if (anc) tryCommitParentSplit(anc.level, anc.sx, anc.sz);
         } else {
-          if (level === 2) reconcileSection(3, sx >> 1, sz >> 1);
-          evictChildIfUnmasked(level, sx, sz, 0);
+          evictNonDesiredDescendants(level, sx, sz);
+          if (level === 2) {
+            const anc = hasUploadedAncestor(2, sx, sz);
+            if (anc) tryCommitParentSplit(anc.level, anc.sx, anc.sz);
+          }
         }
         markDirty();
       } else {
         const isNewFromHttp = !readyLodData.has(secKey);
         readyLodData.add(secKey);
-        const targetMask = computeDesiredQuadMask(level, sx, sz);
-        const d0 = level === 1 ? desiredL0Map.get(`${sx},${sz}`) : undefined;
-        const isL0Covered = !!(d0?.full && readyL0.get(`${sx},${sz}`) === d0.clipSig);
-        const d1 = level === 1 ? desiredL1Map.get(secKey) : undefined;
-        const wantClipSig = d1?.clipSig ?? (level === 1 ? activeL1ClipSig : '');
-        const stillNeeded =
-          !isL0Covered && targetMask < 15 && (isDesiredLod(level, secKey) || uploadedLodState.has(secKey));
+        const desired = desiredLod.get(secKey);
+        const keepUploaded = uploadedLod.has(secKey);
 
-        if (!stillNeeded) {
+        if (!desired && !keepUploaded) {
           removeBackendMesh(ev.data.key);
-          uploadedLodState.delete(secKey);
+          uploadedLod.delete(secKey);
+          stagedLod.delete(secKey);
         } else {
-          uploadOrRemoveMesh(
-            ev.data.key,
-            ev.data.vertices,
-            ev.data.indices,
-            ev.data.opaqueIndexCount,
-            ev.data.cutoutIndexCount,
-            ev.data.bounds,
-          );
-          uploadedLodState.set(secKey, { mask: quadMask, clipSig });
-          if (targetMask !== quadMask || (level === 1 && clipSig !== wantClipSig)) {
-            requestLodRemesh(level, sx, sz, targetMask, d1?.clipBounds ?? activeL1ClipWorld, wantClipSig);
-          }
-          if (level === 1) {
-            const tKey = `${sx},${sz}`;
-            if (!desiredL0.has(tKey) && readyL0.has(tKey)) {
-              removeBackendMesh(`l0:${sx}:${sz}`);
-              readyL0.delete(tKey);
-            }
+          const anc = level === 1 || level === 2 ? hasUploadedAncestor(level, sx, sz) : null;
+          if (anc && !keepUploaded) {
+            stagedLod.set(secKey, {
+              key: ev.data.key,
+              vertices: ev.data.vertices,
+              indices: ev.data.indices,
+              opaqueIndexCount: ev.data.opaqueIndexCount,
+              cutoutIndexCount: ev.data.cutoutIndexCount,
+              bounds: ev.data.bounds,
+              clipSig,
+            });
+            tryCommitParentSplit(anc.level, anc.sx, anc.sz);
           } else {
-            evictChildIfUnmasked(level, sx, sz, quadMask);
+            uploadOrRemoveMesh(
+              ev.data.key,
+              ev.data.vertices,
+              ev.data.indices,
+              ev.data.opaqueIndexCount,
+              ev.data.cutoutIndexCount,
+              ev.data.bounds,
+            );
+            uploadedLod.set(secKey, clipSig);
+            stagedLod.delete(secKey);
+            if (desired && clipSig !== (desired.clipSig ?? '')) {
+              requestLodRemesh(level, sx, sz, desired.clipBounds, desired.clipSig ?? '');
+            }
+            if (level === 1) {
+              const tKey = `${sx},${sz}`;
+              if (!desiredL0.has(tKey) && readyL0.has(tKey)) {
+                removeBackendMesh(`l0:${sx}:${sz}`);
+                readyL0.delete(tKey);
+              }
+              stagedL0.delete(tKey);
+            } else {
+              evictNonDesiredDescendants(level, sx, sz);
+            }
           }
-        }
-
-        if (level === 1) {
-          reconcileAncestorsFromL1(sx, sz);
-        } else if (level === 2) {
-          reconcileSection(3, sx >> 1, sz >> 1);
         }
 
         if (isNewFromHttp) {
           for (const [nx, nz] of [[sx - 1, sz], [sx + 1, sz], [sx, sz - 1], [sx, sz + 1]] as const) {
             const nKey = `${level}:${nx}:${nz}`;
-            const nState = uploadedLodState.get(nKey);
-            if (nState && nState.mask < 15 && readyLodData.has(nKey)) {
-              const nD1 = level === 1 ? desiredL1Map.get(nKey) : undefined;
-              requestLodRemesh(level, nx, nz, nState.mask, nD1?.clipBounds, nD1?.clipSig ?? '');
+            if (uploadedLod.has(nKey) && readyLodData.has(nKey)) {
+              const nDesired = desiredLod.get(nKey);
+              requestLodRemesh(level, nx, nz, nDesired?.clipBounds, nDesired?.clipSig ?? '');
             }
           }
         }
@@ -2076,20 +2201,20 @@ export async function mountBridge3D(opts: {
       lodPrefetchInFlight.delete(secKey);
       lodRemeshInFlight.delete(secKey);
       if (readyLodData.delete(secKey)) {
+        const desired = desiredLod.get(secKey);
         if (
-          (isDesiredLod(level, secKey) || uploadedLodState.has(secKey)) &&
+          (desired || uploadedLod.has(secKey)) &&
           !lodFetchInFlight.has(secKey) &&
           !lodQueue.some((q) => q.secKey === secKey)
         ) {
-          const d1 = level === 1 ? desiredL1Map.get(secKey) : undefined;
           lodQueue.push({
             key: ev.data.key,
             level,
             sx,
             sz,
             secKey,
-            clipBounds: d1?.clipBounds,
-            clipSig: d1?.clipSig ?? '',
+            clipBounds: desired?.clipBounds,
+            clipSig: desired?.clipSig ?? '',
           });
         }
       } else {

@@ -10,11 +10,13 @@ import {
   convertControlModeAnchor,
   extractFrustumPlanes,
   intersectRayAabb,
+  l0TileSpan,
   lookAtViewProj,
   planQuadtreeView,
   projectWorldToScreen,
   qualityDprCap,
   qualityMsaa,
+  updateGridAnchor,
 } from '../src/bridge3d';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
@@ -355,11 +357,20 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     });
   });
 
-  test('plans aligned Voxy quadtree views with exact chunk bounds, partial border L1, prefetch ring, and fog horizon', () => {
+  test('plans tile-aligned Voxy quadtree views with hysteresis, border-only clipBounds, and disjoint coverage', () => {
+    expect(l0TileSpan(2)).toBe(3);
+    expect(l0TileSpan(4)).toBe(4);
+    expect(l0TileSpan(6)).toBe(5);
+
+    // Hysteresis deadband prevents thrashing when straddling a 64-block tile edge
+    expect(updateGridAnchor(10, null, false)).toBe(0); // odd tile 0 spans [0..64), center 32
+    expect(updateGridAnchor(70, 0, false, 12)).toBe(0); // |70 - 32| = 38 <= 44 -> stay at 0
+    expect(updateGridAnchor(77, 0, false, 12)).toBe(1); // |77 - 32| = 45 > 44 -> advance to 1
+
     const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
-    expect(offPlan.chunkBounds).toEqual({ minX: -2, maxX: 2, minZ: -2, maxZ: 2 });
-    expect(offPlan.l0).toHaveLength(4);
-    expect(offPlan.l0.every((t) => !t.full)).toBe(true);
+    expect(offPlan.bounds.l0).toEqual({ minX: -1, maxX: 1, minZ: -1, maxZ: 1 });
+    expect(offPlan.chunkBounds).toEqual({ minX: -4, maxX: 7, minZ: -4, maxZ: 7 });
+    expect(offPlan.l0).toHaveLength(9);
     expect(offPlan.l1).toEqual([]);
     expect(offPlan.l2).toEqual([]);
     expect(offPlan.l3).toEqual([]);
@@ -378,97 +389,72 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(computeFogRange('near', 3, 12)).toEqual([320 * 0.58, 320 * 0.98]);
     expect(computeFogRange('far', 1, 8)).toEqual([256 * 0.58, 256 * 0.98]);
 
-    // r=8 at origin: chunkBounds=[-8..8], L0 is [-2..2] (25 tiles: 16 full [-2..1], 9 partial border),
-    // L1 is [-4..5] skipping the 16 full L0 tiles (100 - 16 = 84), L1 prefetch is the 12 outer full tiles,
-    // L2 is [-4..5] skipping [-2..2] (75), L3 is [-4..3] skipping [-2..2] (39)
-    const farR8 = planQuadtreeView(0, 0, 8, 'far', 3);
-    expect(farR8.chunkBounds).toEqual({ minX: -8, maxX: 8, minZ: -8, maxZ: 8 });
-    expect(farR8.l0ClipWorld).toEqual([-128, 144, -128, 144]);
-    expect(farR8.bounds.l0).toEqual({ minX: -2, maxX: 2, minZ: -2, maxZ: 2 });
-    expect(farR8.bounds.l1).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
-    expect(farR8.bounds.l2).toEqual({ minX: -4, maxX: 5, minZ: -4, maxZ: 5 });
-    expect(farR8.bounds.l3).toEqual({ minX: -4, maxX: 3, minZ: -4, maxZ: 3 });
-    expect(farR8.l0).toHaveLength(25);
-    expect(farR8.l0[0]).toEqual({
-      key: 'l0:0:0',
-      tx: 0,
-      tz: 0,
-      minCx: 0,
-      maxCx: 3,
-      minCz: 0,
-      maxCz: 3,
-      full: true,
-      clipSig: '0:3:0:3',
-    });
-    expect(farR8.l1).toHaveLength(84);
-    expect(farR8.l1.filter((s) => s.clipBounds !== undefined).length).toBeGreaterThanOrEqual(9);
-    expect(farR8.l1Prefetch).toHaveLength(12);
-    expect(farR8.l2).toHaveLength(75);
-    expect(farR8.l3).toHaveLength(39);
-
-    // Asymmetric negative/positive coordinates preserve even-min / odd-max snapping and exact chunk coverage
-    const asym = planQuadtreeView(-5, 9, 8, 'far', 3);
-    for (const b of [asym.bounds.l1!, asym.bounds.l2!]) {
-      expect(b.minX & 1).toBe(0);
-      expect(b.maxX & 1).toBe(1);
-      expect(b.minZ & 1).toBe(0);
-      expect(b.maxZ & 1).toBe(1);
-    }
-
-    // Verify every chunk inside L3 bounds is covered by L0 (exact chunkBounds) + clipped L1 + L2 + L3 with zero gaps
-    const b3 = asym.bounds.l3!;
-    const cb = asym.chunkBounds;
-    const chunkHits = new Map<string, number>();
-    const markChunk = (cx: number, cz: number) => {
-      const k = `${cx},${cz}`;
-      chunkHits.set(k, (chunkHits.get(k) ?? 0) + 1);
-    };
-    const inL0Chunks = (cx: number, cz: number) =>
-      cx >= cb.minX && cx <= cb.maxX && cz >= cb.minZ && cz <= cb.maxZ;
-    for (const t of asym.l0) {
-      for (let cx = t.minCx; cx <= t.maxCx; cx++) {
-        for (let cz = t.minCz; cz <= t.maxCz; cz++) markChunk(cx, cz);
+    // Verify tile-aligned disjoint coverage across L0 + L1 + L2 + L3 with zero gaps and zero overlaps
+    for (const [cx, cz, r0] of [
+      [0, 0, 2],
+      [-5, 9, 8],
+      [3, -7, 4],
+    ] as const) {
+      const plan = planQuadtreeView(cx, cz, r0, 'far', 3);
+      for (const b of [plan.bounds.l1!, plan.bounds.l2!]) {
+        expect(b.minX & 1).toBe(0);
+        expect(b.maxX & 1).toBe(1);
+        expect(b.minZ & 1).toBe(0);
+        expect(b.maxZ & 1).toBe(1);
       }
-    }
-    for (const s of asym.l1) {
-      for (let dx = 0; dx < 4; dx++) {
-        for (let dz = 0; dz < 4; dz++) {
-          const cx = s.sx * 4 + dx;
-          const cz = s.sz * 4 + dz;
-          if (!inL0Chunks(cx, cz)) markChunk(cx, cz);
+
+      // Only ring border sections carry clipBounds
+      expect(plan.l1.some((s) => s.clipBounds !== undefined)).toBe(true);
+      expect(plan.l1.some((s) => s.clipBounds === undefined)).toBe(true);
+      expect(plan.l1Prefetch.length).toBeGreaterThan(0);
+
+      const b3 = plan.bounds.l3!;
+      const chunkHits = new Map<string, number>();
+      const markChunk = (x: number, z: number) => {
+        const k = `${x},${z}`;
+        chunkHits.set(k, (chunkHits.get(k) ?? 0) + 1);
+      };
+      for (const t of plan.l0) {
+        for (let x = t.minCx; x <= t.maxCx; x++) {
+          for (let z = t.minCz; z <= t.maxCz; z++) markChunk(x, z);
         }
       }
-    }
-    for (const s of asym.l2) {
-      for (let dx = 0; dx < 8; dx++) {
-        for (let dz = 0; dz < 8; dz++) markChunk(s.sx * 8 + dx, s.sz * 8 + dz);
+      for (const s of plan.l1) {
+        for (let dx = 0; dx < 4; dx++) {
+          for (let dz = 0; dz < 4; dz++) markChunk(s.sx * 4 + dx, s.sz * 4 + dz);
+        }
       }
-    }
-    for (const s of asym.l3) {
-      for (let dx = 0; dx < 16; dx++) {
-        for (let dz = 0; dz < 16; dz++) markChunk(s.sx * 16 + dx, s.sz * 16 + dz);
+      for (const s of plan.l2) {
+        for (let dx = 0; dx < 8; dx++) {
+          for (let dz = 0; dz < 8; dz++) markChunk(s.sx * 8 + dx, s.sz * 8 + dz);
+        }
       }
-    }
-    for (let cx = b3.minX * 16; cx <= b3.maxX * 16 + 15; cx++) {
-      for (let cz = b3.minZ * 16; cz <= b3.maxZ * 16 + 15; cz++) {
-        expect(chunkHits.get(`${cx},${cz}`)).toBe(1);
+      for (const s of plan.l3) {
+        for (let dx = 0; dx < 16; dx++) {
+          for (let dz = 0; dz < 16; dz++) markChunk(s.sx * 16 + dx, s.sz * 16 + dz);
+        }
       }
-    }
+      for (let x = b3.minX * 16; x <= b3.maxX * 16 + 15; x++) {
+        for (let z = b3.minZ * 16; z <= b3.maxZ * 16 + 15; z++) {
+          expect(chunkHits.get(`${x},${z}`)).toBe(1);
+        }
+      }
 
-    // Verify closest-first sorting within each level
-    const camX = (-5 + 0.5) * 16;
-    const camZ = (9 + 0.5) * 16;
-    for (const [list, step] of [
-      [asym.l0.map((t) => ({ x: t.tx, z: t.tz })), 64],
-      [asym.l1.map((s) => ({ x: s.sx, z: s.sz })), 64],
-      [asym.l2.map((s) => ({ x: s.sx, z: s.sz })), 128],
-      [asym.l3.map((s) => ({ x: s.sx, z: s.sz })), 256],
-    ] as const) {
-      let prevDist2 = -1;
-      for (const p of list) {
-        const d2 = ((p.x + 0.5) * step - camX) ** 2 + ((p.z + 0.5) * step - camZ) ** 2;
-        expect(d2).toBeGreaterThanOrEqual(prevDist2);
-        prevDist2 = d2;
+      // Closest-first sorting within each level
+      const camX = (cx + 0.5) * 16;
+      const camZ = (cz + 0.5) * 16;
+      for (const [list, step] of [
+        [plan.l0.map((t) => ({ x: t.tx, z: t.tz })), 64],
+        [plan.l1.map((s) => ({ x: s.sx, z: s.sz })), 64],
+        [plan.l2.map((s) => ({ x: s.sx, z: s.sz })), 128],
+        [plan.l3.map((s) => ({ x: s.sx, z: s.sz })), 256],
+      ] as const) {
+        let prevDist2 = -1;
+        for (const p of list) {
+          const d2 = ((p.x + 0.5) * step - camX) ** 2 + ((p.z + 0.5) * step - camZ) ** 2;
+          expect(d2).toBeGreaterThanOrEqual(prevDist2);
+          prevDist2 = d2;
+        }
       }
     }
 

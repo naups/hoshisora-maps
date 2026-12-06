@@ -537,6 +537,11 @@ pub fn mesh_chunks_in_bounds(
         let wx_sec = meta.shell.cx * 16;
         let wz_sec = meta.shell.cz * 16;
         for sec in &meta.shell.sections {
+            if sec.palette.len() == 1
+                && (sec.palette[0] == AIR_MODEL_ID || sec.palette[0] == HIDDEN_SOLID_MODEL_ID)
+            {
+                continue;
+            }
             let cy = i32::from(sec.y);
             let wy_sec = cy * 16;
             let hood = index.build_hood(meta, cy);

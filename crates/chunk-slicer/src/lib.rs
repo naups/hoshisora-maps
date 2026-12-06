@@ -24,6 +24,108 @@ const LIGHT_BYTES_PER_SECTION: usize = 2048;
 const BIOMES_PER_SECTION: usize = 64;
 const ZSTD_LEVEL: i32 = 3;
 const NETHER_CUT_START_Y: i32 = 122;
+pub(crate) const OVERWORLD_SURFACE_DEPTH: i32 = 16;
+
+#[inline]
+pub(crate) fn read_nibble(buf: &[u8], idx: usize) -> u8 {
+    let byte = buf[idx >> 1];
+    if idx & 1 == 0 {
+        byte & 0x0F
+    } else {
+        (byte >> 4) & 0x0F
+    }
+}
+
+pub(crate) fn compute_overworld_surface_y(chunk: &ChunkData, assets: &AssetRegistry) -> [i32; 256] {
+    let mut order: Vec<usize> = (0..chunk.sections.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(chunk.sections[i].y));
+
+    let has_sky = chunk.sections.iter().any(|s| s.sky_light.is_some());
+    let max_sky_sec = chunk
+        .sections
+        .iter()
+        .filter(|s| s.sky_light.is_some())
+        .map(|s| s.y)
+        .max()
+        .or_else(|| chunk.sections.iter().map(|s| s.y).max());
+
+    let mut open_to_sky = [true; 256];
+    let mut surface_y = [i32::MIN; 256];
+
+    for idx_sec in order {
+        let sec = &chunk.sections[idx_sec];
+        let default_sky = if has_sky && max_sky_sec.is_some_and(|m| sec.y > m) {
+            15u8
+        } else {
+            0u8
+        };
+
+        if sec.block_indices.is_empty() || sec.block_palette.is_empty() {
+            if has_sky && (sec.sky_light.is_some() || default_sky > 0) {
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let col = (lz << 4) | lx;
+                        let sky = sec
+                            .sky_light
+                            .as_deref()
+                            .and_then(|arr| (col < arr.len() * 2).then(|| read_nibble(arr, col)))
+                            .unwrap_or(default_sky);
+                        if sky > 0 {
+                            open_to_sky[col] = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_opaque: Vec<bool> = sec
+            .block_palette
+            .iter()
+            .map(|bs| {
+                let id = if bs.properties.is_empty() {
+                    assets.lookup_id(&bs.name)
+                } else {
+                    assets.lookup_id(&bs.canonical_key())
+                };
+                assets.lut_by_id(id).is_opaque
+            })
+            .collect();
+
+        let sec_bot = i32::from(sec.y) * 16;
+        for ly in (0..16usize).rev() {
+            let wy = sec_bot + ly as i32;
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let col = (lz << 4) | lx;
+                    let idx = (ly << 8) | col;
+                    let opaque = sec
+                        .block_indices
+                        .get(idx)
+                        .and_then(|&pi| is_opaque.get(usize::from(pi)).copied())
+                        .unwrap_or(false);
+                    if !opaque {
+                        if has_sky {
+                            let sky = sec
+                                .sky_light
+                                .as_deref()
+                                .and_then(|arr| (idx < arr.len() * 2).then(|| read_nibble(arr, idx)))
+                                .unwrap_or(default_sky);
+                            if sky > 0 {
+                                open_to_sky[col] = true;
+                            }
+                        }
+                    } else if open_to_sky[col] {
+                        surface_y[col] = wy;
+                        open_to_sky[col] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    surface_y
+}
 
 pub(crate) fn region_range_max_mtime(
     world_dir: &Path,
@@ -443,11 +545,36 @@ impl ChunkSlicer {
 
         let colormaps = self.assets.colormaps();
         let default_biome_rgb = rgb_to_u32(colormaps.sample_tint("minecraft:plains", TintKind::Grass));
+        let col_min_y = (*dim == DimensionId::Overworld)
+            .then(|| grid.overworld_col_min_y(cx, cz))
+            .flatten();
+        let chunk_min_cut =
+            col_min_y.and_then(|mins| mins.into_iter().filter(|&v| v != i32::MIN).min());
+        let no_hidden_cols = hidden_cols.iter().all(|&h| !h);
 
         let mut filtered_sections = Vec::with_capacity(chunk.sections.len());
         for &(sy, raw_idx, ref resolved_palette) in &chunk.sections {
             let sec = &chunk.raw.sections[raw_idx];
             if resolved_palette.is_empty() || sec.block_indices.is_empty() {
+                continue;
+            }
+
+            let sec_top_y = i32::from(sy) * 16 + 15;
+            if chunk_min_cut.is_some_and(|m| sec_top_y < m - 1)
+                && no_hidden_cols
+                && sec
+                    .sky_light
+                    .as_deref()
+                    .is_none_or(|arr| arr.iter().all(|&b| b == 0))
+            {
+                filtered_sections.push(FilteredSection {
+                    y: sy,
+                    palette: vec![HIDDEN_SOLID_MODEL_ID],
+                    block_indices: Vec::new(),
+                    skylight: Vec::new(),
+                    blocklight: Vec::new(),
+                    biome_tints: Vec::new(),
+                });
                 continue;
             }
 
@@ -469,15 +596,25 @@ impl ChunkSlicer {
                 blk[..n].copy_from_slice(&src[..n]);
             }
 
+            let sec_bot_y = i32::from(sy) * 16;
             for ly in 0..16usize {
+                let wy = sec_bot_y + ly as i32;
                 for lz in 0..16usize {
                     for lx in 0..16usize {
-                        let idx = (ly << 8) | (lz << 4) | lx;
-                        let col_hidden = hidden_cols[(lz << 4) | lx];
+                        let col = (lz << 4) | lx;
+                        let idx = (ly << 8) | col;
+                        let col_hidden = hidden_cols[col];
                         let filtered_id = if col_hidden {
                             clear_nibble(&mut sky, idx);
                             clear_nibble(&mut blk, idx);
                             AIR_MODEL_ID
+                        } else if col_min_y
+                            .is_some_and(|mins| mins[col] != i32::MIN && wy < mins[col])
+                            && !grid.has_skylit_neighbor(cx, lx, wy, cz, lz)
+                        {
+                            clear_nibble(&mut sky, idx);
+                            clear_nibble(&mut blk, idx);
+                            HIDDEN_SOLID_MODEL_ID
                         } else {
                             let (orig_id, _) =
                                 LoadedChunk::voxel_at(sec, resolved_palette, idx);
@@ -513,6 +650,17 @@ impl ChunkSlicer {
             }
 
             if out_palette.len() == 1 && out_palette[0] == AIR_MODEL_ID {
+                continue;
+            }
+            if out_palette.len() == 1 && out_palette[0] == HIDDEN_SOLID_MODEL_ID {
+                filtered_sections.push(FilteredSection {
+                    y: sy,
+                    palette: out_palette,
+                    block_indices: Vec::new(),
+                    skylight: Vec::new(),
+                    blocklight: Vec::new(),
+                    biome_tints: Vec::new(),
+                });
                 continue;
             }
 
@@ -597,10 +745,11 @@ struct LoadedChunk {
     /// Sorted ascending by section `y`: `(y, raw_section_idx, resolved (model_id, is_opaque))`.
     sections: Vec<LoadedSectionEntry>,
     max_sky_section: Option<i8>,
+    surface_y: Option<[i32; 256]>,
 }
 
 impl LoadedChunk {
-    fn from_chunk_data(raw: ChunkData, assets: &AssetRegistry) -> Self {
+    fn from_chunk_data(raw: ChunkData, assets: &AssetRegistry, is_overworld: bool) -> Self {
         let max_sky_section = raw
             .sections
             .iter()
@@ -628,11 +777,13 @@ impl LoadedChunk {
             .collect();
         sections.sort_by_key(|(y, _, _)| *y);
         sections.dedup_by_key(|(y, _, _)| *y);
+        let surface_y = is_overworld.then(|| compute_overworld_surface_y(&raw, assets));
 
         Self {
             raw,
             sections,
             max_sky_section,
+            surface_y,
         }
     }
 
@@ -718,6 +869,7 @@ impl ChunkGrid {
         let mut chunks: Vec<Option<LoadedChunk>> = (0..total).map(|_| None).collect();
         let region_dir = dim.region_dir(world_dir);
 
+        let is_overworld = *dim == DimensionId::Overworld;
         for ((rx, rz), coords) in by_region {
             let mca_path = region_dir.join(format!("r.{rx}.{rz}.mca"));
             let region = match RegionFile::open(&mca_path) {
@@ -738,7 +890,8 @@ impl ChunkGrid {
                 }
                 let gx = usize::try_from(i64::from(cx) - min_cx).unwrap();
                 let gz = usize::try_from(i64::from(cz) - min_cz).unwrap();
-                chunks[gz * width + gx] = Some(LoadedChunk::from_chunk_data(chunk, assets));
+                chunks[gz * width + gx] =
+                    Some(LoadedChunk::from_chunk_data(chunk, assets, is_overworld));
             }
         }
 
@@ -781,6 +934,93 @@ impl ChunkGrid {
         let ly = wy.rem_euclid(16) as usize;
         let idx = (ly << 8) | (lz << 4) | lx;
         LoadedChunk::voxel_at(sec, palette, idx).1
+    }
+
+    fn overworld_col_min_y(&self, cx: i32, cz: i32) -> Option<[i32; 256]> {
+        let cx64 = i64::from(cx);
+        let cz64 = i64::from(cz);
+        self.get(cx64, cz64)?.surface_y?;
+
+        let mut mins = [i32::MIN; 256];
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let mut local_min = i32::MAX;
+                for dz in -1i32..=1 {
+                    let nz_raw = lz as i32 + dz;
+                    let (ncz, nlz) = if nz_raw < 0 {
+                        (cz64 - 1, 15usize)
+                    } else if nz_raw >= 16 {
+                        (cz64 + 1, 0usize)
+                    } else {
+                        (cz64, nz_raw as usize)
+                    };
+                    for dx in -1i32..=1 {
+                        let nx_raw = lx as i32 + dx;
+                        let (ncx, nlx) = if nx_raw < 0 {
+                            (cx64 - 1, 15usize)
+                        } else if nx_raw >= 16 {
+                            (cx64 + 1, 0usize)
+                        } else {
+                            (cx64, nx_raw as usize)
+                        };
+                        let Some(sy_arr) = self.get(ncx, ncz).and_then(|c| c.surface_y.as_ref())
+                        else {
+                            continue;
+                        };
+                        let sy = sy_arr[(nlz << 4) | nlx];
+                        if sy != i32::MIN {
+                            local_min = local_min.min(sy);
+                        }
+                    }
+                }
+                if local_min != i32::MAX {
+                    mins[(lz << 4) | lx] = local_min.saturating_sub(OVERWORLD_SURFACE_DEPTH);
+                }
+            }
+        }
+        Some(mins)
+    }
+
+    #[inline]
+    fn sky_light_at(&self, cx: i64, lx: usize, wy: i32, cz: i64, lz: usize) -> u8 {
+        let Some(chunk) = self.get(cx, cz) else {
+            return 0;
+        };
+        let Ok(sy) = i8::try_from(wy.div_euclid(16)) else {
+            return 0;
+        };
+        let default_sky = if chunk.max_sky_section.is_some_and(|m| sy > m) {
+            15
+        } else {
+            0
+        };
+        let Some((sec, _)) = chunk.section(sy) else {
+            return default_sky;
+        };
+        let ly = wy.rem_euclid(16) as usize;
+        let idx = (ly << 8) | (lz << 4) | lx;
+        sec.sky_light
+            .as_deref()
+            .and_then(|arr| (idx < arr.len() * 2).then(|| read_nibble(arr, idx)))
+            .unwrap_or(default_sky)
+    }
+
+    #[inline]
+    fn has_skylit_neighbor(&self, cx: i32, lx: usize, wy: i32, cz: i32, lz: usize) -> bool {
+        let cx64 = i64::from(cx);
+        let cz64 = i64::from(cz);
+        let (nx_m, cx_m) = if lx > 0 { (lx - 1, cx64) } else { (15, cx64 - 1) };
+        let (nx_p, cx_p) = if lx < 15 { (lx + 1, cx64) } else { (0, cx64 + 1) };
+        let (nz_m, cz_m) = if lz > 0 { (lz - 1, cz64) } else { (15, cz64 - 1) };
+        let (nz_p, cz_p) = if lz < 15 { (lz + 1, cz64) } else { (0, cz64 + 1) };
+
+        self.sky_light_at(cx64, lx, wy, cz64, lz) > 0
+            || self.sky_light_at(cx_m, nx_m, wy, cz64, lz) > 0
+            || self.sky_light_at(cx_p, nx_p, wy, cz64, lz) > 0
+            || self.sky_light_at(cx64, lx, wy, cz_m, nz_m) > 0
+            || self.sky_light_at(cx64, lx, wy, cz_p, nz_p) > 0
+            || self.sky_light_at(cx64, lx, wy - 1, cz64, lz) > 0
+            || self.sky_light_at(cx64, lx, wy + 1, cz64, lz) > 0
     }
 }
 
@@ -1588,5 +1828,182 @@ mod tests {
             .unwrap();
         assert_ne!(next_area, first_area);
         assert_ne!(next_tile, first_tile);
+    }
+
+    #[test]
+    fn overworld_surface_depth_strips_deep_caves_preserves_ocean_sky_island_and_nether() {
+        let assets = build_test_assets();
+        let stone_id = assets.lookup_id("minecraft:stone");
+        let grass_id = assets.lookup_id("minecraft:grass_block");
+        let water_id = assets.lookup_id("minecraft:water");
+
+        let palette = vec![
+            TestBlockEntry { name: "minecraft:air" },
+            TestBlockEntry { name: "minecraft:stone" },
+            TestBlockEntry { name: "minecraft:grass_block" },
+            TestBlockEntry { name: "minecraft:water" },
+        ];
+
+        // Build Overworld chunk (0, 0) across sections y=0 (0..15), y=2 (32..47), y=3 (48..63), y=4 (64..79), y=12 (192..207):
+        // - x in 0..8: land surface at y=70 (sec 4 ly=6) with shallow cellar air at y=58 (sec 3 ly=10) & deep dark cave air at y=10 (sec 0 ly=10).
+        // - x in 8..16: ocean water y=41..62, seabed stone y=40 (sec 2 ly=8), floating sky island stone y=192 (sec 12 ly=0) with sunlit air underneath!
+        // - Cliff wall at x=7..8: x=7 has surface y=70, x=8 has ocean water down to seabed y=40 -> cliff faces on x=7 (y=41..70) stay visible!
+        let mut s0 = vec![1u16; VOXELS_PER_SECTION]; // 0..15 solid stone
+        let mut s2 = vec![1u16; VOXELS_PER_SECTION]; // 32..47
+        let mut s3 = vec![0u16; VOXELS_PER_SECTION]; // 48..63
+        let mut s4 = vec![0u16; VOXELS_PER_SECTION]; // 64..79
+        let mut s12 = vec![0u16; VOXELS_PER_SECTION]; // 192..207
+        let mut sky0 = vec![0i8; LIGHT_BYTES_PER_SECTION];
+        let mut sky2 = vec![0i8; LIGHT_BYTES_PER_SECTION];
+        let mut sky3 = vec![0i8; LIGHT_BYTES_PER_SECTION];
+        let mut sky4 = vec![0xFFu8 as i8; LIGHT_BYTES_PER_SECTION];
+        let sky12 = vec![0xFFu8 as i8; LIGHT_BYTES_PER_SECTION];
+        let blk = vec![0i8; LIGHT_BYTES_PER_SECTION];
+
+        let set_sky = |arr: &mut [i8], lx: usize, ly: usize, lz: usize, val: u8| {
+            let idx = (ly << 8) | (lz << 4) | lx;
+            let shift = (idx & 1) * 4;
+            arr[idx >> 1] = ((arr[idx >> 1] as u8) & !(0x0F << shift) | (val << shift)) as i8;
+        };
+
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                if lx < 8 {
+                    // Land column: stone 48..69, grass at 70, shallow cellar air at 58, deep dark cave at 10.
+                    for ly in 0..16usize {
+                        s3[(ly << 8) | (lz << 4) | lx] = if ly == 10 { 0 } else { 1 };
+                    }
+                    for ly in 0..=5usize {
+                        s4[(ly << 8) | (lz << 4) | lx] = 1;
+                    }
+                    s4[(6 << 8) | (lz << 4) | lx] = 2; // grass at y=70
+                    for ly in 7..16usize {
+                        set_sky(&mut sky4, lx, ly, lz, 15);
+                    }
+                    if lx == 4 && lz == 4 {
+                        s0[(10 << 8) | (lz << 4) | lx] = 0; // deep dark cave at y=10
+                        let _ = &mut sky0;
+                    }
+                } else {
+                    // Ocean column: seabed stone 32..40, water 41..62, sunlit air 63..191, sky island at y=192
+                    for ly in 0..=8usize {
+                        s2[(ly << 8) | (lz << 4) | lx] = 1;
+                    }
+                    for ly in 9..16usize {
+                        s2[(ly << 8) | (lz << 4) | lx] = 3; // water
+                        set_sky(&mut sky2, lx, ly, lz, 0); // deep ocean water decays sky to 0!
+                    }
+                    for ly in 0..=14usize {
+                        s3[(ly << 8) | (lz << 4) | lx] = 3; // water 48..62
+                        set_sky(&mut sky3, lx, ly, lz, 15u8.saturating_sub((14 - ly) as u8));
+                    }
+                    set_sky(&mut sky3, lx, 15, lz, 15); // air at y=63
+                    if (10..=13).contains(&lx) && (4..=7).contains(&lz) {
+                        s12[(lz << 4) | lx] = 1; // floating sky island at y=192
+                    }
+                    if lx == 11 && lz == 5 {
+                        s0[(10 << 8) | (lz << 4) | lx] = 0; // deep dark cave beneath seabed
+                    }
+                }
+            }
+        }
+
+        let make_sec = |y: i8, data: Vec<u16>, sky: Vec<i8>| TestSection {
+            y,
+            block_states: TestBlockStates {
+                palette: palette.clone(),
+                data: Some(LongArray::new(pack_non_spanning(&data, 4))),
+            },
+            biomes: TestBiomes {
+                palette: vec!["minecraft:plains"],
+                data: None,
+            },
+            sky_light: ByteArray::new(sky),
+            block_light: ByteArray::new(blk.clone()),
+        };
+
+        let ow_nbt = fastnbt::to_bytes(&TestChunk {
+            data_version: 4903,
+            x_pos: 0,
+            y_pos: -4,
+            z_pos: 0,
+            status: "minecraft:full",
+            sections: vec![
+                make_sec(0, s0.clone(), sky0.clone()),
+                make_sec(2, s2, sky2),
+                make_sec(3, s3, sky3),
+                make_sec(4, s4, sky4),
+                make_sec(12, s12, sky12),
+            ],
+            block_entities: Vec::new(),
+        })
+        .unwrap();
+
+        // Identical deep cave in Nether (y=0, ly=10) under y=70 floor -> must NOT be stripped!
+        let nether_nbt = fastnbt::to_bytes(&TestChunk {
+            data_version: 4903,
+            x_pos: 0,
+            y_pos: -4,
+            z_pos: 0,
+            status: "minecraft:full",
+            sections: vec![
+                make_sec(0, {
+                    let mut n0 = vec![1u16; VOXELS_PER_SECTION];
+                    n0[(10 << 8) | (4 << 4) | 4] = 0;
+                    n0[(9 << 8) | (4 << 4) | 4] = 2; // exposed cavern floor
+                    n0
+                }, vec![0i8; LIGHT_BYTES_PER_SECTION]),
+                make_sec(4, {
+                    let mut n4 = vec![0u16; VOXELS_PER_SECTION];
+                    for lz in 0..16usize {
+                        for lx in 0..16usize {
+                            n4[(6 << 8) | (lz << 4) | lx] = 1;
+                        }
+                    }
+                    n4
+                }, vec![0i8; LIGHT_BYTES_PER_SECTION]),
+            ],
+            block_entities: Vec::new(),
+        })
+        .unwrap();
+
+        let dir = TempDir::new("ow_depth");
+        let ow_dir = dir.0.join("dimensions/minecraft/overworld/region");
+        let nether_dir = dir.0.join("dimensions/minecraft/the_nether/region");
+        std::fs::create_dir_all(&ow_dir).unwrap();
+        std::fs::create_dir_all(&nether_dir).unwrap();
+        std::fs::write(ow_dir.join("r.0.0.mca"), build_mca(&[(0, 0, ow_nbt)])).unwrap();
+        std::fs::write(nether_dir.join("r.0.0.mca"), build_mca(&[(0, 0, nether_nbt)])).unwrap();
+
+        let slicer = ChunkSlicer::new(&dir.0, Arc::clone(&assets), Vec::new(), 4);
+
+        let ow_z = slicer.slice_area(&DimensionId::Overworld, 0, 0, 0).unwrap();
+        let ow_raw = zstd::bulk::decompress(&ow_z, 4 * 1024 * 1024).unwrap();
+        let ow_shell = FilteredChunkShell::decode(&ow_raw).unwrap();
+
+        // 1. Deep Overworld section y=0 is compacted to uniform [HIDDEN_SOLID_MODEL_ID] (no deep cave air!).
+        let sec0 = ow_shell.sections.iter().find(|s| s.y == 0).unwrap();
+        assert_eq!(sec0.palette, vec![HIDDEN_SOLID_MODEL_ID]);
+        assert!(sec0.block_indices.iter().all(|&pi| pi == 0));
+
+        // 2. Shallow cellar at y=58 (sec 3 ly=10, lx=4, lz=4) is preserved as AIR_MODEL_ID, and grass at y=70 is preserved.
+        assert_eq!(shell_voxel_at(&ow_shell, 3, 4, 10, 4), AIR_MODEL_ID);
+        assert_eq!(shell_voxel_at(&ow_shell, 4, 4, 6, 4), grass_id);
+
+        // 3. Ocean water (y=41..62) + seabed (y=40) under sky island (y=192) are ALL preserved!
+        assert_eq!(shell_voxel_at(&ow_shell, 12, 11, 0, 5), stone_id);
+        assert_eq!(shell_voxel_at(&ow_shell, 3, 11, 5, 5), water_id);
+        assert_eq!(shell_voxel_at(&ow_shell, 2, 11, 9, 5), water_id);
+        assert_eq!(shell_voxel_at(&ow_shell, 2, 11, 8, 5), stone_id);
+
+        // 4. Steep cliff at x=7 bordering ocean x=8..15 keeps exposed cliff stone at y=50 (sec 3 ly=2).
+        assert_eq!(shell_voxel_at(&ow_shell, 3, 7, 2, 5), stone_id);
+
+        // 5. Nether cavern at y=0 (4, 9, 4) is NOT stripped!
+        let n_z = slicer.slice_area(&DimensionId::TheNether, 0, 0, 0).unwrap();
+        let n_raw = zstd::bulk::decompress(&n_z, 4 * 1024 * 1024).unwrap();
+        let n_shell = FilteredChunkShell::decode(&n_raw).unwrap();
+        assert_eq!(shell_voxel_at(&n_shell, 0, 4, 9, 4), grass_id);
+        assert_eq!(shell_voxel_at(&n_shell, 0, 4, 10, 4), AIR_MODEL_ID);
     }
 }
