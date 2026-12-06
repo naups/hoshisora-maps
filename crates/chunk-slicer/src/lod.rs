@@ -231,7 +231,8 @@ impl LodBuilder {
                  PRAGMA busy_timeout=5000;
                  DROP TABLE IF EXISTS lod_sections;
                  DROP TABLE IF EXISTS lod_sections_v2;
-                 CREATE TABLE IF NOT EXISTS lod_sections_v3 (
+                 DROP TABLE IF EXISTS lod_sections_v3;
+                 CREATE TABLE IF NOT EXISTS lod_sections_v4 (
                      level INTEGER NOT NULL,
                      sx INTEGER NOT NULL,
                      sz INTEGER NOT NULL,
@@ -240,7 +241,7 @@ impl LodBuilder {
                      last_access INTEGER NOT NULL,
                      PRIMARY KEY (level, sx, sz)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_lod_v3_last_access ON lod_sections_v3 (last_access);",
+                 CREATE INDEX IF NOT EXISTS idx_lod_v4_last_access ON lod_sections_v4 (last_access);",
             )?;
             guard.insert(dim_slug.to_string(), conn);
         }
@@ -259,7 +260,7 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         let row: Option<(i64, Vec<u8>)> = {
             let mut stmt = conn.prepare_cached(
-                "SELECT mtime, payload FROM lod_sections_v3 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                "SELECT mtime, payload FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
             )?;
             stmt.query_row(params![level, sx, sz], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?
@@ -272,7 +273,7 @@ impl LodBuilder {
         }
         let stamp = self.next_access_stamp();
         let mut upd = conn.prepare_cached(
-            "UPDATE lod_sections_v3 SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
+            "UPDATE lod_sections_v4 SET last_access = ?1 WHERE level = ?2 AND sx = ?3 AND sz = ?4",
         )?;
         upd.execute(params![stamp, level, sx, sz])?;
         Ok(Some(payload))
@@ -292,14 +293,14 @@ impl LodBuilder {
         let conn = self.ensure_conn(&mut guard, dim_slug)?;
         {
             let mut ins = conn.prepare_cached(
-                "INSERT OR REPLACE INTO lod_sections_v3 (level, sx, sz, mtime, payload, last_access)
+                "INSERT OR REPLACE INTO lod_sections_v4 (level, sx, sz, mtime, payload, last_access)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             ins.execute(params![level, sx, sz, mtime, payload, stamp])?;
         }
         if self.max_disk_bytes > 0 {
             let total_bytes: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v3",
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v4",
                 [],
                 |r| r.get(0),
             )?;
@@ -308,7 +309,7 @@ impl LodBuilder {
                 let mut to_delete: Vec<(u8, i32, i32)> = Vec::new();
                 {
                     let mut stmt = conn.prepare_cached(
-                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v3 ORDER BY last_access ASC",
+                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v4 ORDER BY last_access ASC",
                     )?;
                     let mut rows = stmt.query([])?;
                     while excess > 0 {
@@ -327,7 +328,7 @@ impl LodBuilder {
                     let tx = conn.transaction()?;
                     {
                         let mut del = tx.prepare_cached(
-                            "DELETE FROM lod_sections_v3 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                            "DELETE FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
                         )?;
                         for (lvl, rsx, rsz) in to_delete {
                             del.execute(params![lvl, rsx, rsz])?;
@@ -601,7 +602,7 @@ impl LodBuilder {
             if let Some(m) = chunk_min_cut
                 && sec_top_y < m
             {
-                if sec_top_y < m - 32 {
+                if sec_top_y < m - 16 {
                     continue;
                 }
                 let slice_y = i32::from(sec.y).div_euclid(sections_per_slice) as i16;
@@ -1749,7 +1750,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections_v3 WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1765,7 +1766,7 @@ mod tests {
             let guard = builder.conns.lock().unwrap();
             guard["overworld"]
                 .query_row(
-                    "SELECT last_access FROM lod_sections_v3 WHERE level = 1 AND sx = 0 AND sz = 0",
+                    "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
                     [],
                     |r| r.get(0),
                 )
@@ -1804,7 +1805,7 @@ mod tests {
         let count: i64 = {
             let guard = lru_builder.conns.lock().unwrap();
             guard["testdim"]
-                .query_row("SELECT COUNT(*) FROM lod_sections_v3", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM lod_sections_v4", [], |r| r.get(0))
                 .unwrap()
         };
         assert_eq!(count, 1);

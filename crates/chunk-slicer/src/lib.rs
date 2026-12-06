@@ -50,10 +50,12 @@ pub(crate) fn compute_overworld_surface_y(chunk: &ChunkData, assets: &AssetRegis
         .or_else(|| chunk.sections.iter().map(|s| s.y).max());
 
     let mut open_to_sky = [true; 256];
+    let mut consecutive_non_opaque = [0u16; 256];
     let mut surface_y = [i32::MIN; 256];
 
     for idx_sec in order {
         let sec = &chunk.sections[idx_sec];
+        let sec_bot = i32::from(sec.y) * 16;
         let default_sky = if has_sky && max_sky_sec.is_some_and(|m| sec.y > m) {
             15u8
         } else {
@@ -61,6 +63,12 @@ pub(crate) fn compute_overworld_surface_y(chunk: &ChunkData, assets: &AssetRegis
         };
 
         if sec.block_indices.is_empty() || sec.block_palette.is_empty() {
+            for col in 0..256usize {
+                consecutive_non_opaque[col] = consecutive_non_opaque[col].saturating_add(16);
+                if sec_bot >= 62 && consecutive_non_opaque[col] >= 16 {
+                    open_to_sky[col] = true;
+                }
+            }
             if has_sky && (sec.sky_light.is_some() || default_sky > 0) {
                 for lz in 0..16usize {
                     for lx in 0..16usize {
@@ -79,7 +87,7 @@ pub(crate) fn compute_overworld_surface_y(chunk: &ChunkData, assets: &AssetRegis
             continue;
         }
 
-        let is_opaque: Vec<bool> = sec
+        let palette_flags: Vec<(bool, bool)> = sec
             .block_palette
             .iter()
             .map(|bs| {
@@ -88,36 +96,46 @@ pub(crate) fn compute_overworld_surface_y(chunk: &ChunkData, assets: &AssetRegis
                 } else {
                     assets.lookup_id(&bs.canonical_key())
                 };
-                assets.lut_by_id(id).is_opaque
+                let lut = assets.lut_by_id(id);
+                (lut.is_opaque, lut.is_water)
             })
             .collect();
 
-        let sec_bot = i32::from(sec.y) * 16;
         for ly in (0..16usize).rev() {
             let wy = sec_bot + ly as i32;
             for lz in 0..16usize {
                 for lx in 0..16usize {
                     let col = (lz << 4) | lx;
                     let idx = (ly << 8) | col;
-                    let opaque = sec
+                    let (opaque, is_water) = sec
                         .block_indices
                         .get(idx)
-                        .and_then(|&pi| is_opaque.get(usize::from(pi)).copied())
-                        .unwrap_or(false);
+                        .and_then(|&pi| palette_flags.get(usize::from(pi)).copied())
+                        .unwrap_or((false, false));
                     if !opaque {
-                        if has_sky {
-                            let sky = sec
-                                .sky_light
+                        consecutive_non_opaque[col] = consecutive_non_opaque[col].saturating_add(1);
+                        let sky = if has_sky {
+                            sec.sky_light
                                 .as_deref()
-                                .and_then(|arr| (idx < arr.len() * 2).then(|| read_nibble(arr, idx)))
-                                .unwrap_or(default_sky);
-                            if sky > 0 {
-                                open_to_sky[col] = true;
-                            }
+                                .and_then(|arr| {
+                                    (idx < arr.len() * 2).then(|| read_nibble(arr, idx))
+                                })
+                                .unwrap_or(default_sky)
+                        } else {
+                            0
+                        };
+                        if (has_sky && sky > 0)
+                            || (is_water && wy >= 40)
+                            || (wy >= 62 && consecutive_non_opaque[col] >= 16)
+                        {
+                            open_to_sky[col] = true;
                         }
-                    } else if open_to_sky[col] {
-                        surface_y[col] = wy;
-                        open_to_sky[col] = false;
+                    } else {
+                        consecutive_non_opaque[col] = 0;
+                        if open_to_sky[col] {
+                            surface_y[col] = wy;
+                            open_to_sky[col] = false;
+                        }
                     }
                 }
             }
@@ -1846,8 +1864,9 @@ mod tests {
 
         // Build Overworld chunk (0, 0) across sections y=0 (0..15), y=2 (32..47), y=3 (48..63), y=4 (64..79), y=12 (192..207):
         // - x in 0..8: land surface at y=70 (sec 4 ly=6) with shallow cellar air at y=58 (sec 3 ly=10) & deep dark cave air at y=10 (sec 0 ly=10).
-        // - x in 8..16: ocean water y=41..62, seabed stone y=40 (sec 2 ly=8), floating sky island stone y=192 (sec 12 ly=0) with sunlit air underneath!
-        // - Cliff wall at x=7..8: x=7 has surface y=70, x=8 has ocean water down to seabed y=40 -> cliff faces on x=7 (y=41..70) stay visible!
+        // - x in 8..16: ocean water y=41..62, seabed stone y=40 (sec 2 ly=8), floating sky island stone y=192 (sec 12 ly=0)
+        //   with shadowed air (sky=0) directly beneath it at (12, 6, 5)!
+        // - Monument-like roof at x=14, z=10..12: opaque roof at y=58 (sec 3 ly=10) over dark (sky=0) water y=41..57 and seabed y=40!
         let mut s0 = vec![1u16; VOXELS_PER_SECTION]; // 0..15 solid stone
         let mut s2 = vec![1u16; VOXELS_PER_SECTION]; // 32..47
         let mut s3 = vec![0u16; VOXELS_PER_SECTION]; // 48..63
@@ -1857,7 +1876,7 @@ mod tests {
         let mut sky2 = vec![0i8; LIGHT_BYTES_PER_SECTION];
         let mut sky3 = vec![0i8; LIGHT_BYTES_PER_SECTION];
         let mut sky4 = vec![0xFFu8 as i8; LIGHT_BYTES_PER_SECTION];
-        let sky12 = vec![0xFFu8 as i8; LIGHT_BYTES_PER_SECTION];
+        let mut sky12 = vec![0xFFu8 as i8; LIGHT_BYTES_PER_SECTION];
         let blk = vec![0i8; LIGHT_BYTES_PER_SECTION];
 
         let set_sky = |arr: &mut [i8], lx: usize, ly: usize, lz: usize, val: u8| {
@@ -1898,8 +1917,23 @@ mod tests {
                         set_sky(&mut sky3, lx, ly, lz, 15u8.saturating_sub((14 - ly) as u8));
                     }
                     set_sky(&mut sky3, lx, 15, lz, 15); // air at y=63
-                    if (10..=13).contains(&lx) && (4..=7).contains(&lz) {
+                    if (10..=14).contains(&lx) && (4..=7).contains(&lz) {
                         s12[(lz << 4) | lx] = 1; // floating sky island at y=192
+                        // Shadowed air/water directly below wide sky island (sky=0 at y=41..79)!
+                        if lx == 12 && lz == 5 {
+                            for ly in 0..16usize {
+                                set_sky(&mut sky4, lx, ly, lz, 0);
+                                set_sky(&mut sky3, lx, ly, lz, 0);
+                            }
+                            let _ = &mut sky12;
+                        }
+                    }
+                    if lx == 14 && (10..=12).contains(&lz) {
+                        // Ocean monument roof at y=58 (sec 3 ly=10) with dark water (sky=0) below
+                        s3[(10 << 8) | (lz << 4) | lx] = 1;
+                        for ly in 0..=10usize {
+                            set_sky(&mut sky3, lx, ly, lz, 0);
+                        }
                     }
                     if lx == 11 && lz == 5 {
                         s0[(10 << 8) | (lz << 4) | lx] = 0; // deep dark cave beneath seabed
@@ -1990,11 +2024,16 @@ mod tests {
         assert_eq!(shell_voxel_at(&ow_shell, 3, 4, 10, 4), AIR_MODEL_ID);
         assert_eq!(shell_voxel_at(&ow_shell, 4, 4, 6, 4), grass_id);
 
-        // 3. Ocean water (y=41..62) + seabed (y=40) under sky island (y=192) are ALL preserved!
+        // 3. Ocean water (y=41..62) + seabed (y=40) under sky island (y=192, even where sky=0!) and monument roof (y=58) are ALL preserved!
         assert_eq!(shell_voxel_at(&ow_shell, 12, 11, 0, 5), stone_id);
         assert_eq!(shell_voxel_at(&ow_shell, 3, 11, 5, 5), water_id);
         assert_eq!(shell_voxel_at(&ow_shell, 2, 11, 9, 5), water_id);
         assert_eq!(shell_voxel_at(&ow_shell, 2, 11, 8, 5), stone_id);
+        // Shadowed sky-island seabed at (12, 40, 5)
+        assert_eq!(shell_voxel_at(&ow_shell, 2, 12, 8, 5), stone_id);
+        // Ocean monument roof at (14, 58, 11) + seabed below at (14, 40, 11)
+        assert_eq!(shell_voxel_at(&ow_shell, 3, 14, 10, 11), stone_id);
+        assert_eq!(shell_voxel_at(&ow_shell, 2, 14, 8, 11), stone_id);
 
         // 4. Steep cliff at x=7 bordering ocean x=8..15 keeps exposed cliff stone at y=50 (sec 3 ly=2).
         assert_eq!(shell_voxel_at(&ow_shell, 3, 7, 2, 5), stone_id);

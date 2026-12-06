@@ -233,7 +233,8 @@ pub fn mesh_lod_section_with_neighbors(
             .saturating_mul(LOD_SLICE_Y as i32)
             .saturating_mul(s);
 
-        for (face_idx, spec) in FACE_SPECS.iter().enumerate() {
+        for face_idx in [0usize, 2, 3, 4, 5, 1] {
+            let spec = &FACE_SPECS[face_idx];
             let (slice_count, u_len, v_len) = face_grid_dims(face_idx);
             for slice_pos in 0..slice_count {
                 let mut mask: [Option<LodGreedyCell>; MAX_MASK_LEN] = [None; MAX_MASK_LEN];
@@ -296,9 +297,14 @@ pub fn mesh_lod_section_with_neighbors(
                             } => {
                                 let culled = is_face_culled(mat, face_idx, nbr_idx, nbr_mat)
                                     && (face_idx != 1 || self_top_sub >= max_sub)
-                                    && (face_idx != 0 || nbr_top_sub >= max_sub);
+                                    && (face_idx != 0
+                                        || is_lod_translucent(mat)
+                                        || nbr_top_sub >= max_sub);
                                 if culled {
-                                    if face_idx >= 2 && nbr_top_sub < self_top_sub {
+                                    if face_idx >= 2
+                                        && !is_lod_translucent(mat)
+                                        && nbr_top_sub < self_top_sub
+                                    {
                                         y_bot_sub = nbr_top_sub as i8;
                                         y_top_sub = self_top_sub;
                                     } else if clipped
@@ -777,7 +783,8 @@ fn is_face_culled(
     let is_water = (self_mat.flags & LOD_FLAG_WATER) != 0;
     if is_lod_translucent(self_mat) {
         if is_water {
-            return is_lod_translucent(nbr_mat);
+            return is_lod_translucent(nbr_mat)
+                || (face_idx != 1 && (nbr_mat.flags & LOD_FLAG_CUTOUT) != 0);
         }
         return is_lod_translucent(nbr_mat)
             && (face_idx != 1 || (nbr_mat.flags & LOD_FLAG_WATER) == 0);
@@ -1422,5 +1429,74 @@ mod tests {
         };
         assert!(has_y_plane(9.0));
         assert!(has_y_plane(10.0));
+    }
+
+    #[test]
+    fn submerged_water_culls_side_and_bottom_faces_against_partial_seabed_and_cutout() {
+        let seabed = LodMaterial {
+            top_rgb: [130, 125, 120],
+            side_rgb: [130, 125, 120],
+            alpha: 255,
+            flags: LOD_FLAG_OPAQUE,
+        };
+        let water = LodMaterial {
+            top_rgb: [44, 81, 158],
+            side_rgb: [44, 81, 158],
+            alpha: 176,
+            flags: LOD_FLAG_WATER,
+        };
+        let kelp = LodMaterial {
+            top_rgb: [40, 110, 60],
+            side_rgb: [40, 110, 60],
+            alpha: 255,
+            flags: LOD_FLAG_CUTOUT,
+        };
+
+        // L1 (s = 2):
+        // - Water at (2, 1, 2) with top_heights=1, surrounded horizontally by:
+        //   - partial-height seabed at (3, 1, 2) with top_heights=0 (nbr_top_sub=1 < self_top_sub=2)
+        //   - kelp cutout at (1, 1, 2)
+        //   - water above at (2, 2, 2)
+        // - Partial-height seabed at (2, 0, 2) directly below water (2, 1, 2) with top_heights=0
+        let mut s = empty_slice(0);
+        s.top_heights = vec![1u8; SLICE_VOXELS];
+        set_voxel(&mut s, 2, 0, 2, 2); // seabed below water with th=0
+        s.top_heights[2 * 32 + 2] = 0;
+        set_voxel(&mut s, 2, 1, 2, 3); // submerged water
+        set_voxel(&mut s, 3, 1, 2, 2); // adjacent seabed with th=0
+        s.top_heights[1024 + 2 * 32 + 3] = 0;
+        set_voxel(&mut s, 1, 1, 2, 4); // adjacent kelp cutout
+        set_voxel(&mut s, 2, 2, 2, 3); // surface water above
+
+        let section = LodSection {
+            level: 1,
+            sx: 0,
+            sz: 0,
+            materials: vec![seabed, water, kelp],
+            slices: vec![s],
+        };
+        let mesh = mesh_lod_section(&section, 0, 0, 0, 0);
+
+        // Translucent pass must NOT emit any dark side quad at x=6.0 (against seabed th=0)
+        // or at x=4.0 (against kelp), nor a bottom quad at y=2.0 (above seabed th=0)!
+        let trans_indices = &mesh.indices[mesh.opaque_index_count as usize + mesh.cutout_index_count as usize..];
+        for tri in trans_indices.chunks_exact(6) {
+            let ys: Vec<f32> = [0, 1, 2, 5]
+                .iter()
+                .map(|&k| mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX + 1])
+                .collect();
+            let xs: Vec<f32> = [0, 1, 2, 5]
+                .iter()
+                .map(|&k| mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX])
+                .collect();
+            let submerged = ys.iter().all(|&y| y <= 4.01);
+            let all_x6 = xs.iter().all(|&x| (x - 6.0).abs() < 1e-4);
+            let all_x4 = xs.iter().all(|&x| (x - 4.0).abs() < 1e-4);
+            let all_y2 = ys.iter().all(|&y| (y - 2.0).abs() < 1e-4);
+            assert!(
+                !(submerged && (all_x6 || all_x4 || all_y2)),
+                "unexpected submerged translucent quad xs={xs:?} ys={ys:?}"
+            );
+        }
     }
 }
