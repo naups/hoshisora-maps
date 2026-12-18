@@ -106,12 +106,67 @@ struct RawBlockStates {
     data: Option<fastnbt::LongArray>,
 }
 
-#[derive(Deserialize)]
 struct RawBlockStateEntry {
-    #[serde(rename = "Name")]
     name: String,
-    #[serde(rename = "Properties", default)]
     properties: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for RawBlockStateEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = RawBlockStateEntry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a block state string or compound")
+            }
+
+            // MC 26.3+ homogeneous TAG_List<TAG_String> palette entry (e.g. "minecraft:air")
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawBlockStateEntry {
+                    name: v.to_owned(),
+                    properties: BTreeMap::new(),
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawBlockStateEntry {
+                    name: v,
+                    properties: BTreeMap::new(),
+                })
+            }
+
+            // Supports legacy {"Name","Properties"} and MC 26.3+ {"id","properties"} / {"":"..."}
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut name: Option<String> = None;
+                let mut properties: BTreeMap<String, String> = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "Name" | "id" | "" => {
+                            name = Some(map.next_value()?);
+                        }
+                        "Properties" | "properties" => {
+                            properties = map.next_value()?;
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let name = name.ok_or_else(|| serde::de::Error::missing_field("Name"))?;
+                Ok(RawBlockStateEntry { name, properties })
+            }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -608,5 +663,73 @@ mod tests {
         .unwrap();
         let legacy = ChunkData::from_nbt_bytes(&legacy_nbt).unwrap();
         assert!(legacy.is_full());
+    }
+
+    #[test]
+    fn parses_mc_26_3_string_and_mixed_id_palettes() {
+        use std::collections::HashMap;
+        use fastnbt::Value;
+
+        // Section 0: homogeneous TAG_List<TAG_String> palette
+        let mut sec0 = HashMap::new();
+        sec0.insert("Y".to_string(), Value::Byte(0));
+        let mut bs0 = HashMap::new();
+        bs0.insert(
+            "palette".to_string(),
+            Value::List(vec![Value::String("minecraft:air".into())]),
+        );
+        sec0.insert("block_states".to_string(), Value::Compound(bs0));
+
+        // Section 1: heterogeneous TAG_List<TAG_Compound> with {"":"..."} and {"id":"...","properties":{...}}
+        let mut sec1 = HashMap::new();
+        sec1.insert("Y".to_string(), Value::Byte(1));
+        let mut wrapped_str = HashMap::new();
+        wrapped_str.insert(String::new(), Value::String("minecraft:stone".into()));
+        let mut props = HashMap::new();
+        props.insert("facing".to_string(), Value::String("south".into()));
+        props.insert("waterlogged".to_string(), Value::String("false".into()));
+        let mut with_props = HashMap::new();
+        with_props.insert(
+            "id".to_string(),
+            Value::String("minecraft:oak_stairs".into()),
+        );
+        with_props.insert("properties".to_string(), Value::Compound(props));
+
+        let mut indices = vec![0u16; BLOCKS_PER_SECTION];
+        indices[1] = 1;
+        let mut bs1 = HashMap::new();
+        bs1.insert(
+            "palette".to_string(),
+            Value::List(vec![
+                Value::Compound(wrapped_str),
+                Value::Compound(with_props),
+            ]),
+        );
+        bs1.insert(
+            "data".to_string(),
+            Value::LongArray(LongArray::new(pack_non_spanning_padded(&indices, 4))),
+        );
+        sec1.insert("block_states".to_string(), Value::Compound(bs1));
+
+        let mut root = HashMap::new();
+        root.insert("DataVersion".to_string(), Value::Int(5023));
+        root.insert("xPos".to_string(), Value::Int(0));
+        root.insert("yPos".to_string(), Value::Int(0));
+        root.insert("zPos".to_string(), Value::Int(0));
+        root.insert("Status".to_string(), Value::String("minecraft:full".into()));
+        root.insert(
+            "sections".to_string(),
+            Value::List(vec![Value::Compound(sec0), Value::Compound(sec1)]),
+        );
+
+        let nbt = fastnbt::to_bytes(&Value::Compound(root)).unwrap();
+        let chunk = ChunkData::from_nbt_bytes(&nbt).unwrap();
+        assert_eq!(chunk.data_version, 5023);
+        assert_eq!(chunk.block_at(0, 0, 0).unwrap().name, "minecraft:air");
+        assert_eq!(chunk.block_at(0, 16, 0).unwrap().name, "minecraft:stone");
+        assert_eq!(
+            chunk.block_at(1, 16, 0).unwrap().canonical_key(),
+            "minecraft:oak_stairs[facing=south,waterlogged=false]"
+        );
     }
 }

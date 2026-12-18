@@ -161,7 +161,16 @@ impl AssetRegistry {
         polymer_pack: Option<&Path>,
         manifest: Option<&BlockAppearanceManifest>,
     ) -> Result<Self, AssetError> {
-        let source = LayeredAssetSource::open(vanilla_dir, polymer_pack)?;
+        Self::build_with_mods(vanilla_dir, polymer_pack, None, manifest)
+    }
+
+    pub fn build_with_mods(
+        vanilla_dir: Option<&Path>,
+        polymer_pack: Option<&Path>,
+        mods_dir: Option<&Path>,
+        manifest: Option<&BlockAppearanceManifest>,
+    ) -> Result<Self, AssetError> {
+        let source = LayeredAssetSource::open_with_mods(vanilla_dir, polymer_pack, mods_dir)?;
         let colormaps = BiomeColormaps::load(&source);
 
         let mut manifest_blocks = BTreeMap::new();
@@ -493,6 +502,15 @@ impl AssetRegistry {
         &self.revision_hash
     }
 
+    /// Releases build-only caches (zip asset maps, raw tile copies, uncompressed atlas RGBA)
+    /// once `atlas_webp()` and `models_bin()` are encoded for serving/rendering.
+    pub fn release_build_buffers(&mut self) {
+        self.source.clear_caches();
+        self.tiles.clear();
+        self.tiles.shrink_to_fit();
+        self.atlas_rgba = RgbaImage::new(0, 0);
+    }
+
     fn sync_atlas_with_new_tiles(&mut self, prev_tile_count: usize) {
         let capacity = (self.grid_cols * self.grid_rows) as usize;
         if self.tiles.len() > capacity {
@@ -555,14 +573,14 @@ fn encode_webp_lossless(img: &RgbaImage) -> Result<Vec<u8>, AssetError> {
 fn collect_candidate_keys(
     source: &LayeredAssetSource,
     manifest_blocks: &BTreeMap<String, BlockAppearanceEntry>,
-) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
+) -> Vec<String> {
+    let mut core_keys = BTreeSet::new();
     let mut blockstate_bases = BTreeSet::new();
 
     for key in manifest_blocks.keys() {
         let (base, _) = parse_canonical_key(key);
         blockstate_bases.insert(base.to_string());
-        keys.insert(key.clone());
+        core_keys.insert(key.clone());
     }
 
     // Scan overlay pack paths (blockstates first, then Polymer item-block wrappers)
@@ -573,9 +591,9 @@ fn collect_candidate_keys(
         if let Some((ns, name)) = parse_asset_entry(path, "blockstates", ".json") {
             let block_id = format!("{ns}:{name}");
             blockstate_bases.insert(block_id.clone());
-            keys.insert(block_id.clone());
+            core_keys.insert(block_id.clone());
             if let Some(json) = source.read_json(path) {
-                collect_blockstate_variant_keys(&block_id, &json, usize::MAX, &mut keys);
+                collect_blockstate_variant_keys(&block_id, &json, usize::MAX, &mut core_keys);
             }
         }
     }
@@ -596,8 +614,8 @@ fn collect_candidate_keys(
             for name in names {
                 let block_id = format!("minecraft:{name}");
                 blockstate_bases.insert(block_id.clone());
-                keys.insert(block_id.clone());
-                seed_waterlogged_variants(&block_id, &mut keys);
+                core_keys.insert(block_id.clone());
+                seed_waterlogged_variants(&block_id, &mut core_keys);
                 if has_manifest {
                     continue;
                 }
@@ -612,7 +630,7 @@ fn collect_candidate_keys(
                     } else {
                         16
                     };
-                    collect_blockstate_variant_keys(&block_id, &json, cap, &mut keys);
+                    collect_blockstate_variant_keys(&block_id, &json, cap, &mut core_keys);
                 }
             }
         }
@@ -620,8 +638,8 @@ fn collect_candidate_keys(
 
     for &common in COMMON_VANILLA_BLOCKS {
         blockstate_bases.insert(common.to_string());
-        keys.insert(common.to_string());
-        seed_waterlogged_variants(common, &mut keys);
+        core_keys.insert(common.to_string());
+        seed_waterlogged_variants(common, &mut core_keys);
     }
 
     // Register Polymer item-wrapped blocks (e.g. polydecorations:*, tsa:*) not covered by blockstates
@@ -629,7 +647,7 @@ fn collect_candidate_keys(
         if let Some((ns, name)) = parse_asset_entry(path, "items/-/block", ".json") {
             let block_id = format!("{ns}:{name}");
             if blockstate_bases.insert(block_id.clone()) {
-                keys.insert(block_id);
+                core_keys.insert(block_id);
             }
         }
     }
@@ -640,12 +658,51 @@ fn collect_candidate_keys(
         {
             let block_id = format!("{ns}:{name}");
             if blockstate_bases.insert(block_id.clone()) {
-                keys.insert(block_id);
+                core_keys.insert(block_id);
             }
         }
     }
 
-    keys
+    // Register shared client/server mod JAR blockstates after vanilla/overlay so every
+    // vanilla block and every modded base ID gets a model slot before variant expansion.
+    let mut mod_paths: Vec<String> = source.mod_asset_paths().map(str::to_string).collect();
+    mod_paths.sort();
+
+    let mut mod_base_keys = BTreeSet::new();
+    let mut mod_variant_keys = BTreeSet::new();
+    for path in &mod_paths {
+        if let Some((ns, name)) = parse_asset_entry(path, "blockstates", ".json") {
+            let block_id = format!("{ns}:{name}");
+            blockstate_bases.insert(block_id.clone());
+            if !core_keys.contains(&block_id) {
+                mod_base_keys.insert(block_id.clone());
+            }
+            if let Some(json) = source.read_json(path)
+                && json
+                    .get("variants")
+                    .and_then(Value::as_object)
+                    .is_some_and(|v| v.len() <= 8)
+            {
+                collect_blockstate_variant_keys(&block_id, &json, 4, &mut mod_variant_keys);
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(
+        core_keys.len() + mod_base_keys.len() + mod_variant_keys.len(),
+    );
+    ordered.extend(core_keys.iter().cloned());
+    for key in &mod_base_keys {
+        if !core_keys.contains(key) {
+            ordered.push(key.clone());
+        }
+    }
+    for key in mod_variant_keys {
+        if !core_keys.contains(&key) && !mod_base_keys.contains(&key) {
+            ordered.push(key);
+        }
+    }
+    ordered
 }
 
 fn parse_asset_entry<'a>(path: &'a str, kind_prefix: &str, ext: &str) -> Option<(&'a str, &'a str)> {
@@ -1897,6 +1954,54 @@ mod tests {
         let top_only_lut = reg.lookup_lut("minecraft:top_only");
         assert_eq!(top_only_lut.rgba, [140, 200, 90, 255]);
         assert_eq!(top_only_lut.side_rgba, top_only_lut.rgba);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn build_with_mods_resolves_mod_jar_block_and_survives_buffer_release() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_mods_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mods_dir = tmp_dir.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let tex = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([210, 140, 50, 255])));
+        let jar_path = mods_dir.join("create-demo.jar");
+        {
+            let f = std::fs::File::create(&jar_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("assets/create/blockstates/brass_casing.json", opts)
+                .unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"{"variants":{"":{"model":"create:block/brass_casing"}}}"#,
+            )
+            .unwrap();
+            zw.start_file("assets/create/models/block/brass_casing.json", opts)
+                .unwrap();
+            std::io::Write::write_all(
+                &mut zw,
+                br#"{"parent":"minecraft:block/cube_all","textures":{"all":"create:block/brass_casing"}}"#,
+            )
+            .unwrap();
+            zw.start_file("assets/create/textures/block/brass_casing.png", opts)
+                .unwrap();
+            std::io::Write::write_all(&mut zw, &tex).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut reg = AssetRegistry::build_with_mods(None, None, Some(&mods_dir), None).unwrap();
+        reg.release_build_buffers();
+
+        let id = reg.lookup_id("create:brass_casing[facing=north]");
+        assert_ne!(id, 1, "modded block should not fall back to stone");
+        assert_eq!(reg.lut_by_id(id).rgba, [210, 140, 50, 255]);
+        assert!(!reg.atlas_webp().is_empty());
+        assert!(!reg.models_bin().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

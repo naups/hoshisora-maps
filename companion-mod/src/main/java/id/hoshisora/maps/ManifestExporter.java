@@ -66,8 +66,8 @@ public final class ManifestExporter {
 
         for (Block block : BuiltInRegistries.BLOCK) {
             Identifier blockId = BuiltInRegistries.BLOCK.getKey(block);
-            boolean isVanilla = "minecraft".equals(blockId.getNamespace());
-            List<BlockState> states = selectStates(block, isVanilla);
+            boolean isPolymer = block instanceof PolymerBlock;
+            List<BlockState> states = selectStates(block, isPolymer);
             blockCount++;
 
             for (BlockState state : states) {
@@ -78,9 +78,10 @@ public final class ManifestExporter {
             }
         }
 
+        String mcVersion = server.getServerVersion();
         JsonObject root = new JsonObject();
         root.addProperty("schema_version", 1);
-        root.addProperty("mc_version", "26.2");
+        root.addProperty("mc_version", (mcVersion != null && !mcVersion.isBlank()) ? mcVersion : "unknown");
         root.addProperty("generated_at", Instant.now().getEpochSecond());
         root.add("blocks", blocksJson);
 
@@ -102,9 +103,9 @@ public final class ManifestExporter {
         }
     }
 
-    private static List<BlockState> selectStates(Block block, boolean isVanilla) {
+    private static List<BlockState> selectStates(Block block, boolean isPolymer) {
         List<BlockState> all = block.getStateDefinition().getPossibleStates();
-        if (!isVanilla || all.size() <= VANILLA_STATE_THRESHOLD) {
+        if (isPolymer || all.size() <= VANILLA_STATE_THRESHOLD) {
             return all;
         }
         List<BlockState> selected = new ArrayList<>(VANILLA_STATE_SAMPLE_CAP + 1);

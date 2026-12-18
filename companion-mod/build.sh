@@ -3,12 +3,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-MC_DIR="${MC_SERVER_DIR:-/home/nnaup/Server/Game/Hoshisora_26.2}"
-SERVER_JAR="$MC_DIR/versions/26.2/server-26.2.jar"
-FABRIC_API_JAR="$MC_DIR/mods/fabric-api-0.161.0+26.2.jar"
-POLYMER_JAR="$MC_DIR/mods/polymer-bundled-0.17.5+26.2.jar"
+MC_DIR="${MC_SERVER_DIR:-/home/nnaup/Server/Game/MinecraftBaru}"
+if [ -n "${MC_VERSION:-}" ]; then
+  SERVER_JAR="$MC_DIR/versions/${MC_VERSION}/server-${MC_VERSION}.jar"
+else
+  SERVER_JAR="$(find "$MC_DIR/versions" -maxdepth 2 -type f -name 'server-*.jar' | sort -V | tail -n 1)"
+fi
+FABRIC_API_JAR="$(find "$MC_DIR/mods" -maxdepth 1 -type f -name 'fabric-api-*.jar' | sort -V | tail -n 1)"
+POLYMER_JAR="$(find "$MC_DIR/mods" -maxdepth 1 -type f -name 'polymer-bundled-*.jar' | sort -V | tail -n 1)"
 
-rm -rf build/classes build/hoshisora-maps-companion.jar
+for req in SERVER_JAR FABRIC_API_JAR POLYMER_JAR; do
+  if [ -z "${!req}" ] || [ ! -f "${!req}" ]; then
+    echo "ERROR: ${req} not found under ${MC_DIR}" >&2
+    exit 1
+  fi
+done
+
+echo "Building against: $(basename "$SERVER_JAR"), $(basename "$FABRIC_API_JAR"), $(basename "$POLYMER_JAR")"
+
+rm -rf build/deps build/classes build/hoshisora-maps-companion.jar
 mkdir -p build/deps build/classes
 
 unzip -q -j -o "$FABRIC_API_JAR" 'META-INF/jars/*.jar' -d build/deps/

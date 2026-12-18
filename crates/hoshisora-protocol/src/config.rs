@@ -55,10 +55,14 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinecraftConfig {
+    #[serde(default = "default_mc_version")]
+    pub mc_version: String,
     #[serde(default = "default_world_dir")]
     pub world_dir: PathBuf,
     #[serde(default = "default_polymer_pack")]
     pub polymer_pack: PathBuf,
+    #[serde(default)]
+    pub mods_dir: Option<PathBuf>,
     #[serde(default = "default_manifest_path")]
     pub manifest_path: PathBuf,
     #[serde(default = "default_live_socket")]
@@ -70,8 +74,10 @@ pub struct MinecraftConfig {
 impl Default for MinecraftConfig {
     fn default() -> Self {
         Self {
+            mc_version: default_mc_version(),
             world_dir: default_world_dir(),
             polymer_pack: default_polymer_pack(),
+            mods_dir: None,
             manifest_path: default_manifest_path(),
             live_socket: default_live_socket(),
             dimensions: default_dimensions(),
@@ -135,6 +141,9 @@ fn default_data_dir() -> PathBuf {
 fn default_assets_cache_dir() -> PathBuf {
     PathBuf::from("assets-cache")
 }
+fn default_mc_version() -> String {
+    "26.2".into()
+}
 fn default_world_dir() -> PathBuf {
     PathBuf::from("/home/nnaup/Server/Game/Hoshisora_26.2/world")
 }
@@ -191,7 +200,29 @@ mod tests {
         assert_eq!(cfg.render.lod_cache_mb, 256);
         assert_eq!(cfg.render.max_3d_chunk_radius, 8);
         assert_eq!(cfg.ui, UiConfig::default());
+        assert_eq!(cfg.minecraft.mc_version, "26.2");
+        assert!(cfg.minecraft.mods_dir.is_none());
         assert_eq!(cfg.minecraft.dimensions.len(), 3);
+    }
+
+    #[test]
+    fn parse_custom_mc_version_mods_dir_and_no_companion() {
+        let raw = r#"
+[minecraft]
+mc_version = "26.3"
+world_dir = "/srv/mc/world"
+mods_dir = "/srv/mc/mods"
+polymer_pack = ""
+manifest_path = ""
+live_socket = ""
+"#;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.minecraft.mc_version, "26.3");
+        assert_eq!(cfg.minecraft.world_dir, PathBuf::from("/srv/mc/world"));
+        assert_eq!(cfg.minecraft.mods_dir, Some(PathBuf::from("/srv/mc/mods")));
+        assert!(cfg.minecraft.polymer_pack.as_os_str().is_empty());
+        assert!(cfg.minecraft.manifest_path.as_os_str().is_empty());
+        assert!(cfg.minecraft.live_socket.as_os_str().is_empty());
     }
 
     #[test]

@@ -6,15 +6,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-/// Layered resourcepack reader: overlay Polymer zip in memory (priority 1) over vanilla cache dir (priority 2).
+/// Layered resourcepack reader: Polymer zip (priority 1) > mod JARs (priority 2) > vanilla cache dir (priority 3).
 #[derive(Debug, Default)]
 pub struct LayeredAssetSource {
     overlay: HashMap<String, Vec<u8>>,
+    mod_assets: HashMap<String, Vec<u8>>,
     vanilla_dir: Option<PathBuf>,
 }
 
 impl LayeredAssetSource {
     pub fn open(vanilla_dir: Option<&Path>, polymer_pack: Option<&Path>) -> Result<Self, AssetError> {
+        Self::open_with_mods(vanilla_dir, polymer_pack, None)
+    }
+
+    pub fn open_with_mods(
+        vanilla_dir: Option<&Path>,
+        polymer_pack: Option<&Path>,
+        mods_dir: Option<&Path>,
+    ) -> Result<Self, AssetError> {
         let mut overlay = HashMap::new();
         if let Some(pack_path) = polymer_pack {
             let file = File::open(pack_path)?;
@@ -38,8 +47,16 @@ impl LayeredAssetSource {
             }
         }
 
+        let mut mod_assets = HashMap::new();
+        if let Some(dir) = mods_dir
+            && dir.is_dir()
+        {
+            load_mods_dir_assets(dir, &mut mod_assets)?;
+        }
+
         Ok(Self {
             overlay,
+            mod_assets,
             vanilla_dir: vanilla_dir.map(Path::to_path_buf),
         })
     }
@@ -47,6 +64,7 @@ impl LayeredAssetSource {
     pub fn from_overlay_map(overlay: HashMap<String, Vec<u8>>, vanilla_dir: Option<&Path>) -> Self {
         Self {
             overlay,
+            mod_assets: HashMap::new(),
             vanilla_dir: vanilla_dir.map(Path::to_path_buf),
         }
     }
@@ -55,6 +73,9 @@ impl LayeredAssetSource {
     pub fn read_bytes(&self, rel_path: &str) -> Option<Cow<'_, [u8]>> {
         let clean = sanitize_rel_path(rel_path)?;
         if let Some(bytes) = self.overlay.get(&clean) {
+            return Some(Cow::Borrowed(bytes.as_slice()));
+        }
+        if let Some(bytes) = self.mod_assets.get(&clean) {
             return Some(Cow::Borrowed(bytes.as_slice()));
         }
         let dir = self.vanilla_dir.as_ref()?;
@@ -83,7 +104,7 @@ impl LayeredAssetSource {
         let Some(clean) = sanitize_rel_path(rel_path) else {
             return false;
         };
-        if self.overlay.contains_key(&clean) {
+        if self.overlay.contains_key(&clean) || self.mod_assets.contains_key(&clean) {
             return true;
         }
         self.vanilla_dir
@@ -95,10 +116,96 @@ impl LayeredAssetSource {
         self.overlay.keys().map(String::as_str)
     }
 
+    pub fn mod_asset_paths(&self) -> impl Iterator<Item = &str> {
+        self.mod_assets.keys().map(String::as_str)
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.overlay.clear();
+        self.overlay.shrink_to_fit();
+        self.mod_assets.clear();
+        self.mod_assets.shrink_to_fit();
+    }
+
     #[must_use]
     pub fn vanilla_dir(&self) -> Option<&Path> {
         self.vanilla_dir.as_deref()
     }
+}
+
+fn is_mod_block_asset(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("assets/") else {
+        return false;
+    };
+    let Some((ns, sub)) = rest.split_once('/') else {
+        return false;
+    };
+    if ns.is_empty() {
+        return false;
+    }
+    (sub.starts_with("blockstates/") && sub.ends_with(".json"))
+        || (sub.starts_with("models/") && sub.ends_with(".json"))
+        || ((sub.starts_with("textures/block/")
+            || sub.starts_with("textures/item/")
+            || sub.starts_with("textures/entity/")
+            || sub.starts_with("textures/colormap/"))
+            && sub.ends_with(".png"))
+}
+
+fn load_mods_dir_assets(
+    mods_dir: &Path,
+    out: &mut HashMap<String, Vec<u8>>,
+) -> Result<(), AssetError> {
+    let mut jars: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(mods_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let is_jar = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+        if is_jar && entry.file_type()?.is_file() {
+            jars.push(path);
+        }
+    }
+    jars.sort();
+
+    for jar_path in jars {
+        let file = match File::open(&jar_path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!("skipping unreadable mod jar {}: {e}", jar_path.display());
+                continue;
+            }
+        };
+        let mut archive = match ZipArchive::new(file) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("skipping invalid mod jar {}: {e}", jar_path.display());
+                continue;
+            }
+        };
+        for idx in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(idx) else {
+                continue;
+            };
+            if entry.is_dir() || entry.size() > 8 * 1024 * 1024 {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let key = normalize_rel_path(&enclosed.to_string_lossy());
+            if !is_mod_block_asset(&key) {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry.read_to_end(&mut buf).is_ok() {
+                out.insert(key, buf);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Converts `(kind, id, ext)` into `"assets/<ns>/<kind>/<path>.<ext>"`.
@@ -225,6 +332,61 @@ mod tests {
         assert!(src.read_bytes("/etc/passwd").is_none());
         assert!(src.read_vanilla_json("../secret").is_none());
         assert!(src.read_vanilla_json("/etc/passwd").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_with_mods_loads_block_assets_and_respects_priority() {
+        let base = std::env::temp_dir().join(format!("hoshisora_mods_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mods_dir = base.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let jar_path = mods_dir.join("sample-mod.jar");
+        {
+            let f = File::create(&jar_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("assets/demo/blockstates/crate.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"variants":{"":{"model":"demo:block/crate"}}}"#)
+                .unwrap();
+            zw.start_file("assets/demo/models/block/crate.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"source":"mod"}"#).unwrap();
+            zw.start_file("assets/demo/sounds/click.ogg", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"ignored-sound").unwrap();
+            zw.start_file("com/example/Mod.class", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"ignored-class").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let pack_path = base.join("overlay.zip");
+        {
+            let f = File::create(&pack_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("assets/demo/models/block/crate.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"source":"polymer"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let src = LayeredAssetSource::open_with_mods(None, Some(&pack_path), Some(&mods_dir)).unwrap();
+        assert!(src.contains("assets/demo/blockstates/crate.json"));
+        assert!(!src.contains("assets/demo/sounds/click.ogg"));
+        assert!(!src.contains("com/example/Mod.class"));
+        assert_eq!(
+            src.read_json("assets/demo/models/block/crate.json").unwrap()["source"],
+            "polymer"
+        );
+
+        let src_no_pack = LayeredAssetSource::open_with_mods(None, None, Some(&mods_dir)).unwrap();
+        assert_eq!(
+            src_no_pack.read_json("assets/demo/models/block/crate.json").unwrap()["source"],
+            "mod"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

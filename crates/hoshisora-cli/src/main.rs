@@ -14,8 +14,6 @@ use tracing_subscriber::EnvFilter;
 
 type DynError = Box<dyn std::error::Error + Send + Sync>;
 
-const MC_VERSION: &str = "26.2";
-
 #[derive(Parser)]
 #[command(
     name = "hoshisora-maps",
@@ -33,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Download/cache vanilla 26.2 assets and build Polymer atlas.webp & models.bin
+    /// Download/cache configured Minecraft vanilla assets and build atlas.webp & models.bin
     SetupAssets,
     /// Render 2D map tiles for configured dimensions
     Render {
@@ -152,7 +150,7 @@ fn load_config(explicit_path: Option<&Path>) -> Result<AppConfig, DynError> {
 }
 
 fn build_asset_registry(cfg: &AppConfig, vanilla_override: Option<&Path>) -> Result<AssetRegistry, DynError> {
-    let default_vanilla = cfg.server.assets_cache_dir.join(MC_VERSION);
+    let default_vanilla = cfg.server.assets_cache_dir.join(&cfg.minecraft.mc_version);
     let vanilla_dir = vanilla_override
         .map(Path::to_path_buf)
         .or_else(|| default_vanilla.join("assets").is_dir().then_some(default_vanilla));
@@ -162,6 +160,12 @@ fn build_asset_registry(cfg: &AppConfig, vanilla_override: Option<&Path>) -> Res
         .polymer_pack
         .is_file()
         .then_some(cfg.minecraft.polymer_pack.as_path());
+
+    let mods_opt = cfg
+        .minecraft
+        .mods_dir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir());
 
     let manifest: Option<BlockAppearanceManifest> = if cfg.minecraft.manifest_path.is_file() {
         let raw = std::fs::read_to_string(&cfg.minecraft.manifest_path).map_err(|e| {
@@ -180,15 +184,19 @@ fn build_asset_registry(cfg: &AppConfig, vanilla_override: Option<&Path>) -> Res
         None
     };
 
-    Ok(AssetRegistry::build(
+    let mut registry = AssetRegistry::build_with_mods(
         vanilla_dir.as_deref(),
         pack_opt,
+        mods_opt,
         manifest.as_ref(),
-    )?)
+    )?;
+    registry.release_build_buffers();
+    Ok(registry)
 }
 
 async fn cmd_setup_assets(cfg: &AppConfig) -> Result<(), DynError> {
-    let vanilla_dir = ensure_vanilla_assets(&cfg.server.assets_cache_dir, MC_VERSION).await?;
+    let vanilla_dir =
+        ensure_vanilla_assets(&cfg.server.assets_cache_dir, &cfg.minecraft.mc_version).await?;
     let cfg_clone = cfg.clone();
     let registry = tokio::task::spawn_blocking(move || {
         build_asset_registry(&cfg_clone, Some(&vanilla_dir))
@@ -274,21 +282,25 @@ async fn cmd_serve(cfg: AppConfig) -> Result<(), DynError> {
         Arc::new(tokio::task::spawn_blocking(move || build_asset_registry(&cfg_clone, None)).await??);
     let live = LiveStateInner::new_shared();
 
-    let uds_handle = match spawn_uds_listener(cfg.minecraft.live_socket.clone(), Arc::clone(&live))
-    {
-        Ok(h) => {
-            tracing::info!(
-                "listening for live companion frames on {}",
-                cfg.minecraft.live_socket.display()
-            );
-            Some(h)
-        }
-        Err(e) => {
-            tracing::warn!(
-                "failed to bind live UDS socket {}: {e}; live player updates disabled",
-                cfg.minecraft.live_socket.display()
-            );
-            None
+    let uds_handle = if cfg.minecraft.live_socket.as_os_str().is_empty() {
+        tracing::info!("live_socket disabled; running without companion mod");
+        None
+    } else {
+        match spawn_uds_listener(cfg.minecraft.live_socket.clone(), Arc::clone(&live)) {
+            Ok(h) => {
+                tracing::info!(
+                    "listening for live companion frames on {}",
+                    cfg.minecraft.live_socket.display()
+                );
+                Some(h)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "failed to bind live UDS socket {}: {e}; live player updates disabled",
+                    cfg.minecraft.live_socket.display()
+                );
+                None
+            }
         }
     };
 
@@ -403,8 +415,8 @@ async fn shutdown_signal() {
 fn cmd_doctor(cfg: &AppConfig) {
     println!("Hoshisora Maps Doctor");
     println!(
-        "  bind={} base_path={}",
-        cfg.server.bind, cfg.server.base_path
+        "  bind={} base_path={} mc_version={}",
+        cfg.server.bind, cfg.server.base_path, cfg.minecraft.mc_version
     );
     print_path_check("world_dir", &cfg.minecraft.world_dir, true);
 
@@ -421,9 +433,38 @@ fn cmd_doctor(cfg: &AppConfig) {
         );
     }
 
-    print_path_check("polymer_pack", &cfg.minecraft.polymer_pack, false);
+    if cfg.minecraft.polymer_pack.as_os_str().is_empty() {
+        println!("  [INFO] polymer_pack: disabled");
+    } else {
+        print_path_check("polymer_pack", &cfg.minecraft.polymer_pack, false);
+    }
 
-    if cfg.minecraft.manifest_path.is_file() {
+    match cfg.minecraft.mods_dir.as_deref() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            if dir.is_dir() {
+                let jar_count = std::fs::read_dir(dir)
+                    .map(|rd| {
+                        rd.filter_map(Result::ok)
+                            .filter(|e| {
+                                e.path()
+                                    .extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                println!("  [OK] mods_dir: {} ({jar_count} .jar files)", dir.display());
+            } else {
+                println!("  [WARN] mods_dir: {} (missing)", dir.display());
+            }
+        }
+        _ => println!("  [INFO] mods_dir: disabled"),
+    }
+
+    if cfg.minecraft.manifest_path.as_os_str().is_empty() {
+        println!("  [INFO] manifest_path: disabled");
+    } else if cfg.minecraft.manifest_path.is_file() {
         let detail = match std::fs::read_to_string(&cfg.minecraft.manifest_path)
             .ok()
             .and_then(|s| serde_json::from_str::<BlockAppearanceManifest>(&s).ok())
@@ -442,12 +483,13 @@ fn cmd_doctor(cfg: &AppConfig) {
         );
     }
 
-    let vanilla_26_2 = cfg.server.assets_cache_dir.join(MC_VERSION);
-    let vanilla_ok = vanilla_26_2.join(".complete").is_file() || vanilla_26_2.join("assets").is_dir();
+    let mc_ver = &cfg.minecraft.mc_version;
+    let vanilla_dir = cfg.server.assets_cache_dir.join(mc_ver);
+    let vanilla_ok = vanilla_dir.join(".complete").is_file() || vanilla_dir.join("assets").is_dir();
     println!(
-        "  [{}] assets-cache/{MC_VERSION}: {}",
+        "  [{}] assets-cache/{mc_ver}: {}",
         if vanilla_ok { "OK" } else { "WARN" },
-        vanilla_26_2.display()
+        vanilla_dir.display()
     );
 
     print_path_check("data_dir", &cfg.server.data_dir, true);
@@ -465,17 +507,21 @@ fn cmd_doctor(cfg: &AppConfig) {
         }
     }
 
-    let sock_parent_ok = cfg
-        .minecraft
-        .live_socket
-        .parent()
-        .is_some_and(Path::is_dir);
-    println!(
-        "  [{}] live_socket parent: {} (socket exists: {})",
-        if sock_parent_ok { "OK" } else { "WARN" },
-        cfg.minecraft.live_socket.display(),
-        cfg.minecraft.live_socket.exists()
-    );
+    if cfg.minecraft.live_socket.as_os_str().is_empty() {
+        println!("  [INFO] live_socket: disabled");
+    } else {
+        let sock_parent_ok = cfg
+            .minecraft
+            .live_socket
+            .parent()
+            .is_some_and(Path::is_dir);
+        println!(
+            "  [{}] live_socket parent: {} (socket exists: {})",
+            if sock_parent_ok { "OK" } else { "WARN" },
+            cfg.minecraft.live_socket.display(),
+            cfg.minecraft.live_socket.exists()
+        );
+    }
 
     if let Some((avail_mib, total_mib)) = read_meminfo_mib() {
         println!("  [INFO] system memory: {avail_mib} MiB available / {total_mib} MiB total");

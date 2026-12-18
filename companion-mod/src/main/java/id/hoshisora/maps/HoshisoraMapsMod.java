@@ -36,7 +36,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Entrypoint for Hoshisora Maps Companion (MC 26.2 Fabric server mod).
+ * Entrypoint for Hoshisora Maps Companion (Fabric server mod).
  */
 public final class HoshisoraMapsMod implements DedicatedServerModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("hoshisora-maps-companion");
