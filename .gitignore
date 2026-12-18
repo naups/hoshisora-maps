@@ -59,3 +59,6 @@ config.*.toml
 !.env.example
 .DS_Store
 
+
+# Deployment backups
+/_backup_v2pre_*/
