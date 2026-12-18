@@ -316,7 +316,7 @@ pub struct DimensionMeta {
     pub max_zoom: i8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AtlasMeta {
     #[serde(default)]
     pub atlas_width: u32,
