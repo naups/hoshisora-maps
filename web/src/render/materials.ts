@@ -61,7 +61,7 @@ export function createMaterials(
   const uFogEnabled = uniform(0);
   const uCutY = uniform(1e6);
 
-  const localUv = attribute('uv', 'vec2');
+  const localUv = attribute('uv', 'vec2').mul(16.0);
   const rect = attribute('rect', 'vec4');
   const tint = attribute('tint', 'vec4');
   const flags = attribute('flags', 'float');

@@ -3,7 +3,7 @@ import type { AtlasMeta, ControlMode, QualityPreset } from '../types';
 import { computeCameraPose, intersectRayAabb, qualityDprCap } from '../lod/plan';
 import type { LightingResult } from '../lod/plan';
 import type { MeshPayload } from '../lod/stream';
-import { createMeshGeometry } from './geometry';
+import { createMeshGeometry, releaseGeometryCpu } from './geometry';
 import { createMaterials, type Materials } from './materials';
 
 export interface CameraSnapshot {
@@ -35,6 +35,7 @@ export class SceneRenderer {
   private materials: Materials | null = null;
   private canvas: HTMLCanvasElement;
   private meshes = new Map<string, { object: THREE.Mesh; bounds: Float32Array }>();
+  private pendingCpuRelease = new Set<THREE.BufferGeometry>();
   private quality: QualityPreset;
   private width = 0;
   private height = 0;
@@ -155,6 +156,7 @@ export class SceneRenderer {
     object.frustumCulled = true;
     this.scene.add(object);
     this.meshes.set(key, { object, bounds: new Float32Array(mesh.bounds) });
+    this.pendingCpuRelease.add(geometry);
   }
 
   removeMesh(key: string): void {
@@ -200,6 +202,10 @@ export class SceneRenderer {
     const bg = this.scene.background as THREE.Color;
     bg.setRGB(lighting.sky[0], lighting.sky[1], lighting.sky[2]);
     renderer.render(this.scene, this.camera);
+    if (this.pendingCpuRelease.size > 0) {
+      for (const geo of this.pendingCpuRelease) releaseGeometryCpu(geo);
+      this.pendingCpuRelease.clear();
+    }
   }
 
   writeViewProj(out: Float32Array): Float32Array {
