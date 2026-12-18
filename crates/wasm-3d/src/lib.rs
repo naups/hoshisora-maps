@@ -181,7 +181,7 @@ impl MeshEngine {
     }
 
     pub fn has_lod(&self, level: u8, sx: i32, sz: i32) -> bool {
-        self.has_lod(level, sx, sz)
+        self.lod_cache.contains_key(&(level, sx, sz))
     }
 
     pub fn lod_cache_len(&self) -> usize {

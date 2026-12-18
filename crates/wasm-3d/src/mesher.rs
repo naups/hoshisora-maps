@@ -113,6 +113,7 @@ pub struct MeshBuffers {
 }
 
 impl MeshBuffers {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_quad_raw(
         &mut self,
         positions: [[f32; 3]; 4],
