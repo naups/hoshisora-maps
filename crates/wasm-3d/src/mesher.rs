@@ -1,10 +1,11 @@
 use hoshisora_protocol::{
     AIR_MODEL_ID, AtlasModelsBin, BlockModelDef, FaceUv, FilteredChunkShell, FilteredSection,
-    HIDDEN_SOLID_MODEL_ID, ModelCuboid, RenderPass, TintKind,
+    HIDDEN_SOLID_MODEL_ID, HM2_FLAG_CUTOUT, HM2_FLAG_WATER, HM2_FLOATS_PER_VERTEX, ModelCuboid,
+    RenderPass, TintKind,
 };
 use std::collections::HashMap;
 
-pub const FLOATS_PER_VERTEX: usize = 12;
+pub const FLOATS_PER_VERTEX: usize = HM2_FLOATS_PER_VERTEX;
 const MAX_WATER_DEPTH: u8 = 12;
 const AO_CURVE: [f32; 4] = [1.0, 0.78, 0.58, 0.42];
 const DEFAULT_GRASS_RGB: [u8; 3] = [0x91, 0xBD, 0x59];
@@ -98,7 +99,7 @@ pub(crate) const FACE_SPECS: [FaceSpec; 6] = [
     },
 ];
 
-/// Interleaved mesh buffers (`12 f32` per vertex: `[x, y, z, local_u, local_v, u0, v0, du, dv, r, g, b]`).
+/// Interleaved mesh buffers (`14 f32` per vertex: `[x, y, z, local_u, local_v, u0, v0, du, dv, r, g, b, a, flags]`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeshBuffers {
     pub vertices: Vec<f32>,
@@ -118,6 +119,8 @@ impl MeshBuffers {
         local_uvs: [[f32; 2]; 4],
         tile_rect: [f32; 4],
         tints: [[f32; 3]; 4],
+        tint_alpha: f32,
+        flags: f32,
         flip_diag: bool,
     ) {
         let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
@@ -155,6 +158,8 @@ impl MeshBuffers {
                 t[0],
                 t[1],
                 t[2],
+                tint_alpha,
+                flags,
             ]);
         }
         if flip_diag {
@@ -172,6 +177,7 @@ impl MeshBuffers {
         face_uv: &FaceUv,
         uv_scale: [f32; 2],
         tints: [[f32; 3]; 4],
+        flags: f32,
         flip_diag: bool,
     ) {
         let [w, h] = uv_scale;
@@ -182,7 +188,7 @@ impl MeshBuffers {
             face_uv.u1 - face_uv.u0,
             face_uv.v1 - face_uv.v0,
         ];
-        self.push_quad_raw(positions, local_uvs, tile_rect, tints, flip_diag);
+        self.push_quad_raw(positions, local_uvs, tile_rect, tints, 1.0, flags, flip_diag);
     }
 
     fn append(&mut self, other: &MeshBuffers) {
@@ -211,6 +217,14 @@ pub(crate) struct PassBuckets {
     pub(crate) opaque: MeshBuffers,
     pub(crate) cutout: MeshBuffers,
     pub(crate) translucent: MeshBuffers,
+}
+
+fn pass_flags(pass: RenderPass) -> f32 {
+    match pass {
+        RenderPass::Opaque => 0.0,
+        RenderPass::Cutout => HM2_FLAG_CUTOUT,
+        RenderPass::Translucent => HM2_FLAG_WATER,
+    }
 }
 
 impl PassBuckets {
@@ -674,6 +688,7 @@ fn mesh_section_greedy(
                         face_uv,
                         [w as f32, h as f32],
                         tints,
+                        pass_flags(cell.pass),
                         flip,
                     );
 
@@ -731,6 +746,7 @@ fn mesh_section_custom(
                         model,
                         cuboid,
                         is_unit_overlay,
+                        cuboid_pass,
                         [wx, wy, wz],
                         [lx, ly, lz],
                         buckets.for_pass_mut(cuboid_pass),
@@ -793,7 +809,14 @@ fn emit_submerged_water_surfaces(
         let max_pt = [wx as f32 + 1.0, wy as f32 + top_y, wz as f32 + 1.0];
         let positions = box_face_positions(spec.corners, min_pt, max_pt);
         let tints = corner_tints(water_rgb, spec.shade, [0; 4], [sky; 4], [block; 4]);
-        out.push_quad(positions, &water_uvs[face_idx], [1.0, 1.0], tints, false);
+        out.push_quad(
+            positions,
+            &water_uvs[face_idx],
+            [1.0, 1.0],
+            tints,
+            HM2_FLAG_WATER,
+            false,
+        );
     };
 
     if !above_water && !above_opaque {
@@ -816,6 +839,7 @@ fn emit_custom_cuboid(
     model: &BlockModelDef,
     cuboid: &ModelCuboid,
     is_unit_overlay: bool,
+    pass: RenderPass,
     world: [i32; 3],
     local: [usize; 3],
     out: &mut MeshBuffers,
@@ -922,7 +946,7 @@ fn emit_custom_cuboid(
 
         let tints = corner_tints(biome_rgb, shade, ao, [sky; 4], [block; 4]);
         let flip = should_flip_diagonal(ao);
-        out.push_quad(positions, face_uv, [1.0, 1.0], tints, flip);
+        out.push_quad(positions, face_uv, [1.0, 1.0], tints, pass_flags(pass), flip);
     }
 }
 
@@ -1428,6 +1452,7 @@ mod tests {
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.opaque_index_count, 6);
         assert_eq!(mesh.cutout_index_count, 0);
+        assert_eq!(&mesh.vertices[12..14], &[1.0, 0.0]);
 
         // Case 2: Pure HIDDEN_SOLID_MODEL_ID chunk emits 0 faces.
         let mut hidden_sec = empty_section(0);
@@ -1674,6 +1699,11 @@ mod tests {
             let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
             assert!((1.0..=2.0).contains(&x));
         }
+        for (block, expected_flags) in [(0usize, 0.0), (24, HM2_FLAG_CUTOUT), (48, HM2_FLAG_WATER)] {
+            let base = block * FLOATS_PER_VERTEX;
+            assert_eq!(mesh.vertices[base + 12], 1.0);
+            assert_eq!(mesh.vertices[base + 13], expected_flags);
+        }
     }
 
     #[test]
@@ -1886,6 +1916,9 @@ mod tests {
             let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
             assert!((10.0..=15.0).contains(&x));
         }
+        assert_eq!(mesh.vertices[13], 0.0);
+        assert_eq!(mesh.vertices[mesh.indices[op_end] as usize * FLOATS_PER_VERTEX + 13], HM2_FLAG_CUTOUT);
+        assert_eq!(mesh.vertices[mesh.indices[cut_end] as usize * FLOATS_PER_VERTEX + 13], HM2_FLAG_WATER);
     }
 
     #[test]
@@ -2403,7 +2436,7 @@ mod tests {
             }],
         );
         let trans_start_b = (mesh_b.opaque_index_count + mesh_b.cutout_index_count) as usize;
-        let trans_quads_b: Vec<[[f32; 12]; 4]> = mesh_b.indices[trans_start_b..]
+        let trans_quads_b: Vec<[[f32; FLOATS_PER_VERTEX]; 4]> = mesh_b.indices[trans_start_b..]
             .chunks_exact(6)
             .map(|tri| {
                 [0, 1, 2, 5].map(|k| {
@@ -2428,6 +2461,8 @@ mod tests {
                 .collect();
             assert_eq!(tops.len(), 1);
             assert_eq!(&tops[0][0][5..9], &[0.5, 0.5, 0.25, 0.25]);
+            assert_eq!(tops[0][0][12], 1.0);
+            assert_eq!(tops[0][0][13], HM2_FLAG_WATER);
             // Biome water tint: blue > green > red.
             assert!(tops[0][0][11] > tops[0][0][10] && tops[0][0][10] > tops[0][0][9]);
         }

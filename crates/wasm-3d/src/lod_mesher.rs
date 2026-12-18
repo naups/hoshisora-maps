@@ -2,8 +2,9 @@ use crate::mesher::{
     FACE_SPECS, MeshBuffers, PassBuckets, box_face_positions, light_level_curve,
 };
 use hoshisora_protocol::{
-    LOD_AIR_IDX, LOD_FLAG_CUTOUT, LOD_FLAG_EMISSIVE, LOD_FLAG_OPAQUE, LOD_FLAG_WATER,
-    LOD_HIDDEN_IDX, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection, LodSlice, RenderPass,
+    HM2_FLAG_EMISSIVE, HM2_FLAG_LOD_QUAD, HM2_FLAG_WATER, LOD_AIR_IDX, LOD_FLAG_CUTOUT,
+    LOD_FLAG_EMISSIVE, LOD_FLAG_OPAQUE, LOD_FLAG_WATER, LOD_HIDDEN_IDX, LOD_SECTION_XZ,
+    LOD_SLICE_Y, LodMaterial, LodSection, LodSlice, RenderPass,
 };
 
 const SLICE_VOXELS: usize = LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y;
@@ -105,30 +106,6 @@ impl<'a> NeighborLookups<'a> {
     }
 }
 
-struct LodClip {
-    s: i32,
-    half_s: i32,
-    wx_sec: i32,
-    wz_sec: i32,
-    min_x: i32,
-    max_x: i32,
-    min_z: i32,
-    max_z: i32,
-    active: bool,
-}
-
-impl LodClip {
-    #[inline]
-    fn contains_cell(&self, lx: i32, lz: i32) -> bool {
-        if !self.active {
-            return false;
-        }
-        let cx = self.wx_sec + lx * self.s + self.half_s;
-        let cz = self.wz_sec + lz * self.s + self.half_s;
-        cx >= self.min_x && cx < self.max_x && cz >= self.min_z && cz < self.max_z
-    }
-}
-
 enum NeighborState<'a> {
     MissingSection,
     Cell {
@@ -136,49 +113,26 @@ enum NeighborState<'a> {
         mat: Option<&'a LodMaterial>,
         light: u8,
         top_sub: u8,
-        clipped: bool,
     },
 }
 
-/// Meshes a single `LodSection` into `Opaque` + `Translucent` interleaved buffers,
-/// excluding voxels whose footprint center lies within `[clip_min_x, clip_max_x) × [clip_min_z, clip_max_z)`.
+/// Meshes a single `LodSection` into `Opaque` + `Translucent` interleaved buffers.
 #[must_use]
-pub fn mesh_lod_section(
-    section: &LodSection,
-    clip_min_x: i32,
-    clip_max_x: i32,
-    clip_min_z: i32,
-    clip_max_z: i32,
-) -> MeshBuffers {
-    mesh_lod_section_with_neighbors(
-        section,
-        LodNeighbors::default(),
-        clip_min_x,
-        clip_max_x,
-        clip_min_z,
-        clip_max_z,
-        0,
-    )
+pub fn mesh_lod_section(section: &LodSection) -> MeshBuffers {
+    mesh_lod_section_with_neighbors(section, LodNeighbors::default())
 }
 
-/// Meshes a `LodSection` with optional cardinal neighbors for cross-section face culling,
-/// inner world-space clip exclusion, and 16×16 quadrant masking (`quad_mask` bits `0..=3`).
+/// Meshes a `LodSection` with optional cardinal neighbors for cross-section face culling.
 #[must_use]
 pub fn mesh_lod_section_with_neighbors(
     section: &LodSection,
     neighbors: LodNeighbors<'_>,
-    clip_min_x: i32,
-    clip_max_x: i32,
-    clip_min_z: i32,
-    clip_max_z: i32,
-    quad_mask: u8,
 ) -> MeshBuffers {
-    if section.slices.is_empty() || section.level > 16 || (quad_mask & 0x0F) == 0x0F {
+    if section.slices.is_empty() || section.level > 16 {
         return MeshBuffers::default();
     }
 
     let s = 1i32 << section.level;
-    let half_s = s >> 1;
     let step_y = (s / 16).max(1) as f32;
     let max_sub = s.min(16) as u8;
     let wx_sec = section
@@ -189,29 +143,6 @@ pub fn mesh_lod_section_with_neighbors(
         .sz
         .saturating_mul(LOD_SECTION_XZ as i32)
         .saturating_mul(s);
-
-    let clip = LodClip {
-        s,
-        half_s,
-        wx_sec,
-        wz_sec,
-        min_x: clip_min_x,
-        max_x: clip_max_x,
-        min_z: clip_min_z,
-        max_z: clip_max_z,
-        active: clip_min_x < clip_max_x && clip_min_z < clip_max_z,
-    };
-
-    let mut clipped_xz = [false; LOD_SECTION_XZ * LOD_SECTION_XZ];
-    for lz in 0..LOD_SECTION_XZ {
-        let qz = usize::from(lz >= LOD_SECTION_XZ / 2);
-        for lx in 0..LOD_SECTION_XZ {
-            let qx = usize::from(lx >= LOD_SECTION_XZ / 2);
-            let q_masked = (quad_mask & (1u8 << (qz * 2 + qx))) != 0;
-            clipped_xz[lz * LOD_SECTION_XZ + lx] =
-                q_masked || clip.contains_cell(lx as i32, lz as i32);
-        }
-    }
 
     let self_lookup = LodLookup::new(section);
     let nbrs = NeighborLookups::new(neighbors);
@@ -243,9 +174,6 @@ pub fn mesh_lod_section_with_neighbors(
                 for iv in 0..v_len {
                     for iu in 0..u_len {
                         let (lx, ly, lz) = lod_slice_to_local(face_idx, slice_pos, iu, iv);
-                        if clipped_xz[lz * LOD_SECTION_XZ + lx] {
-                            continue;
-                        }
                         let idx = ly * LOD_SECTION_XZ * LOD_SECTION_XZ + lz * LOD_SECTION_XZ + lx;
                         let voxel_idx = slice.voxel_indices[idx];
                         if voxel_idx < 2 {
@@ -269,8 +197,6 @@ pub fn mesh_lod_section_with_neighbors(
                         let nbr_light = match neighbor_state(
                             &self_lookup,
                             &nbrs,
-                            &clip,
-                            &clipped_xz,
                             slice,
                             [lx, ly, lz],
                             spec.normal,
@@ -293,7 +219,6 @@ pub fn mesh_lod_section_with_neighbors(
                                 mat: nbr_mat,
                                 light,
                                 top_sub: nbr_top_sub,
-                                clipped,
                             } => {
                                 let culled = is_face_culled(mat, face_idx, nbr_idx, nbr_mat)
                                     && (face_idx != 1 || self_top_sub >= max_sub)
@@ -307,23 +232,9 @@ pub fn mesh_lod_section_with_neighbors(
                                     {
                                         y_bot_sub = nbr_top_sub as i8;
                                         y_top_sub = self_top_sub;
-                                    } else if clipped
-                                        && face_idx >= 2
-                                        && (mat.flags & LOD_FLAG_OPAQUE) != 0
-                                        && !is_above_opaque_or_hidden(&self_lookup, slice, lx, ly, lz)
-                                    {
-                                        y_bot_sub = -(max_sub as i8);
-                                        y_top_sub = self_top_sub;
                                     } else {
                                         continue;
                                     }
-                                } else if clipped
-                                    && face_idx >= 2
-                                    && (mat.flags & LOD_FLAG_OPAQUE) != 0
-                                    && !is_above_opaque_or_hidden(&self_lookup, slice, lx, ly, lz)
-                                    && !is_below_opaque_or_hidden(&self_lookup, slice, lx, ly, lz)
-                                {
-                                    y_bot_sub = -(max_sub as i8);
                                 }
                                 light
                             }
@@ -429,11 +340,20 @@ pub fn mesh_lod_section_with_neighbors(
                         } else {
                             RenderPass::Opaque
                         };
+                        let mut flags = HM2_FLAG_LOD_QUAD;
+                        if pass == RenderPass::Translucent {
+                            flags += HM2_FLAG_WATER;
+                        }
+                        if (mat.flags & LOD_FLAG_EMISSIVE) != 0 {
+                            flags += HM2_FLAG_EMISSIVE;
+                        }
                         buckets.for_pass_mut(pass).push_quad_raw(
                             positions,
                             [[alpha, light_factor]; 4],
                             [0.0; 4],
                             [tint; 4],
+                            alpha,
+                            flags,
                             false,
                         );
 
@@ -583,44 +503,6 @@ fn is_above_opaque_or_hidden(
                 .is_some_and(|m| (m.flags & LOD_FLAG_OPAQUE) != 0))
 }
 
-fn below_voxel_idx(
-    lookup: &LodLookup<'_>,
-    slice: &LodSlice,
-    lx: usize,
-    ly: usize,
-    lz: usize,
-) -> u16 {
-    if ly > 0 {
-        let idx = (ly - 1) * LOD_SECTION_XZ * LOD_SECTION_XZ + lz * LOD_SECTION_XZ + lx;
-        slice.voxel_indices[idx]
-    } else {
-        let idx = (LOD_SLICE_Y - 1) * LOD_SECTION_XZ * LOD_SECTION_XZ + lz * LOD_SECTION_XZ + lx;
-        match slice.slice_y.checked_sub(1).and_then(|y| lookup.slice_at(y)) {
-            Some(below_slice) if below_slice.voxel_indices.len() == SLICE_VOXELS => {
-                below_slice.voxel_indices[idx]
-            }
-            _ => LOD_AIR_IDX,
-        }
-    }
-}
-
-fn is_below_opaque_or_hidden(
-    lookup: &LodLookup<'_>,
-    slice: &LodSlice,
-    lx: usize,
-    ly: usize,
-    lz: usize,
-) -> bool {
-    let below_idx = below_voxel_idx(lookup, slice, lx, ly, lz);
-    below_idx == LOD_HIDDEN_IDX
-        || (below_idx >= 2
-            && lookup
-                .section
-                .materials
-                .get(usize::from(below_idx - 2))
-                .is_some_and(|m| (m.flags & LOD_FLAG_OPAQUE) != 0))
-}
-
 fn is_above_water_or_opaque(
     lookup: &LodLookup<'_>,
     slice: &LodSlice,
@@ -642,8 +524,6 @@ fn is_above_water_or_opaque(
 fn neighbor_state<'a>(
     self_lookup: &LodLookup<'a>,
     nbrs: &NeighborLookups<'a>,
-    clip: &LodClip,
-    clipped_xz: &[bool; LOD_SECTION_XZ * LOD_SECTION_XZ],
     slice: &'a LodSlice,
     local: [usize; 3],
     normal: [i32; 3],
@@ -705,7 +585,6 @@ fn neighbor_state<'a>(
             mat,
             light,
             top_sub,
-            clipped: normal[1] == 0 && clip.contains_cell(nx, nz),
         };
     }
 
@@ -754,7 +633,6 @@ fn neighbor_state<'a>(
         mat,
         light,
         top_sub,
-        clipped: normal[1] == 0 && clipped_xz[nzu * LOD_SECTION_XZ + nxu],
     }
 }
 
@@ -838,7 +716,7 @@ mod tests {
             materials: vec![grass_mat.clone()],
             slices: vec![slice],
         };
-        let mesh = mesh_lod_section(&section, 0, 0, 0, 0);
+        let mesh = mesh_lod_section(&section);
         assert_eq!(mesh.vertices.len(), 4 * FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 6);
         assert_eq!(mesh.opaque_index_count, 6);
@@ -870,13 +748,13 @@ mod tests {
                 top_heights: Vec::new(),
             }],
         };
-        let hidden_mesh = mesh_lod_section(&hidden_section, 0, 0, 0, 0);
+        let hidden_mesh = mesh_lod_section(&hidden_section);
         assert!(hidden_mesh.vertices.is_empty());
         assert!(hidden_mesh.indices.is_empty());
     }
 
     #[test]
-    fn excludes_inner_clip_rectangle_and_separates_water_pass_and_emissive() {
+    fn separates_water_pass_emissive_and_sets_hm2_flags() {
         let stone = LodMaterial {
             top_rgb: [128, 128, 128],
             side_rgb: [64, 64, 64],
@@ -896,13 +774,10 @@ mod tests {
             flags: LOD_FLAG_OPAQUE | LOD_FLAG_EMISSIVE,
         };
 
-        // level = 2 -> s = 4 -> voxel (0,0,0) covers [0..4), center = (2, 2); voxel (4,0,4) covers [16..20), center = (18, 18)
+        // level = 2 -> s = 4
         let mut slice = empty_slice(0);
         slice.light = vec![0x00; SLICE_VOXELS];
-        // Stone inside clip [0, 16) x [0, 16) -> must be skipped completely.
-        set_voxel(&mut slice, 0, 0, 0, 2);
-        set_voxel(&mut slice, 3, 0, 3, 2);
-        // Stone outside clip at (4, 0, 4) -> world x=[16..20), z=[16..20)
+        // Stone at (4, 0, 4) -> world x=[16..20), z=[16..20)
         set_voxel(&mut slice, 4, 0, 4, 2);
         // Adjacent water blocks at (6, 0, 4) and (7, 0, 4) -> shared interior face culled, greedy-merged top quad in translucent!
         set_voxel(&mut slice, 6, 0, 4, 3);
@@ -917,25 +792,27 @@ mod tests {
             materials: vec![stone, water, glow],
             slices: vec![slice],
         };
-        let mesh = mesh_lod_section(&section, 0, 16, 0, 16);
+        let mesh = mesh_lod_section(&section);
         // 2 isolated opaque blocks (stone at 4,0,4 and glow at 10,0,4) = 12 quads = 72 opaque indices;
         // 2x1x1 water prism = 6 merged quads = 36 translucent indices.
         assert_eq!(mesh.opaque_index_count, 72);
         assert_eq!(mesh.cutout_index_count, 0);
         assert_eq!(mesh.indices.len(), 72 + 36);
 
-        // No vertices exist inside [0..16) x [0..16).
         for v in mesh.vertices.chunks_exact(FLOATS_PER_VERTEX) {
-            assert!(v[0] >= 16.0 || v[2] >= 16.0);
             assert_eq!(&v[5..9], &[0.0, 0.0, 0.0, 0.0]);
+            assert!((v[13] as u32 & HM2_FLAG_LOD_QUAD as u32) != 0);
         }
 
-        // Translucent water vertices carry alpha = 178/255 in local_uv.x.
+        // Translucent water vertices carry alpha in both local_uv.x and tint alpha, plus LOD+WATER flags.
         let water_first_idx = mesh.indices[72] as usize * FLOATS_PER_VERTEX;
-        assert!((mesh.vertices[water_first_idx + 3] - (178.0 / 255.0)).abs() < 1e-5);
+        let water_v = &mesh.vertices[water_first_idx..water_first_idx + FLOATS_PER_VERTEX];
+        assert!((water_v[3] - (178.0 / 255.0)).abs() < 1e-5);
+        assert!((water_v[12] - (178.0 / 255.0)).abs() < 1e-5);
+        assert_eq!(water_v[13], HM2_FLAG_LOD_QUAD + HM2_FLAG_WATER);
 
-        // Emissive block top at x=[40..44) carries light_factor=1.0 vs dark stone light_factor=0.16.
-        let find_top_r_and_light = |x_start: f32| -> (f32, f32) {
+        // Emissive block top at x=[40..44) carries LOD+EMISSIVE flags and light_factor=1.0 vs dark stone 0.16.
+        let find_top_r_and_light = |x_start: f32| -> (f32, f32, f32) {
             mesh.indices
                 .chunks_exact(6)
                 .find_map(|tri| {
@@ -944,14 +821,16 @@ mod tests {
                     ((v0[1] - 4.0).abs() < 1e-4
                         && (v2[1] - 4.0).abs() < 1e-4
                         && (v0[0] - x_start).abs() < 1e-4)
-                        .then_some((v0[9], v0[4]))
+                        .then_some((v0[9], v0[4], v0[13]))
                 })
                 .unwrap()
         };
-        let (stone_r, stone_light) = find_top_r_and_light(16.0);
-        let (glow_r, glow_light) = find_top_r_and_light(40.0);
+        let (stone_r, stone_light, stone_flags) = find_top_r_and_light(16.0);
+        let (glow_r, glow_light, glow_flags) = find_top_r_and_light(40.0);
         assert!((stone_light - 0.16).abs() < 1e-4);
         assert!((glow_light - 1.0).abs() < 1e-4);
+        assert_eq!(stone_flags, HM2_FLAG_LOD_QUAD);
+        assert_eq!(glow_flags, HM2_FLAG_LOD_QUAD + HM2_FLAG_EMISSIVE);
         assert!(glow_r * glow_light > stone_r * stone_light * 5.0);
     }
 
@@ -985,7 +864,7 @@ mod tests {
             materials: vec![mat],
             slices: vec![bot, top],
         };
-        let mesh = mesh_lod_section(&section, 0, 0, 0, 0);
+        let mesh = mesh_lod_section(&section);
         // Verify ZERO quads at y = 16.0 across x=2..3, z=2..3.
         let seam_y16 = mesh.indices.chunks_exact(6).filter(|tri| {
             [0, 1, 2, 5].iter().all(|&k| {
@@ -1079,11 +958,6 @@ mod tests {
                 pos_z: Some(&sec_z),
                 ..Default::default()
             },
-            0,
-            0,
-            0,
-            0,
-            0,
         );
 
         let seam_x32_matched = mesh.indices.chunks_exact(6).filter(|tri| {
@@ -1141,7 +1015,7 @@ mod tests {
             materials: vec![stone, water],
             slices: vec![s0, s1],
         };
-        let mesh = mesh_lod_section_with_neighbors(&section, LodNeighbors::default(), 0, 0, 0, 0, 0);
+        let mesh = mesh_lod_section_with_neighbors(&section, LodNeighbors::default());
 
         let x32_quads: Vec<[f32; 4]> = mesh
             .indices
@@ -1176,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_excludes_masked_quadrants_and_emits_light_factor_and_warm_tint() {
+    fn emits_light_factor_and_warm_tint() {
         let white = LodMaterial {
             top_rgb: [255, 255, 255],
             side_rgb: [255, 255, 255],
@@ -1205,15 +1079,9 @@ mod tests {
             slices: vec![slice],
         };
 
-        // Mask Q0 (bit 0) + Q2 (bit 2) -> only Q1 and Q3 remain.
-        let mesh_east =
-            mesh_lod_section_with_neighbors(&section, LodNeighbors::default(), 0, 0, 0, 0, 0b0101);
-        assert_eq!(mesh_east.indices.len(), 72);
-        for v in mesh_east.vertices.chunks_exact(FLOATS_PER_VERTEX) {
-            assert!(v[0] >= 16.0);
-        }
+        let mesh = mesh_lod_section(&section);
 
-        let find_top = |mesh: &MeshBuffers, x0: f32, z0: f32| -> ([f32; 2], [f32; 3]) {
+        let find_top = |x0: f32, z0: f32| -> ([f32; 2], [f32; 3], f32) {
             mesh.indices
                 .chunks_exact(6)
                 .find_map(|tri| {
@@ -1223,44 +1091,31 @@ mod tests {
                         && (v2[1] - 1.0).abs() < 1e-4
                         && (v0[0] - x0).abs() < 1e-4
                         && (v0[2] - z0).abs() < 1e-4)
-                        .then_some(([v0[3], v0[4]], [v0[9], v0[10], v0[11]]))
+                        .then_some(([v0[3], v0[4]], [v0[9], v0[10], v0[11]], v0[13]))
                 })
                 .unwrap()
         };
 
-        let (q1_uv, q1_tint) = find_top(&mesh_east, 20.0, 2.0);
+        let (q0_uv, q0_tint, q0_flags) = find_top(2.0, 2.0);
+        assert!((q0_uv[1] - light_level_curve(10)).abs() < 1e-5);
+        assert_eq!(q0_tint, [1.0, 0.96, 0.88]);
+        assert_eq!(q0_flags, HM2_FLAG_LOD_QUAD);
+
+        let (q1_uv, q1_tint, _) = find_top(20.0, 2.0);
         assert!((q1_uv[0] - 1.0).abs() < 1e-5 && (q1_uv[1] - 1.0).abs() < 1e-5);
         assert_eq!(q1_tint, [1.0, 1.0, 1.0]);
 
-        let (q3_uv, q3_tint) = find_top(&mesh_east, 20.0, 20.0);
-        assert!((q3_uv[1] - light_level_curve(3)).abs() < 1e-5);
-        assert_eq!(q3_tint, [1.0, 1.0, 1.0]);
-
-        // Mask Q1 (bit 1) + Q3 (bit 3) -> only Q0 and Q2 remain.
-        let mesh_west =
-            mesh_lod_section_with_neighbors(&section, LodNeighbors::default(), 0, 0, 0, 0, 0b1010);
-        assert_eq!(mesh_west.indices.len(), 72);
-        for v in mesh_west.vertices.chunks_exact(FLOATS_PER_VERTEX) {
-            assert!(v[0] <= 16.0);
-        }
-
-        let (q0_uv, q0_tint) = find_top(&mesh_west, 2.0, 2.0);
-        assert!((q0_uv[1] - light_level_curve(10)).abs() < 1e-5);
-        assert!((q0_tint[0] - 1.0).abs() < 1e-5);
-        assert!((q0_tint[1] - 0.96).abs() < 1e-5);
-        assert!((q0_tint[2] - 0.88).abs() < 1e-5);
-
-        let (q2_uv, q2_tint) = find_top(&mesh_west, 2.0, 20.0);
+        let (q2_uv, q2_tint, _) = find_top(2.0, 20.0);
         assert!((q2_uv[1] - 0.16).abs() < 1e-5);
         assert_eq!(q2_tint, [1.0, 1.0, 1.0]);
 
-        let mesh_none =
-            mesh_lod_section_with_neighbors(&section, LodNeighbors::default(), 0, 0, 0, 0, 0x0F);
-        assert!(mesh_none.vertices.is_empty());
+        let (q3_uv, q3_tint, _) = find_top(20.0, 20.0);
+        assert!((q3_uv[1] - light_level_curve(3)).abs() < 1e-5);
+        assert_eq!(q3_tint, [1.0, 1.0, 1.0]);
     }
 
     #[test]
-    fn hlod_v2_exact_top_heights_water_inset_step_faces_and_clipped_skirts() {
+    fn hlod_v2_exact_top_heights_water_inset_and_step_faces() {
         let stone = LodMaterial {
             top_rgb: [120, 120, 120],
             side_rgb: [100, 100, 100],
@@ -1277,8 +1132,7 @@ mod tests {
         // L1 (s = 2): slice_y = 1, ly = 15 -> wy_voxel = 32 + 30 = 62 (covers Y = [62..64)).
         let mut s = empty_slice(1);
         s.top_heights = vec![0u8; SLICE_VOXELS];
-        // Flat ground y=62 (top_height = 0 -> top = 63.0) at (2, 15, 2) and (3, 15, 2),
-        // bordering clipped L0 at x < 4 (voxel lx=0..1 clipped -> (2,15,2) at wx=4..6 borders Clipped at wx=4).
+        // Flat ground y=62 (top_height = 0 -> top = 63.0) at (2, 15, 2) and step up at (3, 15, 2).
         set_voxel(&mut s, 2, 15, 2, 2);
         s.top_heights[15 * 1024 + 2 * 32 + 2] = 0; // top = 63.0
         set_voxel(&mut s, 3, 15, 2, 2);
@@ -1294,7 +1148,7 @@ mod tests {
             materials: vec![stone, water],
             slices: vec![s],
         };
-        let mesh = mesh_lod_section(&section, 0, 4, 0, 16);
+        let mesh = mesh_lod_section(&section);
 
         // Verify top (+Y) heights: 63.0 at x=4..6, 64.0 at x=6..8, 62.875 for water at x=12..14.
         let mut tops = Vec::new();
@@ -1326,22 +1180,23 @@ mod tests {
         assert!((step_min_y - 63.0).abs() < 1e-4);
         assert!((step_max_y - 64.0).abs() < 1e-4);
 
-        // Verify clipped border at x=4.0 emits a 1-voxel downward skirt (62.0 - 2.0 = 60.0 .. 63.0).
-        let skirt_quad = mesh.indices.chunks_exact(6).find(|tri| {
+        // Verify -X face at x=4.0 spans the stone's top-height slice y = 62.0..63.0.
+        let x4_quad = mesh.indices.chunks_exact(6).find(|tri| {
             [0, 1, 2, 5].iter().all(|&k| {
                 let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
                 (v[0] - 4.0).abs() < 1e-4
             })
-        }).expect("skirt quad at x=4.0 missing");
-        let skirt_min_y = [0, 1, 2, 5]
+        }).expect("face at x=4.0 missing");
+        let x4_ys: Vec<f32> = [0, 1, 2, 5]
             .iter()
-            .map(|&k| mesh.vertices[skirt_quad[k] as usize * FLOATS_PER_VERTEX + 1])
-            .fold(f32::INFINITY, f32::min);
-        assert!((skirt_min_y - 60.0).abs() < 1e-4);
+            .map(|&k| mesh.vertices[x4_quad[k] as usize * FLOATS_PER_VERTEX + 1])
+            .collect();
+        let x4_min_y = x4_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((x4_min_y - 62.0).abs() < 1e-4);
 
         // Verify tight MeshBuffers.bounds wraps the actual geometry (not [0,0,0]).
         assert!((mesh.bounds[0] - 4.0).abs() < 1e-4);
-        assert!((mesh.bounds[1] - 60.0).abs() < 1e-4);
+        assert!((mesh.bounds[1] - 62.0).abs() < 1e-4);
         assert!((mesh.bounds[2] - 4.0).abs() < 1e-4);
         assert!((mesh.bounds[3] - 14.0).abs() < 1e-4);
         assert!((mesh.bounds[4] - 64.0).abs() < 1e-4);
@@ -1349,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn clipped_border_culls_water_and_underground_keeps_surface_skirt_and_overhangs() {
+    fn non_clipped_adjacent_columns_cull_interior_and_keep_overhangs() {
         let stone = LodMaterial {
             top_rgb: [120, 120, 120],
             side_rgb: [100, 100, 100],
@@ -1363,14 +1218,14 @@ mod tests {
             flags: LOD_FLAG_WATER,
         };
 
-        // L1 (s = 2): clip x < 4 (lx = 0..1 clipped).
+        // L1 (s = 2).
         let mut s = empty_slice(0);
-        // Stone column at lx=2 (bordering clipped lx=1): underground at ly=1 (clipped neighbor also stone), surface at ly=2 (clipped neighbor also stone).
+        // Adjacent stone columns at lx=1 and lx=2: underground at ly=1, surface at ly=2.
         set_voxel(&mut s, 1, 1, 2, 2);
         set_voxel(&mut s, 1, 2, 2, 2);
         set_voxel(&mut s, 2, 1, 2, 2);
         set_voxel(&mut s, 2, 2, 2, 2);
-        // Water column at lx=2, lz=5 bordering clipped water at lx=1, lz=5 -> 0 border curtains!
+        // Adjacent water at lx=1,2, lz=5 -> shared face at x=4 culled!
         set_voxel(&mut s, 1, 2, 5, 3);
         set_voxel(&mut s, 2, 2, 5, 3);
         // Overhang at (6, 4, 6) with top_heights=0 (sub_top=1 < max_sub=2) directly under (6, 5, 6) -> +Y and -Y faces NOT culled!
@@ -1386,37 +1241,16 @@ mod tests {
             materials: vec![stone, water],
             slices: vec![s],
         };
-        let mesh = mesh_lod_section(&section, 0, 4, 0, 16);
+        let mesh = mesh_lod_section(&section);
 
-        // Border x=4.0 at z=10..12 (water) must have ZERO quads; at z=4..6 (stone) must have ONLY 1 skirt quad at surface ly=2 (y=2..6), zero at underground ly=1.
-        let x4_quads: Vec<[f32; 4]> = mesh
-            .indices
-            .chunks_exact(6)
-            .filter_map(|tri| {
-                let all_x4 = [0, 1, 2, 5].iter().all(|&k| {
-                    let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
-                    (v[0] - 4.0).abs() < 1e-4
-                });
-                if !all_x4 {
-                    return None;
-                }
-                let ys = [0, 1, 2, 5]
-                    .map(|k| mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX + 1]);
-                let zs = [0, 1, 2, 5]
-                    .map(|k| mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX + 2]);
-                Some([
-                    ys.into_iter().fold(f32::INFINITY, f32::min),
-                    ys.into_iter().fold(f32::NEG_INFINITY, f32::max),
-                    zs.into_iter().fold(f32::INFINITY, f32::min),
-                    zs.into_iter().fold(f32::NEG_INFINITY, f32::max),
-                ])
+        // Interior boundary x=4.0 between identical adjacent stone/water columns must have ZERO quads.
+        let x4_quads = mesh.indices.chunks_exact(6).filter(|tri| {
+            [0, 1, 2, 5].iter().all(|&k| {
+                let v = &mesh.vertices[tri[k] as usize * FLOATS_PER_VERTEX..];
+                (v[0] - 4.0).abs() < 1e-4
             })
-            .collect();
-        assert_eq!(x4_quads.len(), 1);
-        assert!((x4_quads[0][0] - 2.0).abs() < 1e-4);
-        assert!((x4_quads[0][1] - 6.0).abs() < 1e-4);
-        assert!((x4_quads[0][2] - 4.0).abs() < 1e-4);
-        assert!((x4_quads[0][3] - 6.0).abs() < 1e-4);
+        });
+        assert_eq!(x4_quads.count(), 0);
 
         // Overhang faces at x=12..14, z=12..14: top of (6,4,6) at y=9.0 and bottom of (6,5,6) at y=10.0 must both exist.
         let has_y_plane = |target_y: f32| -> bool {
@@ -1475,7 +1309,7 @@ mod tests {
             materials: vec![seabed, water, kelp],
             slices: vec![s],
         };
-        let mesh = mesh_lod_section(&section, 0, 0, 0, 0);
+        let mesh = mesh_lod_section(&section);
 
         // Translucent pass must NOT emit any dark side quad at x=6.0 (against seabed th=0)
         // or at x=4.0 (against kelp), nor a bottom quad at y=2.0 (above seabed th=0)!

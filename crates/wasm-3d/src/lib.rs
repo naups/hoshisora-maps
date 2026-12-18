@@ -1,7 +1,6 @@
 pub mod decode;
 pub mod lod_mesher;
 pub mod mesher;
-pub mod shaders;
 
 use decode::{Wasm3dError, decode_chunk_payload, decode_lod_payload, decompress_zstd};
 use hoshisora_protocol::{AtlasModelsBin, LodSection};
@@ -90,19 +89,10 @@ impl MeshEngine {
     }
 
     /// Decompresses a zstd `HLOD` section payload and returns interleaved LOD mesh buffers.
-    pub fn mesh_lod_zst_buffers(
-        &self,
-        zst_bytes: &[u8],
-        clip_min_x: i32,
-        clip_max_x: i32,
-        clip_min_z: i32,
-        clip_max_z: i32,
-    ) -> Result<MeshBuffers, Wasm3dError> {
+    pub fn mesh_lod_zst_buffers(&self, zst_bytes: &[u8]) -> Result<MeshBuffers, Wasm3dError> {
         let raw = decompress_zstd(zst_bytes)?;
         let section = decode_lod_payload(&raw)?;
-        Ok(mesh_lod_section(
-            &section, clip_min_x, clip_max_x, clip_min_z, clip_max_z,
-        ))
+        Ok(mesh_lod_section(&section))
     }
 
     /// Decompresses and inserts an `HLOD` section into the bounded LRU cache (`384` entries max).
@@ -127,18 +117,12 @@ impl MeshEngine {
         Ok(())
     }
 
-    /// Meshes a cached `HLOD` section using its cached cardinal neighbors, optional inner clip bounds, and `quad_mask`.
-    #[allow(clippy::too_many_arguments)]
+    /// Meshes a cached `HLOD` section using its cached cardinal neighbors.
     pub fn mesh_cached_lod_buffers(
         &self,
         level: u8,
         sx: i32,
         sz: i32,
-        clip_min_x: i32,
-        clip_max_x: i32,
-        clip_min_z: i32,
-        clip_max_z: i32,
-        quad_mask: u8,
     ) -> Result<MeshBuffers, Wasm3dError> {
         let Some(section) = self.lod_cache.get(&(level, sx, sz)) else {
             return Err(Wasm3dError::LodNotCached { level, sx, sz });
@@ -157,15 +141,7 @@ impl MeshEngine {
                 .checked_add(1)
                 .and_then(|z| self.lod_cache.get(&(level, sx, z))),
         };
-        Ok(mesh_lod_section_with_neighbors(
-            section,
-            neighbors,
-            clip_min_x,
-            clip_max_x,
-            clip_min_z,
-            clip_max_z,
-            quad_mask,
-        ))
+        Ok(mesh_lod_section_with_neighbors(section, neighbors))
     }
 }
 
@@ -197,18 +173,19 @@ impl MeshEngine {
         Ok(ChunkMesh { buffers })
     }
 
-    pub fn mesh_lod_zst(
-        &self,
-        zst_bytes: &[u8],
-        clip_min_x: i32,
-        clip_max_x: i32,
-        clip_min_z: i32,
-        clip_max_z: i32,
-    ) -> Result<ChunkMesh, JsValue> {
+    pub fn mesh_lod_zst(&self, zst_bytes: &[u8]) -> Result<ChunkMesh, JsValue> {
         let buffers = self
-            .mesh_lod_zst_buffers(zst_bytes, clip_min_x, clip_max_x, clip_min_z, clip_max_z)
+            .mesh_lod_zst_buffers(zst_bytes)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         Ok(ChunkMesh { buffers })
+    }
+
+    pub fn has_lod(&self, level: u8, sx: i32, sz: i32) -> bool {
+        self.has_lod(level, sx, sz)
+    }
+
+    pub fn lod_cache_len(&self) -> usize {
+        self.lod_cache.len()
     }
 
     pub fn clear_lod_cache(&mut self) {
@@ -221,40 +198,17 @@ impl MeshEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn mesh_cached_lod(
         &self,
         level: u8,
         sx: i32,
         sz: i32,
-        clip_min_x: i32,
-        clip_max_x: i32,
-        clip_min_z: i32,
-        clip_max_z: i32,
-        quad_mask: u8,
     ) -> Result<ChunkMesh, JsValue> {
         let buffers = self
-            .mesh_cached_lod_buffers(
-                level, sx, sz, clip_min_x, clip_max_x, clip_min_z, clip_max_z, quad_mask,
-            )
+            .mesh_cached_lod_buffers(level, sx, sz)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         Ok(ChunkMesh { buffers })
     }
-}
-
-#[wasm_bindgen]
-pub fn wgsl_shader() -> String {
-    shaders::WGSL_SHADER.to_owned()
-}
-
-#[wasm_bindgen]
-pub fn glsl_vertex_shader() -> String {
-    shaders::GLSL_VERTEX_SHADER.to_owned()
-}
-
-#[wasm_bindgen]
-pub fn glsl_fragment_shader() -> String {
-    shaders::GLSL_FRAGMENT_SHADER.to_owned()
 }
 
 #[cfg(test)]
@@ -266,78 +220,6 @@ mod tests {
         LOD_FLAG_OPAQUE, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection, LodSlice,
         ModelCuboid, RenderPass, TintKind,
     };
-
-    #[test]
-    fn shader_strings_match_bridge3d_contract() {
-        let wgsl = wgsl_shader();
-        assert!(wgsl.contains("struct Uniforms"));
-        assert!(wgsl.contains("viewProj: mat4x4<f32>"));
-        assert!(wgsl.contains("sun: vec4<f32>"));
-        assert!(wgsl.contains("fogColor: vec4<f32>"));
-        assert!(wgsl.contains("camPos: vec4<f32>"));
-        assert!(wgsl.contains("@group(0) @binding(0)"));
-        assert!(wgsl.contains("@binding(1)"));
-        assert!(wgsl.contains("sampler"));
-        assert!(wgsl.contains("@binding(2)"));
-        assert!(wgsl.contains("texture_2d<f32>"));
-        assert!(wgsl.contains("fn vs_main"));
-        assert!(wgsl.contains("fn fs_main"));
-        assert!(wgsl.contains("fn fs_cutout"));
-        assert!(wgsl.contains("fn fs_translucent"));
-        assert!(wgsl.contains("fn is_lod_quad"));
-        assert!(wgsl.contains("u.sun.x < 1e4"));
-        assert!(wgsl.contains("@location(0)"));
-        assert!(wgsl.contains("@location(1)"));
-        assert!(wgsl.contains("@location(2)"));
-        assert!(wgsl.contains("@location(3)"));
-        assert!(wgsl.contains("world_pos: vec3<f32>"));
-        assert!(wgsl.contains("vec3<f32>"));
-        assert!(wgsl.contains("vec2<f32>"));
-        assert!(wgsl.contains("vec4<f32>"));
-        assert!(wgsl.contains("fract("));
-        assert!(wgsl.contains("textureDimensions("));
-        assert!(wgsl.contains("u.sun.z"));
-        assert!(wgsl.contains("abs(tile_rect.z) < 1e-7 && abs(tile_rect.w) < 1e-7"));
-        assert!(!wgsl.contains("tile_rect.z <= 0.0"));
-        assert!(wgsl.contains("clamp(local_uv.y, 0.05, 1.0)"));
-        assert!(wgsl.contains("mix(0.88, 1.0, lod_light)"));
-        assert!(wgsl.contains("0.015"));
-        assert!(wgsl.contains("14.0"));
-
-        let vert = glsl_vertex_shader();
-        assert!(vert.contains("#version 300 es"));
-        assert!(vert.contains("location=0"));
-        assert!(vert.contains("a_pos"));
-        assert!(vert.contains("location=1"));
-        assert!(vert.contains("a_local_uv"));
-        assert!(vert.contains("location=2"));
-        assert!(vert.contains("a_tile_rect"));
-        assert!(vert.contains("location=3"));
-        assert!(vert.contains("a_tint"));
-        assert!(vert.contains("uniform mat4 u_viewProj"));
-        assert!(vert.contains("v_world_pos"));
-
-        let frag = glsl_fragment_shader();
-        assert!(frag.contains("#version 300 es"));
-        assert!(frag.contains("uniform sampler2D u_atlas"));
-        assert!(frag.contains("uniform vec4 u_sun"));
-        assert!(frag.contains("uniform vec4 u_fogColor"));
-        assert!(frag.contains("uniform vec4 u_camPos"));
-        assert!(frag.contains("uniform float u_translucent"));
-        assert!(frag.contains("uniform int u_pass"));
-        assert!(frag.contains("u_sun.x < 1e4"));
-        assert!(frag.contains("out vec4 fragColor"));
-        assert!(frag.contains("in vec3 v_world_pos"));
-        assert!(frag.contains("fract("));
-        assert!(frag.contains("textureSize("));
-        assert!(frag.contains("u_sun.z"));
-        assert!(frag.contains("abs(v_tile_rect.z) < 1e-7 && abs(v_tile_rect.w) < 1e-7"));
-        assert!(!frag.contains("v_tile_rect.z <= 0.0"));
-        assert!(frag.contains("clamp(v_local_uv.y, 0.05, 1.0)"));
-        assert!(frag.contains("mix(0.88, 1.0, lod_light)"));
-        assert!(frag.contains("0.015"));
-        assert!(frag.contains("14.0"));
-    }
 
     #[test]
     fn mesh_engine_end_to_end_h3db_zst() {
@@ -431,12 +313,14 @@ mod tests {
             slices: vec![slice],
         };
         let zst = wrap_zstd_raw_frame(&section.encode().unwrap());
-        let mesh = engine.mesh_lod_zst_buffers(&zst, 0, 0, 0, 0).unwrap();
+        let mesh = engine.mesh_lod_zst_buffers(&zst).unwrap();
         assert_eq!(mesh.vertices.len(), 24 * mesher::FLOATS_PER_VERTEX);
         assert_eq!(mesh.indices.len(), 36);
         assert_eq!(mesh.opaque_index_count, 36);
         assert_eq!(mesh.cutout_index_count, 0);
         assert_eq!(&mesh.vertices[5..9], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(mesh.vertices[12], 1.0);
+        assert_eq!(mesh.vertices[13], hoshisora_protocol::HM2_FLAG_LOD_QUAD);
     }
 
     #[test]
@@ -512,8 +396,10 @@ mod tests {
         assert_eq!(tile_mesh.indices.len(), 30);
 
         // Cache miss before put.
+        assert!(!engine.has_lod(0, 0, 0));
+        assert_eq!(engine.lod_cache_len(), 0);
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 0, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 0,
@@ -563,12 +449,14 @@ mod tests {
             .put_lod_zst_bytes(&wrap_zstd_raw_frame(&sec1.encode().unwrap()))
             .unwrap();
 
+        assert!(engine.has_lod(0, 0, 0));
+        assert!(engine.has_lod(0, 1, 0));
+        assert!(!engine.has_lod(1, 0, 0));
+        assert_eq!(engine.lod_cache_len(), 2);
+
         // Cross-section neighbor culling leaves 5 faces (30 indices) on sec0.
-        let cached_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0).unwrap();
+        let cached_mesh = engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
         assert_eq!(cached_mesh.indices.len(), 30);
-        // Masking Q1 (bit 1, lx >= 16 && lz < 16) hides (31, 0, 0).
-        let masked_mesh = engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0b0010).unwrap();
-        assert!(masked_mesh.indices.is_empty());
 
         // Fill remaining capacity up to LOD_CACHE_CAP entries, refresh (0, 0, 0), then insert next -> (0, 1, 0) evicted.
         for sx in 2..LOD_CACHE_CAP as i32 {
@@ -597,9 +485,11 @@ mod tests {
             .put_lod_zst_bytes(&wrap_zstd_raw_frame(&extra.encode().unwrap()))
             .unwrap();
 
-        assert!(engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0).is_ok());
+        assert!(engine.mesh_cached_lod_buffers(0, 0, 0).is_ok());
+        assert!(engine.has_lod(0, 0, 0));
+        assert!(!engine.has_lod(0, 1, 0));
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 1, 0, 0, 0, 0, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 1, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 1,
@@ -607,12 +497,15 @@ mod tests {
             })
         ));
         assert!(engine
-            .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0, 0, 0, 0, 0, 0)
+            .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0)
             .is_ok());
+        assert_eq!(engine.lod_cache_len(), LOD_CACHE_CAP);
 
         engine.clear_lod_cache();
+        assert_eq!(engine.lod_cache_len(), 0);
+        assert!(!engine.has_lod(0, 0, 0));
         assert!(matches!(
-            engine.mesh_cached_lod_buffers(0, 0, 0, 0, 0, 0, 0, 0),
+            engine.mesh_cached_lod_buffers(0, 0, 0),
             Err(Wasm3dError::LodNotCached {
                 level: 0,
                 sx: 0,
