@@ -1,6 +1,7 @@
 import { LiveClient } from './live';
 import { Map2D } from './map2d';
 import { initTools } from './tools';
+import { l0TileSpan } from './lod/plan';
 import type {
   BrowserPlayer,
   CameraState,
@@ -716,9 +717,9 @@ function saveSettings3d(): void {
 }
 
 function updateRadiusReadout(r: number): void {
-  const side = r * 2 + 1;
-  radius3dVal.textContent = `${r} ${r === 1 ? 'chunk' : 'chunks'} (${side}×${side})`;
-  radius3dInput.setAttribute('aria-valuetext', `${r} ${r === 1 ? 'chunk' : 'chunks'}, ${side} by ${side} area`);
+  const side = l0TileSpan(r) * 4;
+  radius3dVal.textContent = `${r} ${r === 1 ? 'chunk' : 'chunks'} (${side}×${side} chunks)`;
+  radius3dInput.setAttribute('aria-valuetext', `${r} ${r === 1 ? 'chunk' : 'chunks'}, ${side} by ${side} chunk high-detail window`);
 }
 
 function updateFlySpeedReadout(speed: number): void {

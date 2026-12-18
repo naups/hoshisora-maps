@@ -371,28 +371,27 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     });
   });
 
-  test('plans snap-grid quadtree views with 256-block anchor, fog range, and disjoint full coverage', () => {
-    expect(l0TileSpan(0)).toBe(4);
-    expect(l0TileSpan(1)).toBe(4);
-    expect(l0TileSpan(2)).toBe(4);
-    expect(l0TileSpan(3)).toBe(8);
-    expect(l0TileSpan(4)).toBe(8);
-    expect(l0TileSpan(5)).toBe(12);
-    expect(l0TileSpan(6)).toBe(12);
-    expect(l0TileSpan(7)).toBe(16);
-    expect(l0TileSpan(8)).toBe(16);
+  test('plans chunk-radius quadtree views with fog range and disjoint full coverage', () => {
+    expect(l0TileSpan(0)).toBe(1);
+    expect(l0TileSpan(1)).toBe(1);
+    expect(l0TileSpan(2)).toBe(2);
+    expect(l0TileSpan(3)).toBe(2);
+    expect(l0TileSpan(4)).toBe(3);
+    expect(l0TileSpan(5)).toBe(3);
+    expect(l0TileSpan(6)).toBe(4);
+    expect(l0TileSpan(7)).toBe(4);
+    expect(l0TileSpan(8)).toBe(5);
 
-    for (const span of [4, 8, 12, 16]) {
+    for (const span of [1, 2, 3, 4, 5]) {
       for (const pos of [-1000, -257, -129, -1, 0, 1, 127, 128, 255, 4231]) {
         const anchor = updateGridAnchor(pos, null, span, 12);
-        expect(anchor % 4 === 0).toBe(true);
+        expect(Number.isInteger(anchor)).toBe(true);
       }
     }
-    expect(updateGridAnchor(10, null, 4, 12)).toBe(0);
-    expect(updateGridAnchor(250, 0, 4, 12)).toBe(0); // inside [0,256)+hysteresis
-    expect(updateGridAnchor(270, 0, 4, 12)).toBe(4); // crossed edge -> next aligned anchor
-    expect(updateGridAnchor(270, 4, 4, 12)).toBe(4);
-    expect(updateGridAnchor(-20, 0, 4, 12)).toBe(-4);
+    expect(updateGridAnchor(10, null, 2, 12)).toBe(-1);
+    expect(updateGridAnchor(40, 0, 2, 12)).toBe(0); // near center of [0,128)
+    expect(updateGridAnchor(80, 0, 2, 12)).toBe(0); // inside hysteresis band
+    expect(updateGridAnchor(150, 0, 2, 12)).toBe(1); // crossed edge -> recentered anchor
 
     expect(computeFogRange('off', 3)).toEqual([0, 0]);
     expect(computeFogRange('med', 0)).toEqual([0, 0]);
@@ -403,10 +402,10 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(computeFogRange('far', 1, 8)).toEqual([256 * 0.58, 256 * 0.98]);
 
     const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
-    expect(offPlan.anchor).toEqual([0, 0]);
-    expect(offPlan.bounds.l0).toEqual({ minX: 0, maxX: 3, minZ: 0, maxZ: 3 });
-    expect(offPlan.chunkBounds).toEqual({ minX: 0, maxX: 15, minZ: 0, maxZ: 15 });
-    expect(offPlan.l0).toHaveLength(16);
+    expect(offPlan.anchor).toEqual([-1, -1]);
+    expect(offPlan.bounds.l0).toEqual({ minX: -1, maxX: 0, minZ: -1, maxZ: 0 });
+    expect(offPlan.chunkBounds).toEqual({ minX: -4, maxX: 3, minZ: -4, maxZ: 3 });
+    expect(offPlan.l0).toHaveLength(4);
     expect(offPlan.l1).toEqual([]);
     expect(offPlan.l2).toEqual([]);
     expect(offPlan.l3).toEqual([]);
@@ -433,10 +432,8 @@ describe('3D lighting, settings, and camera mode helpers', () => {
         const plan = planQuadtreeView(cx, cz, r0, preset, 3);
         const m = (n: number, d: number) => ((n % d) + d) % d;
 
-        expect(m(plan.bounds.l0.minX, 4)).toBe(0);
-        expect(m(plan.bounds.l0.maxX, 4)).toBe(3);
-        expect(m(plan.bounds.l0.minZ, 4)).toBe(0);
-        expect(m(plan.bounds.l0.maxZ, 4)).toBe(3);
+        expect(plan.bounds.l0.maxX - plan.bounds.l0.minX + 1).toBe(l0TileSpan(r0));
+        expect(plan.bounds.l0.maxZ - plan.bounds.l0.minZ + 1).toBe(l0TileSpan(r0));
         if (plan.bounds.l1) {
           expect(m(plan.bounds.l1.minX, 2)).toBe(0);
           expect(m(plan.bounds.l1.maxX, 2)).toBe(1);
@@ -579,7 +576,7 @@ describe('3D lighting, settings, and camera mode helpers', () => {
       bounds: new Float32Array([0, 0, 0, 1, 1, 1]),
     });
     expect(added.has(first.key)).toBe(true);
-    expect(posted.filter((m) => m.type === 'tile')).toHaveLength(5);
+    expect(posted.filter((m) => m.type === 'tile')).toHaveLength(4);
 
     stream.setPlan(planQuadtreeView(0, 0, 2, 'off', 0, [4, 0]));
     expect(removed).toContain(first.key);

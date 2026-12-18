@@ -2,6 +2,8 @@ import * as THREE from 'three/webgpu';
 import type { MeshPayload } from '../lod/stream';
 
 // HM2 vertex layout: pos3 (0), local_uv2 (3), atlas_rect4 (5), tint4 (9), flags1 (13).
+// Attributes are split into separate BufferAttributes: WebGPU/WebGL both handle this
+// deterministically and disposal of CPU/GPU buffers is straightforward.
 export const HM2_FLOATS_PER_VERTEX = 14;
 export const HM2_ATTRIBUTE_OFFSETS = {
   position: 0,
@@ -13,28 +15,40 @@ export const HM2_ATTRIBUTE_OFFSETS = {
 
 export function createMeshGeometry(mesh: MeshPayload): THREE.BufferGeometry {
   const geo = new THREE.BufferGeometry();
-  const buffer = new THREE.InterleavedBuffer(mesh.vertices, HM2_FLOATS_PER_VERTEX);
-  buffer.setUsage(THREE.StaticDrawUsage);
-  geo.setAttribute(
-    'position',
-    new THREE.InterleavedBufferAttribute(buffer, 3, HM2_ATTRIBUTE_OFFSETS.position),
-  );
-  geo.setAttribute('uv', new THREE.InterleavedBufferAttribute(buffer, 2, HM2_ATTRIBUTE_OFFSETS.uv));
-  geo.setAttribute(
-    'rect',
-    new THREE.InterleavedBufferAttribute(buffer, 4, HM2_ATTRIBUTE_OFFSETS.rect),
-  );
-  geo.setAttribute(
-    'tint',
-    new THREE.InterleavedBufferAttribute(buffer, 4, HM2_ATTRIBUTE_OFFSETS.tint),
-  );
-  geo.setAttribute(
-    'flags',
-    new THREE.InterleavedBufferAttribute(buffer, 1, HM2_ATTRIBUTE_OFFSETS.flags),
-  );
-
-  const indexBuf = new THREE.BufferAttribute(mesh.indices, 1);
-  geo.setIndex(indexBuf);
+  const src = mesh.vertices;
+  const stride = HM2_FLOATS_PER_VERTEX;
+  const vcount = Math.floor(src.length / stride);
+  const positions = new Float32Array(vcount * 3);
+  const uvs = new Float32Array(vcount * 2);
+  const rects = new Float32Array(vcount * 4);
+  const tints = new Float32Array(vcount * 4);
+  const flags = new Float32Array(vcount);
+  for (let v = 0; v < vcount; v++) {
+    const s = v * stride;
+    const p = v * 3;
+    positions[p] = src[s]!;
+    positions[p + 1] = src[s + 1]!;
+    positions[p + 2] = src[s + 2]!;
+    const u = v * 2;
+    uvs[u] = src[s + 3]!;
+    uvs[u + 1] = src[s + 4]!;
+    const r = v * 4;
+    rects[r] = src[s + 5]!;
+    rects[r + 1] = src[s + 6]!;
+    rects[r + 2] = src[s + 7]!;
+    rects[r + 3] = src[s + 8]!;
+    tints[r] = src[s + 9]!;
+    tints[r + 1] = src[s + 10]!;
+    tints[r + 2] = src[s + 11]!;
+    tints[r + 3] = src[s + 12]!;
+    flags[v] = src[s + 13]!;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('rect', new THREE.BufferAttribute(rects, 4));
+  geo.setAttribute('tint', new THREE.BufferAttribute(tints, 4));
+  geo.setAttribute('flags', new THREE.BufferAttribute(flags, 1));
+  geo.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
 
   const total = mesh.indices.length;
   let opaque = Number.isFinite(mesh.opaqueIndexCount) ? Math.trunc(mesh.opaqueIndexCount) : total;

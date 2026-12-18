@@ -259,33 +259,33 @@ export interface QuadtreePlan {
   };
 }
 
-/** L0 tile span (tiles) always a multiple of 4 so L0 bounds align to 256 blocks. */
+/**
+ * L0 tile span in 4-chunk (64-block) tiles: covers the requested radius in chunks
+ * (`2*r+1` chunks across) instead of a fixed 4x4+ window, keeping client geometry bounded.
+ */
 export function l0TileSpan(r0: number): number {
   const r = Number.isFinite(r0) ? Math.max(0, Math.trunc(r0)) : 2;
-  return Math.max(4, Math.ceil((2 * r) / 4) * 4);
+  return Math.max(1, Math.ceil((2 * r + 1) / 4));
 }
 
 /**
- * Anchor (L0 bounds min tile) snapped to a multiple of 4 tiles (256 blocks).
- * Stays on the previous anchor while posBlocks remains inside the window + hysteresis.
+ * Anchor (L0 bounds min tile) that centers the chunk window around `posBlocks`.
+ * Stays on the previous anchor while the camera remains inside most of the window
+ * (hysteresis from each edge) so small moves do not refetch tiles.
  */
-const snap4 = (v: number): number => {
-  const out = Math.round(v / 4) * 4;
-  return out === 0 ? 0 : out;
-};
-
 export function updateGridAnchor(
   posBlocks: number,
   prevAnchor: number | null,
   span: number,
   hysteresis = 12,
 ): number {
-  const half = span / 2;
-  const desired = snap4(posBlocks / 64 - half);
+  const halfBlocks = (span * 64) / 2;
+  if (!Number.isFinite(posBlocks)) return 0;
+  const desired = Math.round((posBlocks - halfBlocks) / 64);
   if (prevAnchor === null) return desired;
-  const min = prevAnchor * 64 - hysteresis;
-  const max = (prevAnchor + span) * 64 + hysteresis;
-  if (posBlocks >= min && posBlocks < max) return prevAnchor;
+  const center = prevAnchor * 64 + halfBlocks;
+  const limit = Math.max(1, halfBlocks - hysteresis);
+  if (Math.abs(posBlocks - center) <= limit) return prevAnchor;
   return desired;
 }
 
@@ -351,11 +351,11 @@ export function planQuadtreeView(
   const span = l0TileSpan(r0);
   const half = span / 2;
   const ax = anchorOverride
-    ? snap4(Math.trunc(anchorOverride[0]))
-    : snap4(camX / 64 - half);
+    ? Math.trunc(anchorOverride[0])
+    : Math.round((camX - half * 64) / 64);
   const az = anchorOverride
-    ? snap4(Math.trunc(anchorOverride[1]))
-    : snap4(camZ / 64 - half);
+    ? Math.trunc(anchorOverride[1])
+    : Math.round((camZ - half * 64) / 64);
 
   const l0Bounds: SectionBounds = {
     minX: ax,
