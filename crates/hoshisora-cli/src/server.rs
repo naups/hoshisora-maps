@@ -23,6 +23,7 @@ use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tile_engine::{ReadOnlyTilePool, db_path_for_dimension};
+use tokio::sync::Semaphore;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::compression::{
     CompressionLayer,
@@ -88,6 +89,7 @@ pub struct AppState {
     pub avatar_cache: Mutex<HashMap<String, Vec<u8>>>,
     pub chunk3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
     pub lod3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
+    pub blocking_semaphore: Arc<Semaphore>,
     pub http_client: reqwest::Client,
 }
 
@@ -142,6 +144,8 @@ impl AppState {
 
         let atlas_webp = Bytes::copy_from_slice(assets.atlas_webp());
         let models_bin = Bytes::copy_from_slice(assets.models_bin());
+        let blocking_permits = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().saturating_mul(2).max(2));
 
         Self {
             config: Arc::new(config),
@@ -156,6 +160,7 @@ impl AppState {
             avatar_cache: Mutex::new(HashMap::new()),
             chunk3d_limiter: Mutex::new(HashMap::new()),
             lod3d_limiter: Mutex::new(HashMap::new()),
+            blocking_semaphore: Arc::new(Semaphore::new(blocking_permits)),
             http_client,
         }
     }
@@ -240,6 +245,13 @@ impl AppState {
             TokenBucket::LOD3D_CAPACITY,
             TokenBucket::LOD3D_REFILL_PER_SEC,
         )
+    }
+
+    async fn acquire_blocking_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.blocking_semaphore)
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     fn insert_avatar_cache(&self, key: String, bytes: Vec<u8>) {
@@ -430,13 +442,48 @@ fn rate_limit_response() -> Response {
         .into_response()
 }
 
-fn zstd_binary_response(bytes: Vec<u8>, cache_control: &'static str) -> Response {
+fn bytes_etag(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{hash:016x}\"")
+}
+
+fn if_none_match_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn zstd_binary_response(
+    bytes: Vec<u8>,
+    cache_control: &'static str,
+    if_none_match: Option<&str>,
+) -> Response {
+    let etag = bytes_etag(&bytes);
+    if if_none_match.is_some_and(|val| etag_matches(val, &etag)) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+            ],
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (HeaderName::from_static("x-content-encoding"), "zstd"),
-            (header::CACHE_CONTROL, cache_control),
+            (
+                header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (HeaderName::from_static("x-content-encoding"), "zstd".to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+            (header::ETAG, etag),
         ],
         bytes,
     )
@@ -468,10 +515,16 @@ async fn get_chunk3d(
         .r
         .unwrap_or(2)
         .min(state.config.render.max_3d_chunk_radius);
+    let if_none_match = if_none_match_header(&headers);
+    let Some(_permit) = state.acquire_blocking_permit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let slicer = Arc::clone(&state.slicer);
     let res = tokio::task::spawn_blocking(move || slicer.slice_area(&dim, cx, cz, radius)).await;
     match res {
-        Ok(Ok(bytes)) => zstd_binary_response(bytes, "public, max-age=60"),
+        Ok(Ok(bytes)) => {
+            zstd_binary_response(bytes, "public, max-age=300", if_none_match.as_deref())
+        }
         Ok(Err(e)) => {
             tracing::warn!("chunk3d slice error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -503,10 +556,16 @@ async fn get_chunk3d_tile(
         return rate_limit_response();
     }
 
+    let if_none_match = if_none_match_header(&headers);
+    let Some(_permit) = state.acquire_blocking_permit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let slicer = Arc::clone(&state.slicer);
     let res = tokio::task::spawn_blocking(move || slicer.slice_tile(&dim, tx, tz)).await;
     match res {
-        Ok(Ok(Some(bytes))) => zstd_binary_response(bytes, "public, max-age=120"),
+        Ok(Ok(Some(bytes))) => {
+            zstd_binary_response(bytes, "public, max-age=300", if_none_match.as_deref())
+        }
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) => {
             tracing::warn!("chunk3d-tile slice error: {e}");
@@ -546,11 +605,17 @@ async fn get_lod3d(
         return rate_limit_response();
     }
 
+    let if_none_match = if_none_match_header(&headers);
+    let Some(_permit) = state.acquire_blocking_permit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let lod_builder = Arc::clone(&state.lod_builder);
     let res =
         tokio::task::spawn_blocking(move || lod_builder.get_section(&dim, level, sx, sz)).await;
     match res {
-        Ok(Ok(Some(bytes))) => zstd_binary_response(bytes, "public, max-age=300"),
+        Ok(Ok(Some(bytes))) => {
+            zstd_binary_response(bytes, "public, max-age=300", if_none_match.as_deref())
+        }
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(e)) => {
             tracing::warn!("lod3d build error: {e}");

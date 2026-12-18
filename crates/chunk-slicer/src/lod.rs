@@ -7,8 +7,8 @@ use hoshisora_protocol::{
 use mc_anvil::{AnvilError, ChunkData, RegionFile};
 use polymer_assets::AssetRegistry;
 use polymer_assets::lut2d::{BlockColorInfo, linear_to_srgb, srgb_to_linear};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, HashMap};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -68,8 +68,11 @@ pub struct LodBuilder {
     max_level: u8,
     max_disk_bytes: u64,
     ram_cache: Mutex<ByteLruCache<RamKey>>,
-    conns: Mutex<HashMap<String, Connection>>,
+    inflight: Mutex<HashMap<RamKey, Arc<Mutex<()>>>>,
+    schema_ready: Mutex<HashSet<String>>,
     access_seq: AtomicI64,
+    #[cfg(test)]
+    build_count: std::sync::atomic::AtomicU64,
 }
 
 impl LodBuilder {
@@ -112,8 +115,11 @@ impl LodBuilder {
             max_level: max_level.clamp(1, 4),
             max_disk_bytes,
             ram_cache: Mutex::new(ByteLruCache::new(ram_cache_bytes)),
-            conns: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            schema_ready: Mutex::new(HashSet::new()),
             access_seq: AtomicI64::new(now_ns),
+            #[cfg(test)]
+            build_count: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -147,19 +153,37 @@ impl LodBuilder {
             return Ok(Some(hit));
         }
 
-        if let Some(hit) = self.sqlite_get(&dim_slug, level, sx, sz, current_mtime)? {
-            self.ram_put(&dim_slug, level, sx, sz, current_mtime, &hit);
-            return Ok(Some(hit));
+        let key = (dim_slug.clone(), level, sx, sz);
+        let flight = {
+            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let result = (|| -> Result<Option<Vec<u8>>, SlicerError> {
+            let _guard = flight.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = self.ram_get(&dim_slug, level, sx, sz, current_mtime) {
+                return Ok(Some(hit));
+            }
+            if let Some(hit) = self.sqlite_get(&dim_slug, level, sx, sz, current_mtime)? {
+                self.ram_put(&dim_slug, level, sx, sz, current_mtime, &hit);
+                return Ok(Some(hit));
+            }
+            let section = self.build_section(dim, &dim_slug, level, sx, sz, current_mtime)?;
+            let encoded = section.encode()?;
+            let compressed = zstd::bulk::compress(&encoded, ZSTD_LEVEL)
+                .map_err(|e| SlicerError::Zstd(e.to_string()))?;
+            self.sqlite_put(&dim_slug, level, sx, sz, current_mtime, &compressed)?;
+            self.ram_put(&dim_slug, level, sx, sz, current_mtime, &compressed);
+            Ok(Some(compressed))
+        })();
+        let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if Arc::strong_count(&flight) == 2 {
+            map.remove(&key);
         }
-
-        let section = self.build_section(dim, &dim_slug, level, sx, sz, current_mtime)?;
-        let encoded = section.encode()?;
-        let compressed =
-            zstd::bulk::compress(&encoded, ZSTD_LEVEL).map_err(|e| SlicerError::Zstd(e.to_string()))?;
-
-        self.sqlite_put(&dim_slug, level, sx, sz, current_mtime, &compressed)?;
-        self.ram_put(&dim_slug, level, sx, sz, current_mtime, &compressed);
-        Ok(Some(compressed))
+        drop(map);
+        result
     }
 
     fn overlapping_max_mtime(
@@ -216,20 +240,19 @@ impl LodBuilder {
             .insert((dim_slug.to_string(), level, sx, sz), val);
     }
 
-    fn ensure_conn<'a>(
-        &self,
-        guard: &'a mut HashMap<String, Connection>,
-        dim_slug: &str,
-    ) -> Result<&'a mut Connection, SlicerError> {
-        if !guard.contains_key(dim_slug) {
-            std::fs::create_dir_all(&self.data_dir)?;
-            let db_path = self.data_dir.join(format!("lod_{dim_slug}.sqlite"));
-            let conn = Connection::open(&db_path)?;
+    fn open_conn(&self, dim_slug: &str) -> Result<Connection, SlicerError> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        let db_path = self.data_dir.join(format!("lod_{dim_slug}.sqlite"));
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;",
+        )?;
+        let mut ready = self.schema_ready.lock().unwrap_or_else(|p| p.into_inner());
+        if !ready.contains(dim_slug) {
             conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;
-                 PRAGMA busy_timeout=5000;
-                 DROP TABLE IF EXISTS lod_sections;
+                "DROP TABLE IF EXISTS lod_sections;
                  DROP TABLE IF EXISTS lod_sections_v2;
                  DROP TABLE IF EXISTS lod_sections_v3;
                  CREATE TABLE IF NOT EXISTS lod_sections_v4 (
@@ -241,11 +264,40 @@ impl LodBuilder {
                      last_access INTEGER NOT NULL,
                      PRIMARY KEY (level, sx, sz)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_lod_v4_last_access ON lod_sections_v4 (last_access);",
+                 CREATE INDEX IF NOT EXISTS idx_lod_v4_last_access ON lod_sections_v4 (last_access);
+                 CREATE TABLE IF NOT EXISTS lod_meta (
+                     key TEXT PRIMARY KEY,
+                     val INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO lod_meta (key, val)
+                 SELECT 'total_bytes', COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v4;",
             )?;
-            guard.insert(dim_slug.to_string(), conn);
+            ready.insert(dim_slug.to_string());
         }
-        Ok(guard.get_mut(dim_slug).expect("inserted sqlite conn"))
+        Ok(conn)
+    }
+
+    fn read_meta_total(conn: &Connection) -> Result<i64, SlicerError> {
+        let stored: Option<i64> = conn
+            .query_row(
+                "SELECT val FROM lod_meta WHERE key = 'total_bytes'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(val) = stored {
+            return Ok(val.max(0));
+        }
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v4",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO lod_meta (key, val) VALUES ('total_bytes', ?1)",
+            params![sum.max(0)],
+        )?;
+        Ok(sum.max(0))
     }
 
     fn sqlite_get(
@@ -256,8 +308,7 @@ impl LodBuilder {
         sz: i32,
         expected_mtime: i64,
     ) -> Result<Option<Vec<u8>>, SlicerError> {
-        let mut guard = self.conns.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.ensure_conn(&mut guard, dim_slug)?;
+        let conn = self.open_conn(dim_slug)?;
         let row: Option<(i64, Vec<u8>)> = {
             let mut stmt = conn.prepare_cached(
                 "SELECT mtime, payload FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
@@ -289,55 +340,62 @@ impl LodBuilder {
         payload: &[u8],
     ) -> Result<(), SlicerError> {
         let stamp = self.next_access_stamp();
-        let mut guard = self.conns.lock().unwrap_or_else(|p| p.into_inner());
-        let conn = self.ensure_conn(&mut guard, dim_slug)?;
+        let mut conn = self.open_conn(dim_slug)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old_len: i64 = tx
+            .query_row(
+                "SELECT LENGTH(payload) FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                params![level, sx, sz],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
         {
-            let mut ins = conn.prepare_cached(
+            let mut ins = tx.prepare_cached(
                 "INSERT OR REPLACE INTO lod_sections_v4 (level, sx, sz, mtime, payload, last_access)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             ins.execute(params![level, sx, sz, mtime, payload, stamp])?;
         }
-        if self.max_disk_bytes > 0 {
-            let total_bytes: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lod_sections_v4",
-                [],
-                |r| r.get(0),
-            )?;
-            if (total_bytes.max(0) as u64) > self.max_disk_bytes {
-                let mut excess = (total_bytes as u64) - self.max_disk_bytes;
-                let mut to_delete: Vec<(u8, i32, i32)> = Vec::new();
-                {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v4 ORDER BY last_access ASC",
-                    )?;
-                    let mut rows = stmt.query([])?;
-                    while excess > 0 {
-                        let Some(row) = rows.next()? else {
-                            break;
-                        };
-                        let lvl: u8 = row.get(0)?;
-                        let rsx: i32 = row.get(1)?;
-                        let rsz: i32 = row.get(2)?;
-                        let len: i64 = row.get(3)?;
-                        to_delete.push((lvl, rsx, rsz));
-                        excess = excess.saturating_sub(len.max(0) as u64);
-                    }
+        let new_len = payload.len() as i64;
+        let mut total = Self::read_meta_total(&tx)?
+            .saturating_sub(old_len.max(0))
+            .saturating_add(new_len);
+        if self.max_disk_bytes > 0 && (total.max(0) as u64) > self.max_disk_bytes {
+            let mut excess = (total.max(0) as u64) - self.max_disk_bytes;
+            let mut to_delete: Vec<(u8, i32, i32)> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT level, sx, sz, LENGTH(payload) FROM lod_sections_v4 ORDER BY last_access ASC",
+                )?;
+                let mut rows = stmt.query([])?;
+                while excess > 0 {
+                    let Some(row) = rows.next()? else {
+                        break;
+                    };
+                    let lvl: u8 = row.get(0)?;
+                    let rsx: i32 = row.get(1)?;
+                    let rsz: i32 = row.get(2)?;
+                    let len: i64 = row.get(3)?;
+                    to_delete.push((lvl, rsx, rsz));
+                    excess = excess.saturating_sub(len.max(0) as u64);
+                    total = total.saturating_sub(len.max(0));
                 }
-                if !to_delete.is_empty() {
-                    let tx = conn.transaction()?;
-                    {
-                        let mut del = tx.prepare_cached(
-                            "DELETE FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
-                        )?;
-                        for (lvl, rsx, rsz) in to_delete {
-                            del.execute(params![lvl, rsx, rsz])?;
-                        }
-                    }
-                    tx.commit()?;
+            }
+            if !to_delete.is_empty() {
+                let mut del = tx.prepare_cached(
+                    "DELETE FROM lod_sections_v4 WHERE level = ?1 AND sx = ?2 AND sz = ?3",
+                )?;
+                for (lvl, rsx, rsz) in to_delete {
+                    del.execute(params![lvl, rsx, rsz])?;
                 }
             }
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO lod_meta (key, val) VALUES ('total_bytes', ?1)",
+            params![total.max(0)],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -391,6 +449,8 @@ impl LodBuilder {
         sz: i32,
         current_mtime: i64,
     ) -> Result<LodSection, SlicerError> {
+        #[cfg(test)]
+        self.build_count.fetch_add(1, Ordering::Relaxed);
         let mut slices_map: BTreeMap<i16, Vec<GridCell>> = BTreeMap::new();
         let mut quadrant_needed = [[true; 2]; 2];
 
@@ -1457,6 +1517,10 @@ mod tests {
         buf
     }
 
+    fn open_test_db(data_dir: &Path, dim_slug: &str) -> Connection {
+        Connection::open(data_dir.join(format!("lod_{dim_slug}.sqlite"))).unwrap()
+    }
+
     fn decode_lod(compressed: &[u8]) -> LodSection {
         let raw = zstd::bulk::decompress(compressed, MAX_LOD_DECOMPRESSED_BYTES).unwrap();
         LodSection::decode(&raw).unwrap()
@@ -1746,32 +1810,26 @@ mod tests {
             .lock()
             .unwrap()
             .clear();
-        let access_before: i64 = {
-            let guard = builder.conns.lock().unwrap();
-            guard["overworld"]
-                .query_row(
-                    "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
+        let access_before: i64 = open_test_db(&data_dir, "overworld")
+            .query_row(
+                "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
 
         let second = builder
             .get_section(&DimensionId::Overworld, 1, 0, 0)
             .unwrap()
             .unwrap();
         assert_eq!(first, second);
-        let access_after: i64 = {
-            let guard = builder.conns.lock().unwrap();
-            guard["overworld"]
-                .query_row(
-                    "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
+        let access_after: i64 = open_test_db(&data_dir, "overworld")
+            .query_row(
+                "SELECT last_access FROM lod_sections_v4 WHERE level = 1 AND sx = 0 AND sz = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(access_after > access_before);
 
         // Rewrite r.0.0.mca with a tinted material -> mtime changes -> cache invalidates and returns new payload!
@@ -1802,13 +1860,18 @@ mod tests {
         lru_builder
             .sqlite_put("testdim", 1, 1, 0, 1, &[2u8; 100])
             .unwrap();
-        let count: i64 = {
-            let guard = lru_builder.conns.lock().unwrap();
-            guard["testdim"]
-                .query_row("SELECT COUNT(*) FROM lod_sections_v4", [], |r| r.get(0))
-                .unwrap()
-        };
+        let count: i64 = open_test_db(&data_dir, "testdim")
+            .query_row("SELECT COUNT(*) FROM lod_sections_v4", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, 1);
+        let meta_total: i64 = open_test_db(&data_dir, "testdim")
+            .query_row(
+                "SELECT val FROM lod_meta WHERE key = 'total_bytes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(meta_total, 100);
         assert!(
             lru_builder
                 .sqlite_get("testdim", 1, 1, 0, 1)
@@ -1824,13 +1887,71 @@ mod tests {
     }
 
     #[test]
+    fn single_flight_concurrent_get_section_builds_once() {
+        let tmp = TempDir::new("singleflight");
+        let world_dir = tmp.0.join("world");
+        let data_dir = tmp.0.join("data");
+        let region_dir = world_dir.join("dimensions/minecraft/overworld/region");
+
+        let palette = vec![TestBlockEntry {
+            name: "minecraft:stone",
+        }];
+        let indices = vec![0u16; 4096];
+        let sky = vec![0xFFu8 as i8; 2048];
+        let blk = vec![0i8; 2048];
+        let nbt = make_chunk_nbt(0, 0, palette, &indices, &sky, &blk);
+        write_test_chunk(&region_dir, &[(0, 0, nbt)]);
+
+        let builder = Arc::new(LodBuilder::new(
+            &world_dir,
+            &data_dir,
+            build_test_assets(),
+            Vec::new(),
+            3,
+            16,
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let builder = Arc::clone(&builder);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                builder
+                    .get_section(&DimensionId::Overworld, 1, 0, 0)
+                    .unwrap()
+                    .unwrap()
+            }));
+        }
+        let first = handles.remove(0).join().unwrap();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), first);
+        }
+        assert_eq!(builder.build_count.load(Ordering::Relaxed), 1);
+
+        let db = open_test_db(&data_dir, "overworld");
+        let rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM lod_sections_v4", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let meta_total: i64 = db
+            .query_row(
+                "SELECT val FROM lod_meta WHERE key = 'total_bytes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(meta_total, first.len() as i64);
+    }
+
+    #[test]
     fn hlod_v2_top_heights_cascade_exact_across_l1_to_l4_and_drops_v1_table() {
         let tmp = TempDir::new("top_heights");
         let world_dir = tmp.0.join("world");
         let data_dir = tmp.0.join("data");
         let region_dir = world_dir.join("dimensions/minecraft/overworld/region");
 
-        // Pre-create legacy v1 lod_sections table in sqlite and verify ensure_conn drops it.
+        // Pre-create legacy v1 lod_sections table in sqlite and verify open_conn drops it.
         std::fs::create_dir_all(&data_dir).unwrap();
         {
             let conn = Connection::open(data_dir.join("lod_overworld.sqlite")).unwrap();
@@ -1881,8 +2002,7 @@ mod tests {
         let builder = LodBuilder::new(&world_dir, &data_dir, build_test_assets(), Vec::new(), 4, 16);
         let l1 = decode_lod(&builder.get_section(&DimensionId::Overworld, 1, 0, 0).unwrap().unwrap());
         {
-            let guard = builder.conns.lock().unwrap();
-            let v1_exists: i64 = guard["overworld"]
+            let v1_exists: i64 = open_test_db(&data_dir, "overworld")
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lod_sections'",
                     [],
