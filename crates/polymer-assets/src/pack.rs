@@ -2,7 +2,7 @@ use crate::AssetError;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -166,6 +166,50 @@ fn is_mod_block_asset(key: &str) -> bool {
             && sub.ends_with(".png"))
 }
 
+const MAX_MOD_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_NESTED_JAR_DEPTH: u8 = 2;
+
+fn load_zip_assets<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    out: &mut HashMap<String, Vec<u8>>,
+    label: &str,
+    depth: u8,
+) {
+    for idx in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() || entry.size() > MAX_MOD_ENTRY_BYTES {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        let key = normalize_rel_path(&enclosed.to_string_lossy());
+        let is_nested_jar = key.starts_with("META-INF/jars/") && key.ends_with(".jar");
+        if !is_nested_jar && !is_mod_block_asset(&key) {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        if is_nested_jar {
+            if depth >= MAX_NESTED_JAR_DEPTH {
+                continue;
+            }
+            match ZipArchive::new(Cursor::new(buf)) {
+                Ok(mut nested) => {
+                    load_zip_assets(&mut nested, out, &format!("{label}!{key}"), depth + 1);
+                }
+                Err(e) => tracing::warn!("skipping corrupt nested jar {key} in {label}: {e}"),
+            }
+        } else {
+            out.insert(key, buf);
+        }
+    }
+}
+
 fn load_mods_dir_assets(
     mods_dir: &Path,
     out: &mut HashMap<String, Vec<u8>>,
@@ -199,25 +243,7 @@ fn load_mods_dir_assets(
                 continue;
             }
         };
-        for idx in 0..archive.len() {
-            let Ok(mut entry) = archive.by_index(idx) else {
-                continue;
-            };
-            if entry.is_dir() || entry.size() > 8 * 1024 * 1024 {
-                continue;
-            }
-            let Some(enclosed) = entry.enclosed_name() else {
-                continue;
-            };
-            let key = normalize_rel_path(&enclosed.to_string_lossy());
-            if !is_mod_block_asset(&key) {
-                continue;
-            }
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            if entry.read_to_end(&mut buf).is_ok() {
-                out.insert(key, buf);
-            }
-        }
+        load_zip_assets(&mut archive, out, &jar_path.display().to_string(), 0);
     }
     Ok(())
 }
@@ -400,6 +426,62 @@ mod tests {
         assert_eq!(
             src_no_pack.read_json("assets/demo/models/block/crate.json").unwrap()["source"],
             "mod"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_with_mods_loads_assets_from_nested_jars_and_skips_corrupt() {
+        let base = std::env::temp_dir().join(format!(
+            "hoshisora_mods_nested_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mods_dir = base.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let nested_bytes = {
+            let mut cursor = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("assets/nested/blockstates/foo.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"variants":{"":{"model":"nested:block/foo"}}}"#)
+                .unwrap();
+            zw.start_file("assets/nested/models/block/foo.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"parent":"minecraft:block/cube_all","textures":{"all":"nested:block/foo"}}"#)
+                .unwrap();
+            zw.start_file("assets/nested/textures/block/foo.png", opts)
+                .unwrap();
+            zw.write_all(b"fake-png-bytes").unwrap();
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+
+        let jar_path = mods_dir.join("outer-mod.jar");
+        {
+            let f = File::create(&jar_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("META-INF/jars/inner.jar", opts).unwrap();
+            zw.write_all(&nested_bytes).unwrap();
+            zw.start_file("META-INF/jars/broken.jar", opts).unwrap();
+            zw.write_all(b"not-a-zip").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let src = LayeredAssetSource::open_with_mods(None, None, Some(&mods_dir)).unwrap();
+        assert!(src.contains("assets/nested/blockstates/foo.json"));
+        assert!(src.contains("assets/nested/models/block/foo.json"));
+        assert!(src.contains("assets/nested/textures/block/foo.png"));
+        assert_eq!(
+            src.read_json("assets/nested/models/block/foo.json").unwrap()["textures"]["all"],
+            "nested:block/foo"
         );
 
         let _ = std::fs::remove_dir_all(&base);
