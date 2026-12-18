@@ -308,9 +308,35 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
     assert_eq!(res_3d.status(), StatusCode::OK);
     assert_eq!(res_3d.headers()[header::CONTENT_TYPE], "application/octet-stream");
     assert_eq!(res_3d.headers()["x-content-encoding"], "zstd");
+    assert_eq!(res_3d.headers()[header::CACHE_CONTROL], "public, max-age=300");
+    let chunk3d_etag = res_3d.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
     let compressed = to_bytes(res_3d.into_body(), 1024 * 1024).await.unwrap();
     let decompressed = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
     assert_eq!(&decompressed[0..4], b"H3DB");
+
+    let res_3d_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d/overworld/0/0?r=1")
+                .header(header::IF_NONE_MATCH, chunk3d_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_3d_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_3d_304.headers()[header::ETAG].to_str().unwrap(),
+        chunk3d_etag
+    );
+    assert_eq!(
+        res_3d_304.headers()[header::CACHE_CONTROL],
+        "public, max-age=300"
+    );
 
     // 7. Assets + SSE headers
     let res_atlas = app
@@ -659,12 +685,38 @@ async fn lod3d_endpoint_and_favicon_mime() {
         "public, max-age=300"
     );
     assert!(!res_ok.headers().contains_key(header::CONTENT_ENCODING));
+    let lod_etag = res_ok.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
     let compressed = to_bytes(res_ok.into_body(), 1024 * 1024).await.unwrap();
     let raw = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
     let decoded = LodSection::decode(&raw).unwrap();
     assert_eq!(decoded.level, 1);
     assert_eq!(decoded.sx, 0);
     assert_eq!(decoded.sz, 0);
+
+    // Revalidation with matching ETag -> 304 with ETag + Cache-Control.
+    let res_lod_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/lod3d/overworld/1/0/0")
+                .header(header::IF_NONE_MATCH, lod_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_lod_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_lod_304.headers()[header::ETAG].to_str().unwrap(),
+        lod_etag
+    );
+    assert_eq!(
+        res_lod_304.headers()[header::CACHE_CONTROL],
+        "public, max-age=300"
+    );
 
     // 3. Absent region -> 204 No Content
     let res_absent = app
@@ -868,9 +920,34 @@ async fn chunk3d_tile_endpoint_returns_h3db_and_204_when_empty() {
     assert_eq!(res_ok.headers()["x-content-encoding"], "zstd");
     assert_eq!(
         res_ok.headers()[header::CACHE_CONTROL],
-        "public, max-age=120"
+        "public, max-age=300"
     );
     assert!(!res_ok.headers().contains_key(header::CONTENT_ENCODING));
+    let tile_etag = res_ok.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let res_tile_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chunk3d-tile/overworld/0/0")
+                .header(header::IF_NONE_MATCH, tile_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_tile_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_tile_304.headers()[header::ETAG].to_str().unwrap(),
+        tile_etag
+    );
+    assert_eq!(
+        res_tile_304.headers()[header::CACHE_CONTROL],
+        "public, max-age=300"
+    );
 
     let compressed = to_bytes(res_ok.into_body(), 1024 * 1024).await.unwrap();
     let raw = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
