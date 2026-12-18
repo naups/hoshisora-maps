@@ -17,7 +17,8 @@ import {
   qualityDprCap,
   qualityMsaa,
   updateGridAnchor,
-} from '../src/bridge3d';
+} from '../src/lod/plan';
+import { LodStream, type MeshPayload, type WorkerRequest } from '../src/lod/stream';
 import { decodeLiveBinary } from '../src/live';
 import { blocksPerTile, LruTileCache, snapDeviceRect } from '../src/map2d';
 import { calcRulerMetrics, parseCoordQuery } from '../src/tools';
@@ -26,6 +27,7 @@ import {
   clampFlySpeed,
   clampLodPreset,
   formatHash,
+  normalizeAtlasMeta,
   normalizeDimSlug,
   parse3dSettings,
   parseHash,
@@ -61,6 +63,16 @@ describe('hash & dimension helpers', () => {
     );
     expect(normalizeDimSlug('minecraft:the_nether')).toBe('the_nether');
     expect(normalizeDimSlug('DIM1')).toBe('the_end');
+  });
+
+  test('normalizes atlas metadata defaults and derives grid dimensions', () => {
+    const defaults = normalizeAtlasMeta(undefined);
+    expect(defaults.tile_size).toBe(16);
+    expect(defaults.cell_size).toBe(32);
+    expect(defaults.gutter).toBe(8);
+    const derived = normalizeAtlasMeta({ atlas_width: 2048, atlas_height: 1024, cell_size: 32 });
+    expect(derived.grid_cols).toBe(64);
+    expect(derived.grid_rows).toBe(32);
   });
 });
 
@@ -143,11 +155,13 @@ describe('ruler, coords, and tile cache', () => {
 });
 
 describe('3D radius and pass range helpers', () => {
-  test('caps initial 3D radius to <= 2 and splits opaque, cutout, and translucent ranges', () => {
-    expect(clamp3dRadius(4)).toBe(2);
-    expect(clamp3dRadius(1)).toBe(1);
-    expect(clamp3dRadius(-3)).toBe(0);
-    expect(clamp3dRadius(Number.NaN)).toBe(2);
+  test('honors maxRadius cap and splits opaque, cutout, and translucent ranges', () => {
+    expect(clamp3dRadius(4, 8)).toBe(4);
+    expect(clamp3dRadius(10, 8)).toBe(8);
+    expect(clamp3dRadius(undefined, 8)).toBe(2);
+    expect(clamp3dRadius(0, 4)).toBe(1);
+    expect(clamp3dRadius(Number.NaN, 4)).toBe(2);
+    expect(clamp3dRadius(-3, 8)).toBe(1);
 
     expect(computePassRanges(108, 72, 24)).toEqual({ opaqueCount: 72, cutoutCount: 24, translucentCount: 12 });
     expect(computePassRanges(108, 72)).toEqual({ opaqueCount: 72, cutoutCount: 0, translucentCount: 36 });
@@ -357,29 +371,28 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     });
   });
 
-  test('plans tile-aligned Voxy quadtree views with hysteresis, border-only clipBounds, and disjoint coverage', () => {
-    expect(l0TileSpan(2)).toBe(3);
-    expect(l0TileSpan(4)).toBe(4);
-    expect(l0TileSpan(6)).toBe(5);
+  test('plans snap-grid quadtree views with 256-block anchor, fog range, and disjoint full coverage', () => {
+    expect(l0TileSpan(0)).toBe(4);
+    expect(l0TileSpan(1)).toBe(4);
+    expect(l0TileSpan(2)).toBe(4);
+    expect(l0TileSpan(3)).toBe(8);
+    expect(l0TileSpan(4)).toBe(8);
+    expect(l0TileSpan(5)).toBe(12);
+    expect(l0TileSpan(6)).toBe(12);
+    expect(l0TileSpan(7)).toBe(16);
+    expect(l0TileSpan(8)).toBe(16);
 
-    // Hysteresis deadband prevents thrashing when straddling a 64-block tile edge
-    expect(updateGridAnchor(10, null, false)).toBe(0); // odd tile 0 spans [0..64), center 32
-    expect(updateGridAnchor(70, 0, false, 12)).toBe(0); // |70 - 32| = 38 <= 44 -> stay at 0
-    expect(updateGridAnchor(77, 0, false, 12)).toBe(1); // |77 - 32| = 45 > 44 -> advance to 1
-
-    const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
-    expect(offPlan.bounds.l0).toEqual({ minX: -1, maxX: 1, minZ: -1, maxZ: 1 });
-    expect(offPlan.chunkBounds).toEqual({ minX: -4, maxX: 7, minZ: -4, maxZ: 7 });
-    expect(offPlan.l0).toHaveLength(9);
-    expect(offPlan.l1).toEqual([]);
-    expect(offPlan.l2).toEqual([]);
-    expect(offPlan.l3).toEqual([]);
-    expect(offPlan.bounds.l1).toBeNull();
-
-    const noLodPlan = planQuadtreeView(0, 0, 2, 'med', 0);
-    expect(noLodPlan.l1).toEqual([]);
-    expect(noLodPlan.l2).toEqual([]);
-    expect(noLodPlan.l3).toEqual([]);
+    for (const span of [4, 8, 12, 16]) {
+      for (const pos of [-1000, -257, -129, -1, 0, 1, 127, 128, 255, 4231]) {
+        const anchor = updateGridAnchor(pos, null, span, 12);
+        expect(anchor % 4 === 0).toBe(true);
+      }
+    }
+    expect(updateGridAnchor(10, null, 4, 12)).toBe(0);
+    expect(updateGridAnchor(250, 0, 4, 12)).toBe(0); // inside [0,256)+hysteresis
+    expect(updateGridAnchor(270, 0, 4, 12)).toBe(4); // crossed edge -> next aligned anchor
+    expect(updateGridAnchor(270, 4, 4, 12)).toBe(4);
+    expect(updateGridAnchor(-20, 0, 4, 12)).toBe(-4);
 
     expect(computeFogRange('off', 3)).toEqual([0, 0]);
     expect(computeFogRange('med', 0)).toEqual([0, 0]);
@@ -389,80 +402,192 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     expect(computeFogRange('near', 3, 12)).toEqual([320 * 0.58, 320 * 0.98]);
     expect(computeFogRange('far', 1, 8)).toEqual([256 * 0.58, 256 * 0.98]);
 
-    // Verify tile-aligned disjoint coverage across L0 + L1 + L2 + L3 with zero gaps and zero overlaps
-    for (const [cx, cz, r0] of [
-      [0, 0, 2],
-      [-5, 9, 8],
-      [3, -7, 4],
-    ] as const) {
-      const plan = planQuadtreeView(cx, cz, r0, 'far', 3);
-      for (const b of [plan.bounds.l1!, plan.bounds.l2!]) {
-        expect(b.minX & 1).toBe(0);
-        expect(b.maxX & 1).toBe(1);
-        expect(b.minZ & 1).toBe(0);
-        expect(b.maxZ & 1).toBe(1);
-      }
+    const offPlan = planQuadtreeView(0, 0, 2, 'off', 3);
+    expect(offPlan.anchor).toEqual([0, 0]);
+    expect(offPlan.bounds.l0).toEqual({ minX: 0, maxX: 3, minZ: 0, maxZ: 3 });
+    expect(offPlan.chunkBounds).toEqual({ minX: 0, maxX: 15, minZ: 0, maxZ: 15 });
+    expect(offPlan.l0).toHaveLength(16);
+    expect(offPlan.l1).toEqual([]);
+    expect(offPlan.l2).toEqual([]);
+    expect(offPlan.l3).toEqual([]);
+    expect(offPlan.bounds.l1).toBeNull();
+    expect(offPlan.l1Prefetch).toEqual([]);
 
-      // Only ring border sections carry clipBounds
-      expect(plan.l1.some((s) => s.clipBounds !== undefined)).toBe(true);
-      expect(plan.l1.some((s) => s.clipBounds === undefined)).toBe(true);
-      expect(plan.l1Prefetch.length).toBeGreaterThan(0);
+    const noLodPlan = planQuadtreeView(0, 0, 2, 'med', 0);
+    expect(noLodPlan.l1).toEqual([]);
+    expect(noLodPlan.l2).toEqual([]);
+    expect(noLodPlan.l3).toEqual([]);
 
-      const b3 = plan.bounds.l3!;
-      const chunkHits = new Map<string, number>();
-      const markChunk = (x: number, z: number) => {
-        const k = `${x},${z}`;
-        chunkHits.set(k, (chunkHits.get(k) ?? 0) + 1);
-      };
-      for (const t of plan.l0) {
-        for (let x = t.minCx; x <= t.maxCx; x++) {
-          for (let z = t.minCz; z <= t.maxCz; z++) markChunk(x, z);
-        }
-      }
-      for (const s of plan.l1) {
-        for (let dx = 0; dx < 4; dx++) {
-          for (let dz = 0; dz < 4; dz++) markChunk(s.sx * 4 + dx, s.sz * 4 + dz);
-        }
-      }
-      for (const s of plan.l2) {
-        for (let dx = 0; dx < 8; dx++) {
-          for (let dz = 0; dz < 8; dz++) markChunk(s.sx * 8 + dx, s.sz * 8 + dz);
-        }
-      }
-      for (const s of plan.l3) {
-        for (let dx = 0; dx < 16; dx++) {
-          for (let dz = 0; dz < 16; dz++) markChunk(s.sx * 16 + dx, s.sz * 16 + dz);
-        }
-      }
-      for (let x = b3.minX * 16; x <= b3.maxX * 16 + 15; x++) {
-        for (let z = b3.minZ * 16; z <= b3.maxZ * 16 + 15; z++) {
-          expect(chunkHits.get(`${x},${z}`)).toBe(1);
-        }
-      }
+    const presets = ['off', 'near', 'med', 'far'] as const;
+    const cases: ReadonlyArray<readonly [number, number]> = [
+      [0, 0],
+      [3, -7],
+      [-5, 9],
+      [-1, -1],
+    ];
 
-      // Closest-first sorting within each level
-      const camX = (cx + 0.5) * 16;
-      const camZ = (cz + 0.5) * 16;
-      for (const [list, step] of [
-        [plan.l0.map((t) => ({ x: t.tx, z: t.tz })), 64],
-        [plan.l1.map((s) => ({ x: s.sx, z: s.sz })), 64],
-        [plan.l2.map((s) => ({ x: s.sx, z: s.sz })), 128],
-        [plan.l3.map((s) => ({ x: s.sx, z: s.sz })), 256],
-      ] as const) {
-        let prevDist2 = -1;
-        for (const p of list) {
-          const d2 = ((p.x + 0.5) * step - camX) ** 2 + ((p.z + 0.5) * step - camZ) ** 2;
-          expect(d2).toBeGreaterThanOrEqual(prevDist2);
-          prevDist2 = d2;
+    for (const r0 of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+      for (let pi = 0; pi < presets.length; pi++) {
+        const preset = presets[pi]!;
+        const [cx, cz] = cases[(r0 + pi) % cases.length]!;
+        const plan = planQuadtreeView(cx, cz, r0, preset, 3);
+        const m = (n: number, d: number) => ((n % d) + d) % d;
+
+        expect(m(plan.bounds.l0.minX, 4)).toBe(0);
+        expect(m(plan.bounds.l0.maxX, 4)).toBe(3);
+        expect(m(plan.bounds.l0.minZ, 4)).toBe(0);
+        expect(m(plan.bounds.l0.maxZ, 4)).toBe(3);
+        if (plan.bounds.l1) {
+          expect(m(plan.bounds.l1.minX, 2)).toBe(0);
+          expect(m(plan.bounds.l1.maxX, 2)).toBe(1);
+          expect(m(plan.bounds.l1.minZ, 2)).toBe(0);
+          expect(m(plan.bounds.l1.maxZ, 2)).toBe(1);
+        }
+        if (plan.bounds.l2) {
+          expect(m(plan.bounds.l2.minX, 2)).toBe(0);
+          expect(m(plan.bounds.l2.maxX, 2)).toBe(1);
+          expect(m(plan.bounds.l2.minZ, 2)).toBe(0);
+          expect(m(plan.bounds.l2.maxZ, 2)).toBe(1);
+        }
+
+        for (const s of [...plan.l1, ...plan.l2, ...plan.l3]) {
+          expect('clipBounds' in s).toBe(false);
+          expect('clipSig' in s).toBe(false);
+        }
+
+        const span = l0TileSpan(r0);
+        if (plan.bounds.l1) {
+          expect(plan.l1Prefetch).toHaveLength(span * span);
+          for (const p of plan.l1Prefetch) {
+            expect(p.level).toBe(1);
+            expect(p.sx).toBeGreaterThanOrEqual(plan.bounds.l0.minX);
+            expect(p.sx).toBeLessThanOrEqual(plan.bounds.l0.maxX);
+            expect(p.sz).toBeGreaterThanOrEqual(plan.bounds.l0.minZ);
+            expect(p.sz).toBeLessThanOrEqual(plan.bounds.l0.maxZ);
+          }
+        } else {
+          expect(plan.l1Prefetch).toHaveLength(0);
+        }
+
+        let outer: { minX: number; maxX: number; minZ: number; maxZ: number };
+        if (plan.bounds.l3) {
+          const b = plan.bounds.l3;
+          outer = { minX: b.minX * 16, maxX: b.maxX * 16 + 15, minZ: b.minZ * 16, maxZ: b.maxZ * 16 + 15 };
+        } else if (plan.bounds.l2) {
+          const b = plan.bounds.l2;
+          outer = { minX: b.minX * 8, maxX: b.maxX * 8 + 7, minZ: b.minZ * 8, maxZ: b.maxZ * 8 + 7 };
+        } else if (plan.bounds.l1) {
+          const b = plan.bounds.l1;
+          outer = { minX: b.minX * 4, maxX: b.maxX * 4 + 3, minZ: b.minZ * 4, maxZ: b.maxZ * 4 + 3 };
+        } else {
+          outer = plan.chunkBounds;
+        }
+
+        const hits = new Map<string, number>();
+        const mark = (x: number, z: number) => {
+          const k = `${x},${z}`;
+          hits.set(k, (hits.get(k) ?? 0) + 1);
+        };
+        for (const t of plan.l0) {
+          for (let x = t.minCx; x <= t.maxCx; x++) {
+            for (let z = t.minCz; z <= t.maxCz; z++) mark(x, z);
+          }
+        }
+        for (const s of plan.l1) {
+          for (let dx = 0; dx < 4; dx++) {
+            for (let dz = 0; dz < 4; dz++) mark(s.sx * 4 + dx, s.sz * 4 + dz);
+          }
+        }
+        for (const s of plan.l2) {
+          for (let dx = 0; dx < 8; dx++) {
+            for (let dz = 0; dz < 8; dz++) mark(s.sx * 8 + dx, s.sz * 8 + dz);
+          }
+        }
+        for (const s of plan.l3) {
+          for (let dx = 0; dx < 16; dx++) {
+            for (let dz = 0; dz < 16; dz++) mark(s.sx * 16 + dx, s.sz * 16 + dz);
+          }
+        }
+        let expectedChunks = 0;
+        for (let x = outer.minX; x <= outer.maxX; x++) {
+          for (let z = outer.minZ; z <= outer.maxZ; z++) {
+            expectedChunks++;
+            expect(hits.get(`${x},${z}`)).toBe(1);
+          }
+        }
+        expect(hits.size).toBe(expectedChunks);
+
+        const camX = (cx + 0.5) * 16;
+        const camZ = (cz + 0.5) * 16;
+        for (const [list, step] of [
+          [plan.l0.map((t) => ({ x: t.tx, z: t.tz })), 64],
+          [plan.l1.map((s) => ({ x: s.sx, z: s.sz })), 64],
+          [plan.l2.map((s) => ({ x: s.sx, z: s.sz })), 128],
+          [plan.l3.map((s) => ({ x: s.sx, z: s.sz })), 256],
+        ] as const) {
+          let prevDist2 = -1;
+          for (const p of list) {
+            const d2 = ((p.x + 0.5) * step - camX) ** 2 + ((p.z + 0.5) * step - camZ) ** 2;
+            expect(d2).toBeGreaterThanOrEqual(prevDist2);
+            prevDist2 = d2;
+          }
         }
       }
     }
 
-    // Clamping to maxLodLevel < preset
     const clamped = planQuadtreeView(0, 0, 2, 'far', 1);
     expect(clamped.l1.length).toBeGreaterThan(0);
     expect(clamped.l2).toEqual([]);
     expect(clamped.l3).toEqual([]);
+  });
+
+  test('stream queues tiles/lod with bounds and drops stale meshes on plan change', () => {
+    const posted: WorkerRequest[] = [];
+    const added = new Map<string, MeshPayload>();
+    const removed: string[] = [];
+    const fake = {
+      postMessage(msg: WorkerRequest) {
+        posted.push(msg);
+      },
+    };
+    const stream = new LodStream(fake, {
+      onMesh(key, mesh) {
+        added.set(key, mesh);
+      },
+      onRemove(key) {
+        removed.push(key);
+      },
+    });
+    stream.setDimension('overworld');
+    const plan = planQuadtreeView(0, 0, 2, 'off', 0, [0, 0]);
+    stream.setPlan(plan);
+    const tileMsgs = posted.filter(
+      (m): m is Extract<WorkerRequest, { type: 'tile' }> => m.type === 'tile',
+    );
+    expect(tileMsgs).toHaveLength(4);
+    const first = tileMsgs[0]!;
+    stream.onMessage({
+      type: 'tile_mesh',
+      key: first.key,
+      epoch: stream.currentEpoch,
+      tx: first.tx,
+      tz: first.tz,
+      vertices: new Float32Array(0),
+      indices: new Uint32Array([0, 1, 2]),
+      opaqueIndexCount: 3,
+      cutoutIndexCount: 0,
+      bounds: new Float32Array([0, 0, 0, 1, 1, 1]),
+    });
+    expect(added.has(first.key)).toBe(true);
+    expect(posted.filter((m) => m.type === 'tile')).toHaveLength(5);
+
+    stream.setPlan(planQuadtreeView(0, 0, 2, 'off', 0, [4, 0]));
+    expect(removed).toContain(first.key);
+
+    const beforeEpoch = stream.currentEpoch;
+    stream.clear(true);
+    expect(stream.currentEpoch).toBe(beforeEpoch + 1);
+    expect(posted.some((m) => m.type === 'clear_lod')).toBe(true);
   });
 
   test('computes view vectors and preserves camera position across orbit/spectate transitions', () => {

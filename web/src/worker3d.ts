@@ -17,17 +17,10 @@ interface MeshEngineInstance {
     minCz: number,
     maxCz: number,
   ): ChunkMeshResult;
+  mesh_lod_zst(bytes: Uint8Array): ChunkMeshResult;
   put_lod_zst(bytes: Uint8Array): void;
-  mesh_cached_lod(
-    level: number,
-    sx: number,
-    sz: number,
-    clipMinX: number,
-    clipMaxX: number,
-    clipMinZ: number,
-    clipMaxZ: number,
-    quadMask: number,
-  ): ChunkMeshResult;
+  mesh_cached_lod(level: number, sx: number, sz: number): ChunkMeshResult;
+  has_lod(level: number, sx: number, sz: number): boolean;
   clear_lod_cache(): void;
   free?: () => void;
 }
@@ -35,12 +28,7 @@ interface MeshEngineInstance {
 interface Wasm3dModule {
   default?: (input?: string | { module_or_path: string }) => Promise<unknown>;
   MeshEngine: new (modelsBin: Uint8Array) => MeshEngineInstance;
-  wgsl_shader(): string;
-  glsl_vertex_shader(): string;
-  glsl_fragment_shader(): string;
 }
-
-type ClipRect = readonly [number, number, number, number];
 
 type WorkerReq =
   | { type: 'init'; base: string; assetsRev?: string; buildVer?: string }
@@ -66,21 +54,12 @@ type WorkerReq =
       level: number;
       sx: number;
       sz: number;
-      clipBounds?: ClipRect;
-      clipSig?: string;
       prefetchOnly?: boolean;
     }
-  | {
-      type: 'lod_remesh';
-      key: string;
-      epoch: number;
-      dim?: string;
-      level: number;
-      sx: number;
-      sz: number;
-      clipBounds?: ClipRect;
-      clipSig?: string;
-    };
+  | { type: 'lod_remesh'; key: string; epoch: number; dim?: string; level: number; sx: number; sz: number };
+
+type EnsureState = 'cached' | 'empty' | 'stale';
+type MeshOutcome = { kind: 'stale' } | { kind: 'empty' } | { kind: 'mesh'; mesh: ChunkMeshResult };
 
 const MAX_RAW_TILE_CACHE = 48;
 const RETRY_DELAYS_MS = [300, 700, 1400] as const;
@@ -95,6 +74,11 @@ let lodEpochGen = 0;
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
+}
+
+function isLodNotCached(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /not in cache|lodnotcached/i.test(msg);
 }
 
 function abortEpochsUpTo(maxEpoch: number): void {
@@ -205,14 +189,7 @@ function postTileMesh(
 }
 
 function postLodMesh(
-  msg: {
-    key: string;
-    epoch: number;
-    level: number;
-    sx: number;
-    sz: number;
-    clipSig?: string;
-  },
+  msg: { key: string; epoch: number; level: number; sx: number; sz: number },
   empty: boolean,
   buffers: ReturnType<typeof extractMeshBuffers>,
 ): void {
@@ -224,7 +201,6 @@ function postLodMesh(
       level: msg.level,
       sx: msg.sx,
       sz: msg.sz,
-      clipSig: msg.clipSig ?? '',
       empty,
       ...buffers,
     },
@@ -233,17 +209,9 @@ function postLodMesh(
 }
 
 function postLodError(
-  msg: { key: string; epoch: number; dim?: string; level: number; sx: number; sz: number },
+  msg: { key: string; epoch: number; level: number; sx: number; sz: number },
   err: unknown,
 ): void {
-  if (msg.dim) {
-    cachedLodKeys.delete(`${msg.dim}:${msg.level}:${msg.sx}:${msg.sz}`);
-  } else {
-    const suffix = `:${msg.level}:${msg.sx}:${msg.sz}`;
-    for (const k of cachedLodKeys) {
-      if (k.endsWith(suffix)) cachedLodKeys.delete(k);
-    }
-  }
   self.postMessage({
     type: 'lod_error',
     key: msg.key,
@@ -255,25 +223,68 @@ function postLodError(
   });
 }
 
-function meshLodBuffers(
-  inst: MeshEngineInstance,
+async function fetchLodBytes(
+  dim: string,
   level: number,
   sx: number,
   sz: number,
-  clipBounds: ClipRect | undefined,
-) {
-  return extractMeshBuffers(
-    inst.mesh_cached_lod(
-      level,
-      sx,
-      sz,
-      clipBounds?.[0] ?? 0,
-      clipBounds?.[1] ?? 0,
-      clipBounds?.[2] ?? 0,
-      clipBounds?.[3] ?? 0,
-      0,
-    ),
-  );
+  epoch: number,
+): Promise<Uint8Array | null | 'stale'> {
+  const gen = lodEpochGen;
+  const url = `${base}/api/v1/lod3d/${encodeURIComponent(dim)}/${level}/${sx}/${sz}`;
+  const res = await fetchWithRetry(url, epoch);
+  if (gen !== lodEpochGen) return 'stale';
+  if (res.status === 204) return null;
+  if (!res.ok) throw new Error(`lod3d HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (gen !== lodEpochGen) return 'stale';
+  return bytes;
+}
+
+async function ensureLodCached(
+  dim: string,
+  level: number,
+  sx: number,
+  sz: number,
+  epoch: number,
+  force = false,
+): Promise<EnsureState> {
+  const key = `${dim}:${level}:${sx}:${sz}`;
+  if (!force && emptyLodKeys.has(key)) return 'empty';
+  if (!force && cachedLodKeys.has(key) && engine?.has_lod(level, sx, sz)) return 'cached';
+
+  cachedLodKeys.delete(key);
+  emptyLodKeys.delete(key);
+  const bytes = await fetchLodBytes(dim, level, sx, sz, epoch);
+  if (bytes === 'stale') return 'stale';
+  if (bytes === null) {
+    emptyLodKeys.add(key);
+    return 'empty';
+  }
+  engine!.put_lod_zst(bytes);
+  cachedLodKeys.add(key);
+  return 'cached';
+}
+
+async function meshCachedOrRefetch(
+  dim: string,
+  level: number,
+  sx: number,
+  sz: number,
+  epoch: number,
+): Promise<MeshOutcome> {
+  const key = `${dim}:${level}:${sx}:${sz}`;
+  let state = await ensureLodCached(dim, level, sx, sz, epoch);
+  if (state !== 'cached') return { kind: state };
+  try {
+    return { kind: 'mesh', mesh: engine!.mesh_cached_lod(level, sx, sz) };
+  } catch (err) {
+    if (!isLodNotCached(err)) throw err;
+    cachedLodKeys.delete(key);
+    state = await ensureLodCached(dim, level, sx, sz, epoch, true);
+    if (state !== 'cached') return { kind: state };
+    return { kind: 'mesh', mesh: engine!.mesh_cached_lod(level, sx, sz) };
+  }
 }
 
 self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
@@ -292,13 +303,7 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
       if (!modelsRes.ok) throw new Error(`models.bin HTTP ${modelsRes.status}`);
       const modelsBin = new Uint8Array(await modelsRes.arrayBuffer());
       engine = new wasm.MeshEngine(modelsBin);
-
-      self.postMessage({
-        type: 'ready',
-        wgsl: wasm.wgsl_shader(),
-        glslVert: wasm.glsl_vertex_shader(),
-        glslFrag: wasm.glsl_fragment_shader(),
-      });
+      self.postMessage({ type: 'ready' });
     } catch (err) {
       self.postMessage({
         type: 'error',
@@ -369,26 +374,9 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
 
   if (msg.type === 'lod_fetch') {
     try {
-      const lodKey = `${msg.dim}:${msg.level}:${msg.sx}:${msg.sz}`;
-      let isEmpty = emptyLodKeys.has(lodKey);
-      if (!isEmpty && !cachedLodKeys.has(lodKey)) {
-        const gen = lodEpochGen;
-        const url = `${base}/api/v1/lod3d/${encodeURIComponent(msg.dim)}/${msg.level}/${msg.sx}/${msg.sz}`;
-        const res = await fetchWithRetry(url, msg.epoch);
-        if (gen !== lodEpochGen) return;
-        if (res.status === 204) {
-          emptyLodKeys.add(lodKey);
-          isEmpty = true;
-        } else {
-          if (!res.ok) throw new Error(`lod3d HTTP ${res.status}`);
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          if (gen !== lodEpochGen) return;
-          engine.put_lod_zst(bytes);
-          cachedLodKeys.add(lodKey);
-        }
-      }
-
       if (msg.prefetchOnly) {
+        const state = await ensureLodCached(msg.dim, msg.level, msg.sx, msg.sz, msg.epoch);
+        if (state === 'stale') return;
         self.postMessage({
           type: 'lod_prefetched',
           key: msg.key,
@@ -396,15 +384,17 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
           level: msg.level,
           sx: msg.sx,
           sz: msg.sz,
-          empty: isEmpty,
+          empty: state === 'empty',
         });
         return;
       }
-      if (isEmpty) {
+      const out = await meshCachedOrRefetch(msg.dim, msg.level, msg.sx, msg.sz, msg.epoch);
+      if (out.kind === 'stale') return;
+      if (out.kind === 'empty') {
         postLodMesh(msg, true, emptyBuffers());
         return;
       }
-      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds));
+      postLodMesh(msg, false, extractMeshBuffers(out.mesh));
     } catch (err) {
       if (isAbortError(err)) return;
       postLodError(msg, err);
@@ -414,8 +404,16 @@ self.onmessage = async (ev: MessageEvent<WorkerReq>) => {
 
   if (msg.type === 'lod_remesh') {
     try {
-      postLodMesh(msg, false, meshLodBuffers(engine, msg.level, msg.sx, msg.sz, msg.clipBounds));
+      const dim = msg.dim ?? '';
+      const out = await meshCachedOrRefetch(dim, msg.level, msg.sx, msg.sz, msg.epoch);
+      if (out.kind === 'stale') return;
+      if (out.kind === 'empty') {
+        postLodMesh(msg, true, emptyBuffers());
+        return;
+      }
+      postLodMesh(msg, false, extractMeshBuffers(out.mesh));
     } catch (err) {
+      if (isAbortError(err)) return;
       postLodError(msg, err);
     }
   }

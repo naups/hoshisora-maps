@@ -901,6 +901,7 @@ async function setViewMode(mode: ViewMode, syncSurfaceOnEnter = true): Promise<v
         base,
         assetsRev: meta.assets_revision,
         buildVer,
+        atlasMeta: meta.atlas_meta,
         dim: state.dim,
         x: state.x,
         y: state.y,

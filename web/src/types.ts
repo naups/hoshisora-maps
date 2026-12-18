@@ -45,6 +45,52 @@ export interface WorldBorderInfo {
   size: number;
 }
 
+export interface AtlasMeta {
+  atlas_width: number;
+  atlas_height: number;
+  tile_size: number;
+  cell_size: number;
+  gutter: number;
+  grid_cols: number;
+  grid_rows: number;
+  tile_count: number;
+  model_count: number;
+  state_count: number;
+  resolved_states: number;
+  resolved_percent: number;
+}
+
+export const DEFAULT_ATLAS_META: AtlasMeta = {
+  atlas_width: 0,
+  atlas_height: 0,
+  tile_size: 16,
+  cell_size: 32,
+  gutter: 8,
+  grid_cols: 0,
+  grid_rows: 0,
+  tile_count: 0,
+  model_count: 0,
+  state_count: 0,
+  resolved_states: 0,
+  resolved_percent: 0,
+};
+
+export function normalizeAtlasMeta(meta?: Partial<AtlasMeta> | null): AtlasMeta {
+  const out: AtlasMeta = { ...DEFAULT_ATLAS_META, ...(meta ?? {}) };
+  if (!Number.isFinite(out.tile_size) || out.tile_size <= 0) out.tile_size = 16;
+  if (!Number.isFinite(out.cell_size) || out.cell_size <= 0) out.cell_size = 32;
+  if (!Number.isFinite(out.gutter) || out.gutter < 0) out.gutter = 8;
+  if (!Number.isFinite(out.atlas_width) || out.atlas_width <= 0) out.atlas_width = 0;
+  if (!Number.isFinite(out.atlas_height) || out.atlas_height <= 0) out.atlas_height = 0;
+  if (!Number.isFinite(out.grid_cols) || out.grid_cols <= 0) {
+    out.grid_cols = out.atlas_width > 0 ? Math.floor(out.atlas_width / out.cell_size) : 0;
+  }
+  if (!Number.isFinite(out.grid_rows) || out.grid_rows <= 0) {
+    out.grid_rows = out.atlas_height > 0 ? Math.floor(out.atlas_height / out.cell_size) : 0;
+  }
+  return out;
+}
+
 export interface MapMetaResponse {
   version: string;
   base_path: string;
@@ -56,6 +102,7 @@ export interface MapMetaResponse {
   enable_3d_lod?: boolean;
   max_3d_lod_level?: number;
   ui?: UiConfig;
+  atlas_meta?: AtlasMeta;
 }
 
 export interface PublicMarker {
