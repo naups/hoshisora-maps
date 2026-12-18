@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::xxh3_64;
 
 const TILE_SIZE: u32 = 16;
+const GUTTER: u32 = 8;
+const CELL_SIZE: u32 = TILE_SIZE + GUTTER * 2;
 
 const COMMON_VANILLA_BLOCKS: &[&str] = &[
     "minecraft:stone",
@@ -149,9 +151,13 @@ pub struct AssetRegistry {
     revision_hash: String,
     tex_to_slot: HashMap<String, TextureSlot>,
     tiles: Vec<RgbaImage>,
+    tile_count: usize,
     grid_cols: u32,
     grid_rows: u32,
     resolved_state_count: usize,
+    resolved_manifest_keys: std::collections::HashSet<String>,
+    model_dedup: HashMap<Vec<u8>, u16>,
+    placeholder_model_id: Option<u16>,
     fallback_model_id: u16,
     hidden_solid_lut: BlockColorInfo,
 }
@@ -199,6 +205,7 @@ impl AssetRegistry {
         let mut tiles: Vec<RgbaImage> = Vec::new();
         let mut resolved_entries: Vec<(String, ResolvedModel, Option<BlockAppearanceEntry>)> =
             Vec::new();
+        let mut unresolved_manifest_keys: Vec<String> = Vec::new();
 
         for key in candidate_keys {
             let (base_id, _) = parse_canonical_key(&key);
@@ -212,6 +219,8 @@ impl AssetRegistry {
             if let Some(resolved) = resolve_block_model(&source, &key, manifest_entry.as_ref()) {
                 register_model_textures(&source, &resolved, &mut tex_to_slot, &mut tiles);
                 resolved_entries.push((key, resolved, manifest_entry));
+            } else if manifest_entry.is_some() {
+                unresolved_manifest_keys.push(key);
             }
         }
 
@@ -220,8 +229,8 @@ impl AssetRegistry {
         let fallback_slot = ensure_texture_slot(&source, fallback_tex, &mut tex_to_slot, &mut tiles);
 
         let (grid_cols, grid_rows) = choose_power_of_two_grid(tiles.len());
-        let atlas_width = grid_cols * TILE_SIZE;
-        let atlas_height = grid_rows * TILE_SIZE;
+        let atlas_width = grid_cols * CELL_SIZE;
+        let atlas_height = grid_rows * CELL_SIZE;
         let grid = AtlasGrid {
             cols: grid_cols,
             width: atlas_width,
@@ -231,8 +240,9 @@ impl AssetRegistry {
         for (idx, tile) in tiles.iter().enumerate() {
             let tx = (idx as u32) % grid_cols;
             let ty = (idx as u32) / grid_cols;
-            let _ = atlas_rgba.copy_from(tile, tx * TILE_SIZE, ty * TILE_SIZE);
+            pack_tile_into_atlas(&mut atlas_rgba, tile, tx, ty);
         }
+        let tile_count = tiles.len();
 
         let mut key_to_id: HashMap<String, u16> = HashMap::new();
         let mut lut: Vec<BlockColorInfo> = Vec::new();
@@ -270,23 +280,46 @@ impl AssetRegistry {
         lut.push(fallback_lut);
         models.push(make_fallback_cube_def(fallback_model_id, fallback_slot, grid));
 
+        let mut model_dedup: HashMap<Vec<u8>, u16> = HashMap::new();
         for (key, resolved, manifest_entry) in resolved_entries {
-            if models.len() >= usize::from(HIDDEN_SOLID_MODEL_ID) {
-                tracing::warn!("model limit reached (65534); skipping remaining states");
-                break;
-            }
-            let id = models.len() as u16;
+            let tentative_id = models.len() as u16;
             let (def, color_info) = build_model_and_lut(
-                id,
+                tentative_id,
                 &key,
                 &resolved,
                 manifest_entry.as_ref(),
                 &tex_to_slot,
                 grid,
             );
+            let dedup_key = model_dedup_key(&def, &color_info);
+            if let Some(&existing_id) = model_dedup.get(&dedup_key) {
+                register_key_id(&mut key_to_id, key, existing_id);
+                continue;
+            }
+            if models.len() >= usize::from(HIDDEN_SOLID_MODEL_ID) {
+                tracing::warn!("model limit reached (65534); skipping remaining states");
+                break;
+            }
+            let id = models.len() as u16;
             register_key_id(&mut key_to_id, key, id);
             lut.push(color_info);
             models.push(def);
+            model_dedup.insert(dedup_key, id);
+        }
+
+        let mut placeholder_model_id = None;
+        if !unresolved_manifest_keys.is_empty() {
+            let placeholder_id = models.len() as u16;
+            placeholder_model_id = Some(placeholder_id);
+            lut.push(make_placeholder_lut(fallback_slot));
+            models.push(make_placeholder_model_def(
+                placeholder_id,
+                fallback_slot,
+                grid,
+            ));
+            for key in unresolved_manifest_keys {
+                register_key_id(&mut key_to_id, key, placeholder_id);
+            }
         }
 
         let models_bin_data = AtlasModelsBin {
@@ -294,7 +327,24 @@ impl AssetRegistry {
             atlas_height: atlas_height as u16,
             models,
         };
-        let resolved_state_count = key_to_id.len();
+        let mut resolved_manifest_keys = std::collections::HashSet::new();
+        if !manifest_blocks.is_empty() {
+            for key in manifest_blocks.keys() {
+                let (base, _) = parse_canonical_key(key);
+                let id = key_to_id
+                    .get(key)
+                    .or_else(|| key_to_id.get(base))
+                    .copied();
+                if id.is_some_and(|id| Some(id) != placeholder_model_id) {
+                    resolved_manifest_keys.insert(key.clone());
+                }
+            }
+        }
+        let resolved_state_count = if manifest_blocks.is_empty() {
+            key_to_id.len()
+        } else {
+            resolved_manifest_keys.len()
+        };
         let mut registry = Self {
             source,
             manifest_blocks,
@@ -308,9 +358,13 @@ impl AssetRegistry {
             revision_hash: String::new(),
             tex_to_slot,
             tiles,
+            tile_count,
             grid_cols,
             grid_rows,
             resolved_state_count,
+            resolved_manifest_keys,
+            model_dedup,
+            placeholder_model_id,
             fallback_model_id,
             hidden_solid_lut: BlockColorInfo::DEFAULT_SOLID,
         };
@@ -349,23 +403,38 @@ impl AssetRegistry {
                 self.sync_atlas_with_new_tiles(prev_tile_count);
             }
 
-            let id = self.models_bin_data.models.len() as u16;
+            let tentative_id = self.models_bin_data.models.len() as u16;
             let grid = AtlasGrid {
                 cols: self.grid_cols,
-                width: self.atlas_rgba.width(),
-                height: self.atlas_rgba.height(),
+                width: self.grid_cols * CELL_SIZE,
+                height: self.grid_rows * CELL_SIZE,
             };
             let (def, color_info) = build_model_and_lut(
-                id,
+                tentative_id,
                 &canon,
                 &resolved,
                 manifest_entry.as_ref(),
                 &self.tex_to_slot,
                 grid,
             );
-            register_key_id(&mut self.key_to_id, canon, id);
+            let dedup_key = model_dedup_key(&def, &color_info);
+            if let Some(&existing_id) = self.model_dedup.get(&dedup_key) {
+                register_key_id(&mut self.key_to_id, canon.clone(), existing_id);
+                self.record_dynamic_resolution(&canon, existing_id);
+                if new_tiles_added
+                    && let Err(err) = self.reencode_outputs(true)
+                {
+                    tracing::warn!("failed to re-encode asset outputs on dynamic resolve: {err}");
+                }
+                return existing_id;
+            }
+
+            let id = self.models_bin_data.models.len() as u16;
+            register_key_id(&mut self.key_to_id, canon.clone(), id);
+            self.record_dynamic_resolution(&canon, id);
             self.lut.push(color_info);
             self.models_bin_data.models.push(def);
+            self.model_dedup.insert(dedup_key, id);
 
             if let Err(err) = self.reencode_outputs(new_tiles_added) {
                 tracing::warn!("failed to re-encode asset outputs on dynamic resolve: {err}");
@@ -376,12 +445,14 @@ impl AssetRegistry {
         if is_waterlogged {
             let wl_base_key = format!("{base_id}[waterlogged=true]");
             if let Some(&wl_id) = self.key_to_id.get(&wl_base_key) {
-                self.key_to_id.insert(canon, wl_id);
+                self.key_to_id.insert(canon.clone(), wl_id);
+                self.record_dynamic_resolution(&canon, wl_id);
                 return wl_id;
             }
             if let Some(&base_model_id) = self.key_to_id.get(base_id) {
                 if self.is_model_submerged(base_model_id) {
-                    self.key_to_id.insert(canon, base_model_id);
+                    self.key_to_id.insert(canon.clone(), base_model_id);
+                    self.record_dynamic_resolution(&canon, base_model_id);
                     return base_model_id;
                 }
                 if self.models_bin_data.models.len() < usize::from(HIDDEN_SOLID_MODEL_ID) {
@@ -392,7 +463,8 @@ impl AssetRegistry {
                     cloned_def.submerged = true;
                     let cloned_lut = *self.lut_by_id(base_model_id);
                     self.key_to_id.insert(wl_base_key, id);
-                    self.key_to_id.insert(canon, id);
+                    self.key_to_id.insert(canon.clone(), id);
+                    self.record_dynamic_resolution(&canon, id);
                     self.lut.push(cloned_lut);
                     self.models_bin_data.models.push(cloned_def);
                     if let Err(err) = self.reencode_outputs(false) {
@@ -409,17 +481,36 @@ impl AssetRegistry {
         if props.contains_key("waterlogged") {
             let dry_key = format_key_without_prop(base_id, &props, "waterlogged");
             if let Some(&dry_id) = self.key_to_id.get(&dry_key) {
-                self.key_to_id.insert(canon, dry_id);
+                self.key_to_id.insert(canon.clone(), dry_id);
+                self.record_dynamic_resolution(&canon, dry_id);
                 return dry_id;
             }
         }
 
         if let Some(&base_model_id) = self.key_to_id.get(base_id) {
-            self.key_to_id.insert(canon, base_model_id);
+            self.key_to_id.insert(canon.clone(), base_model_id);
+            self.record_dynamic_resolution(&canon, base_model_id);
             return base_model_id;
         }
 
         self.fallback_model_id
+    }
+
+    fn record_dynamic_resolution(&mut self, canon: &str, id: u16) {
+        if self.manifest_blocks.is_empty() {
+            self.resolved_state_count = self.key_to_id.len();
+            return;
+        }
+        if Some(id) == self.placeholder_model_id {
+            return;
+        }
+        let (base, _) = parse_canonical_key(canon);
+        for key in [canon, base] {
+            if self.manifest_blocks.contains_key(key) {
+                self.resolved_manifest_keys.insert(key.to_string());
+            }
+        }
+        self.resolved_state_count = self.resolved_manifest_keys.len();
     }
 
     /// Looks up a blockstate's `model_id`, falling back to stripping `[...]` properties and then to fallback ID.
@@ -518,22 +609,26 @@ impl AssetRegistry {
 
     #[must_use]
     pub fn atlas_meta(&self) -> AtlasMeta {
-        let state_count = self.manifest_blocks.len().max(self.key_to_id.len());
-        let resolved_states = self.resolved_state_count.min(self.key_to_id.len());
+        let state_count = if self.manifest_blocks.is_empty() {
+            self.key_to_id.len()
+        } else {
+            self.manifest_blocks.len()
+        };
+        let resolved_states = self.resolved_state_count.min(state_count);
         let resolved_percent = if state_count == 0 {
             0.0
         } else {
             (resolved_states as f32 / state_count as f32) * 100.0
         };
         AtlasMeta {
-            atlas_width: self.atlas_rgba.width(),
-            atlas_height: self.atlas_rgba.height(),
+            atlas_width: self.grid_cols * CELL_SIZE,
+            atlas_height: self.grid_rows * CELL_SIZE,
             tile_size: TILE_SIZE,
-            cell_size: TILE_SIZE,
-            gutter: 0,
+            cell_size: CELL_SIZE,
+            gutter: GUTTER,
             grid_cols: self.grid_cols,
             grid_rows: self.grid_rows,
-            tile_count: self.tiles.len() as u32,
+            tile_count: self.tile_count as u32,
             model_count: self.models_bin_data.models.len() as u32,
             state_count: state_count as u32,
             resolved_states: resolved_states as u32,
@@ -556,7 +651,7 @@ impl AssetRegistry {
             while self.tiles.len() > (self.grid_cols * self.grid_rows) as usize {
                 self.grid_rows *= 2;
             }
-            let new_h = self.grid_rows * TILE_SIZE;
+            let new_h = self.grid_rows * CELL_SIZE;
             let mut grown = RgbaImage::new(self.atlas_rgba.width(), new_h);
             let _ = grown.copy_from(&self.atlas_rgba, 0, 0);
             let old_h = self.atlas_rgba.height() as f32;
@@ -576,10 +671,9 @@ impl AssetRegistry {
         for idx in prev_tile_count..self.tiles.len() {
             let tx = (idx as u32) % self.grid_cols;
             let ty = (idx as u32) / self.grid_cols;
-            let _ = self
-                .atlas_rgba
-                .copy_from(&self.tiles[idx], tx * TILE_SIZE, ty * TILE_SIZE);
+            pack_tile_into_atlas(&mut self.atlas_rgba, &self.tiles[idx], tx, ty);
         }
+        self.tile_count = self.tiles.len();
     }
 
     fn reencode_outputs(&mut self, encode_atlas: bool) -> Result<(), AssetError> {
@@ -1211,14 +1305,146 @@ fn build_model_and_lut(
     (model_def, color_info)
 }
 
+fn pack_tile_into_atlas(atlas: &mut RgbaImage, tile: &RgbaImage, tx: u32, ty: u32) {
+    let cell_x = tx * CELL_SIZE;
+    let cell_y = ty * CELL_SIZE;
+    let edge_max = GUTTER + TILE_SIZE - 1;
+    for y in 0..CELL_SIZE {
+        let sy = y.clamp(GUTTER, edge_max) - GUTTER;
+        for x in 0..CELL_SIZE {
+            let sx = x.clamp(GUTTER, edge_max) - GUTTER;
+            atlas.put_pixel(cell_x + x, cell_y + y, *tile.get_pixel(sx, sy));
+        }
+    }
+}
+
 fn slot_uv_bounds(slot_idx: usize, grid: AtlasGrid) -> (f32, f32, f32, f32) {
     let tx = (slot_idx as u32) % grid.cols;
     let ty = (slot_idx as u32) / grid.cols;
-    let u0 = (tx * TILE_SIZE) as f32 / grid.width as f32;
-    let v0 = (ty * TILE_SIZE) as f32 / grid.height as f32;
-    let u1 = ((tx + 1) * TILE_SIZE) as f32 / grid.width as f32;
-    let v1 = ((ty + 1) * TILE_SIZE) as f32 / grid.height as f32;
+    let x0 = tx * CELL_SIZE + GUTTER;
+    let y0 = ty * CELL_SIZE + GUTTER;
+    let u0 = x0 as f32 / grid.width as f32;
+    let v0 = y0 as f32 / grid.height as f32;
+    let u1 = (x0 + TILE_SIZE) as f32 / grid.width as f32;
+    let v1 = (y0 + TILE_SIZE) as f32 / grid.height as f32;
     (u0, v0, u1, v1)
+}
+
+fn tint_tag_rgb(tint: TintKind) -> (u8, u32) {
+    match tint {
+        TintKind::None => (0, 0),
+        TintKind::Grass => (1, 0),
+        TintKind::Foliage => (2, 0),
+        TintKind::DryFoliage => (3, 0),
+        TintKind::Water => (4, 0),
+        TintKind::Constant(c) => (5, c),
+    }
+}
+
+/// Mirrors `AtlasModelsBin::encode`'s per-model layout with a disposable id.
+fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + m.cuboids.len() * 64);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(m.pass as u8);
+    let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((m.submerged as u8) << 2);
+    out.push(flags);
+    out.push(m.light_emission);
+    let (tint_tag, tint_rgb) = tint_tag_rgb(m.tint);
+    out.push(tint_tag);
+    out.extend_from_slice(&tint_rgb.to_le_bytes()[..3]);
+    let cub_len = u16::try_from(m.cuboids.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&cub_len.to_le_bytes());
+    for c in &m.cuboids {
+        for f in c.from {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in c.to {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.push(c.rot_axis);
+        out.extend_from_slice(&c.rot_angle.to_le_bytes());
+        for f in c.rot_origin {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        let mut mask = 0u8;
+        for (i, face) in c.faces.iter().enumerate() {
+            if face.is_some() {
+                mask |= 1 << i;
+            }
+        }
+        out.push(mask);
+        for face in c.faces.iter().flatten() {
+            out.extend_from_slice(&face.u0.to_le_bytes());
+            out.extend_from_slice(&face.v0.to_le_bytes());
+            out.extend_from_slice(&face.u1.to_le_bytes());
+            out.extend_from_slice(&face.v1.to_le_bytes());
+            out.push(face.tint as u8);
+            out.push(face.cull_face);
+        }
+    }
+    out
+}
+
+fn model_dedup_key(def: &BlockModelDef, color: &BlockColorInfo) -> Vec<u8> {
+    let mut key = encode_model_def_for_dedup(def);
+    key.extend_from_slice(&color.rgba);
+    key.extend_from_slice(&color.side_rgba);
+    let (tint_tag, tint_rgb) = tint_tag_rgb(color.tint);
+    key.push(tint_tag);
+    key.extend_from_slice(&tint_rgb.to_le_bytes()[..3]);
+    let flags = (color.is_air as u8)
+        | ((color.is_water as u8) << 1)
+        | ((color.is_opaque as u8) << 2)
+        | ((color.is_translucent as u8) << 3)
+        | ((color.is_foliage as u8) << 4);
+    key.push(flags);
+    key.push(color.light_emission);
+    key
+}
+
+fn make_placeholder_lut(slot: TextureSlot) -> BlockColorInfo {
+    BlockColorInfo {
+        rgba: slot.avg_rgba,
+        side_rgba: slot.avg_rgba,
+        tint: TintKind::None,
+        is_air: false,
+        is_water: false,
+        is_opaque: true,
+        is_translucent: false,
+        is_foliage: false,
+        light_emission: 0,
+    }
+}
+
+fn make_placeholder_model_def(id: u16, slot: TextureSlot, grid: AtlasGrid) -> BlockModelDef {
+    let (u0, v0, u1, v1) = slot_uv_bounds(slot.slot_idx, grid);
+    let face = |_idx: usize| {
+        Some(FaceUv {
+            u0,
+            v0,
+            u1,
+            v1,
+            tint: false,
+            cull_face: 255,
+        })
+    };
+    BlockModelDef {
+        id,
+        pass: RenderPass::Opaque,
+        is_full_cube: false,
+        opaque: true,
+        submerged: false,
+        light_emission: 0,
+        tint: TintKind::None,
+        cuboids: vec![ModelCuboid {
+            from: [2.0 / 16.0, 0.0, 2.0 / 16.0],
+            to: [14.0 / 16.0, 1.0, 14.0 / 16.0],
+            faces: std::array::from_fn(face),
+            rot_axis: 0,
+            rot_angle: 0.0,
+            rot_origin: [0.5, 0.5, 0.5],
+        }],
+    }
 }
 
 fn merge_render_pass(a: RenderPass, b: RenderPass) -> RenderPass {
@@ -2043,5 +2269,209 @@ mod tests {
         assert!(!reg.models_bin().is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn atlas_gutter_layout_centers_tiles_clamps_edges_and_meta_matches() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_gutter_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut tile = RgbaImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                tile.put_pixel(x, y, Rgba([(x * 16) as u8, (y * 16) as u8, 7, 255]));
+            }
+        }
+        let pack_zip = tmp_dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&pack_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("assets/demo/textures/block/gutter_block.png", opts)
+                .unwrap();
+            zw.write_all(&encode_rgba_png(&tile)).unwrap();
+            zw.start_file("assets/demo/blockstates/gutter_block.json", opts)
+                .unwrap();
+            zw.write_all(br#"{"variants":{"":{"model":"demo:block/gutter_block"}}}"#)
+                .unwrap();
+            zw.start_file("assets/demo/models/block/gutter_block.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{"parent":"minecraft:block/cube_all","textures":{"all":"demo:block/gutter_block"}}"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let registry = AssetRegistry::build(None, Some(&pack_zip), None).unwrap();
+        let id = registry.lookup_id("demo:gutter_block");
+        assert_ne!(id, AIR_MODEL_ID);
+        assert_ne!(id, registry.fallback_model_id);
+        let model = registry.models().models.iter().find(|m| m.id == id).unwrap();
+        let face = model.cuboids[0].faces[FACE_UP].unwrap();
+        let aw = registry.atlas_rgba().width();
+        let ah = registry.atlas_rgba().height();
+        let x0 = (face.u0 * aw as f32).round() as u32;
+        let y0 = (face.v0 * ah as f32).round() as u32;
+        let x1 = (face.u1 * aw as f32).round() as u32;
+        let y1 = (face.v1 * ah as f32).round() as u32;
+        assert_eq!(x1 - x0, TILE_SIZE);
+        assert_eq!(y1 - y0, TILE_SIZE);
+        assert_eq!(x0 % CELL_SIZE, GUTTER);
+        assert_eq!(y0 % CELL_SIZE, GUTTER);
+
+        let px = |x: u32, y: u32| registry.atlas_rgba().get_pixel(x, y).0;
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(px(x0 + x, y0 + y), tile.get_pixel(x, y).0);
+            }
+        }
+        for y in y0..y1 {
+            assert_eq!(px(x0 - 1, y), px(x0, y));
+            assert_eq!(px(x1, y), px(x1 - 1, y));
+        }
+        for x in x0..x1 {
+            assert_eq!(px(x, y0 - 1), px(x, y0));
+            assert_eq!(px(x, y1), px(x, y1 - 1));
+        }
+        assert_eq!(px(x0 - 1, y0 - 1), tile.get_pixel(0, 0).0);
+
+        let meta = registry.atlas_meta();
+        assert_eq!(meta.tile_size, 16);
+        assert_eq!(meta.cell_size, 32);
+        assert_eq!(meta.gutter, 8);
+        assert_eq!(meta.atlas_width, aw);
+        assert_eq!(meta.atlas_height, ah);
+        assert_eq!(meta.atlas_width, meta.grid_cols * CELL_SIZE);
+        assert_eq!(meta.atlas_height, meta.grid_rows * CELL_SIZE);
+        assert_eq!(meta.tile_count, registry.tiles.len() as u32);
+        assert_eq!(meta.model_count, registry.models().models.len() as u32);
+        assert_eq!(meta.state_count, registry.key_to_id.len() as u32);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn identical_models_are_deduplicated_and_models_bin_shrinks() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hoshisora_atlas_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let pack_zip = tmp_dir.join("pack.zip");
+        {
+            let file = std::fs::File::create(&pack_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            let tex = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba([40, 90, 160, 255])));
+            zw.start_file("assets/demo/textures/block/shared.png", opts)
+                .unwrap();
+            zw.write_all(&tex).unwrap();
+            zw.start_file("assets/demo/models/block/shared.json", opts)
+                .unwrap();
+            zw.write_all(
+                br#"{"parent":"minecraft:block/cube_all","textures":{"all":"demo:block/shared"}}"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut blocks = BTreeMap::new();
+        for i in 0..200 {
+            blocks.insert(
+                format!("demo:dup_{i}"),
+                BlockAppearanceEntry {
+                    visual_kind: VisualKind::PolymerBlock,
+                    client_blockstate: None,
+                    model_id: Some("demo:block/shared".into()),
+                    textures: BTreeMap::new(),
+                    tint: TintKind::None,
+                    light_emission: 0,
+                    opaque: true,
+                    waterlogged: false,
+                },
+            );
+        }
+        let manifest = BlockAppearanceManifest {
+            schema_version: 1,
+            mc_version: "26.2".into(),
+            generated_at: 1_796_130_000,
+            blocks,
+        };
+
+        let registry = AssetRegistry::build(None, Some(&pack_zip), Some(&manifest)).unwrap();
+        let id_a = registry.lookup_id("demo:dup_0");
+        let id_b = registry.lookup_id("demo:dup_199");
+        assert_ne!(id_a, AIR_MODEL_ID);
+        assert_eq!(id_a, id_b);
+
+        let meta = registry.atlas_meta();
+        assert_eq!(meta.state_count, 200);
+        assert_eq!(meta.resolved_states, 200);
+        assert!(meta.model_count < meta.state_count);
+        assert_eq!(registry.models().models.len(), registry.lut.len());
+        let decoded = AtlasModelsBin::decode(registry.models_bin()).unwrap();
+        assert_eq!(decoded.models.len(), meta.model_count as usize);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn unresolved_manifest_entry_gets_placeholder_and_lowers_resolved_percent() {
+        let mut blocks = BTreeMap::new();
+        blocks.insert(
+            "universal_graves:grave".into(),
+            BlockAppearanceEntry {
+                visual_kind: VisualKind::DisplayEntity,
+                client_blockstate: None,
+                model_id: None,
+                textures: BTreeMap::new(),
+                tint: TintKind::None,
+                light_emission: 0,
+                opaque: true,
+                waterlogged: false,
+            },
+        );
+        let manifest = BlockAppearanceManifest {
+            schema_version: 1,
+            mc_version: "26.2".into(),
+            generated_at: 1_796_130_000,
+            blocks,
+        };
+
+        let registry = AssetRegistry::build(None, None, Some(&manifest)).unwrap();
+        let id = registry.lookup_id("universal_graves:grave");
+        assert_ne!(id, AIR_MODEL_ID);
+        assert_ne!(id, registry.fallback_model_id);
+        assert_ne!(id, 1);
+
+        let model = registry.models().models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(model.cuboids.len(), 1);
+        assert!(model.opaque);
+        assert!(!model.is_full_cube);
+        assert_eq!(model.tint, TintKind::None);
+        let cuboid = &model.cuboids[0];
+        assert!((cuboid.from[0] - 2.0 / 16.0).abs() < 1e-4);
+        assert!((cuboid.from[1] - 0.0).abs() < 1e-4);
+        assert!((cuboid.to[0] - 14.0 / 16.0).abs() < 1e-4);
+        assert!((cuboid.to[1] - 1.0).abs() < 1e-4);
+
+        let meta = registry.atlas_meta();
+        assert_eq!(meta.state_count, 1);
+        assert_eq!(meta.resolved_states, 0);
+        assert!(meta.resolved_percent < 100.0);
+        assert_eq!(registry.models().models.len(), registry.lut.len());
     }
 }
