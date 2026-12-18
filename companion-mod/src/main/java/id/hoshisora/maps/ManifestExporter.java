@@ -83,6 +83,8 @@ public final class ManifestExporter {
         root.addProperty("schema_version", 1);
         root.addProperty("mc_version", (mcVersion != null && !mcVersion.isBlank()) ? mcVersion : "unknown");
         root.addProperty("generated_at", Instant.now().getEpochSecond());
+        root.addProperty("block_count", blockCount);
+        root.addProperty("state_count", stateCount);
         root.add("blocks", blocksJson);
 
         try {

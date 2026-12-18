@@ -47,9 +47,12 @@ export function createMaterials(
   atlasTex.anisotropy = Math.max(1, maxAnisotropy);
   atlasTex.needsUpdate = true;
 
-  const inset = meta.cell_size > 0 ? Math.min(0.45, meta.gutter / meta.cell_size) : 0;
-
-  const uInset = uniform(inset);
+  const uHalfTexel = uniform(
+    new THREE.Vector2(
+      0.5 / Math.max(1, meta.atlas_width),
+      0.5 / Math.max(1, meta.atlas_height),
+    ),
+  );
   const uFullbright = uniform(0);
   const uAmbient = uniform(1);
   const uSky = uniform(new THREE.Vector3(0.38, 0.62, 0.92));
@@ -82,8 +85,8 @@ export function createMaterials(
   const lightAmount = select(isEmissive, max(ambient, clamp(tint.a, 0.0, 1.0)), ambient);
 
   const tiled = rect.xy.add(fract(localUv).mul(rect.zw));
-  const uvMin = rect.xy.add(rect.zw.mul(uInset));
-  const uvMax = rect.xy.add(rect.zw.mul(float(1.0).sub(uInset)));
+  const uvMin = rect.xy.add(uHalfTexel);
+  const uvMax = rect.xy.add(rect.zw).sub(uHalfTexel);
   const atlasUv = clamp(tiled, uvMin, uvMax);
   const texSample = texture(atlasTex, atlasUv);
 
