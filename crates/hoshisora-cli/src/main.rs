@@ -184,10 +184,11 @@ fn build_asset_registry(cfg: &AppConfig, vanilla_override: Option<&Path>) -> Res
         None
     };
 
-    let mut registry = AssetRegistry::build_with_mods(
+    let mut registry = AssetRegistry::build_with_sources(
         vanilla_dir.as_deref(),
         pack_opt,
         mods_opt,
+        &cfg.minecraft.extra_asset_dirs,
         manifest.as_ref(),
     )?;
     registry.release_build_buffers();
@@ -460,6 +461,29 @@ fn cmd_doctor(cfg: &AppConfig) {
             }
         }
         _ => println!("  [INFO] mods_dir: disabled"),
+    }
+    if cfg.minecraft.extra_asset_dirs.is_empty() {
+        println!("  [INFO] extra_asset_dirs: disabled");
+    } else {
+        for dir in &cfg.minecraft.extra_asset_dirs {
+            let jar_count = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .filter(|e| {
+                            e.path()
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            println!(
+                "  [{}] extra_asset_dir: {} ({jar_count} .jar files)",
+                if dir.is_dir() { "OK" } else { "WARN" },
+                dir.display()
+            );
+        }
     }
 
     if cfg.minecraft.manifest_path.as_os_str().is_empty() {

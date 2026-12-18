@@ -9,6 +9,13 @@ pub const HIDDEN_SOLID_MODEL_ID: u16 = 0xFFFF;
 pub const HM3D_MAGIC: [u8; 4] = *b"HM3D";
 pub const HM3D_VERSION: u8 = 1;
 
+/// HM2 vertex layout: pos(3), local_uv(2), atlas_rect(4), tint(4: rgb + alpha/light), flags(1).
+pub const HM2_FLOATS_PER_VERTEX: usize = 14;
+pub const HM2_FLAG_LOD_QUAD: f32 = 1.0;
+pub const HM2_FLAG_EMISSIVE: f32 = 2.0;
+pub const HM2_FLAG_WATER: f32 = 4.0;
+pub const HM2_FLAG_CUTOUT: f32 = 8.0;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilteredSection {
     pub y: i8,

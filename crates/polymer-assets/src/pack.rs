@@ -24,6 +24,15 @@ impl LayeredAssetSource {
         polymer_pack: Option<&Path>,
         mods_dir: Option<&Path>,
     ) -> Result<Self, AssetError> {
+        Self::open_with_sources(vanilla_dir, polymer_pack, mods_dir, &[])
+    }
+
+    pub fn open_with_sources(
+        vanilla_dir: Option<&Path>,
+        polymer_pack: Option<&Path>,
+        mods_dir: Option<&Path>,
+        extra_asset_dirs: &[PathBuf],
+    ) -> Result<Self, AssetError> {
         let mut overlay = HashMap::new();
         if let Some(pack_path) = polymer_pack {
             let file = File::open(pack_path)?;
@@ -52,6 +61,11 @@ impl LayeredAssetSource {
             && dir.is_dir()
         {
             load_mods_dir_assets(dir, &mut mod_assets)?;
+        }
+        for dir in extra_asset_dirs {
+            if dir.is_dir() {
+                load_mods_dir_assets(dir, &mut mod_assets)?;
+            }
         }
 
         Ok(Self {

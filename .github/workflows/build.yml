@@ -10,6 +10,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 4
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ci-and-release:
     runs-on: ubuntu-latest
@@ -55,6 +59,8 @@ jobs:
         run: |
           cd web
           bun install
+          bunx tsc --noEmit
+          bun test
           bun run build
           ls -lh dist/
           MAIN_JS=$(find dist -maxdepth 2 -name 'main*.js' | head -n 1)
@@ -62,6 +68,16 @@ jobs:
           GZ_SIZE=$(gzip -c "$MAIN_JS" | wc -c)
           echo "Initial JS gzipped bytes: $GZ_SIZE"
           test "$GZ_SIZE" -lt 51200
+          BRIDGE_JS=$(find dist -maxdepth 2 -name 'bridge3d*.js' | head -n 1 || true)
+          if [ -n "$BRIDGE_JS" ]; then
+            echo "bridge3d.js raw: $(wc -c < "$BRIDGE_JS") bytes, gzipped: $(gzip -c "$BRIDGE_JS" | wc -c) bytes"
+          fi
+          WORKER_JS=$(find dist -maxdepth 2 -name 'worker3d*.js' | head -n 1 || true)
+          if [ -n "$WORKER_JS" ]; then
+            WORKER_GZ=$(gzip -c "$WORKER_JS" | wc -c)
+            echo "worker3d.js gzipped bytes: $WORKER_GZ"
+            test "$WORKER_GZ" -lt 10240
+          fi
 
       - name: Build hoshisora-cli release binary
         run: cargo build --release -p hoshisora-cli
@@ -71,6 +87,7 @@ jobs:
           mkdir -p dist-package/web
           cp target/release/hoshisora-maps dist-package/
           cp -r web/dist dist-package/web/
+          (cd dist-package && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:

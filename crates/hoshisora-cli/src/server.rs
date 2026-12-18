@@ -339,6 +339,7 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> Json<MapMetaResponse> {
             .config
             .ui
             .normalized(state.config.render.max_3d_chunk_radius),
+        atlas_meta: state.assets.atlas_meta(),
     })
 }
 

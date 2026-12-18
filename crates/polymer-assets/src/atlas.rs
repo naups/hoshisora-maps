@@ -10,13 +10,13 @@ use crate::model::{
 };
 use crate::pack::{LayeredAssetSource, normalize_namespaced_id, resolve_asset_path};
 use hoshisora_protocol::{
-    AIR_MODEL_ID, AtlasModelsBin, BlockAppearanceEntry, BlockAppearanceManifest, BlockModelDef,
-    FaceUv, HIDDEN_SOLID_MODEL_ID, ModelCuboid, RenderPass, TintKind,
+    AIR_MODEL_ID, AtlasMeta, AtlasModelsBin, BlockAppearanceEntry, BlockAppearanceManifest,
+    BlockModelDef, FaceUv, HIDDEN_SOLID_MODEL_ID, ModelCuboid, RenderPass, TintKind,
 };
 use image::{ExtendedColorType, GenericImage, Rgba, RgbaImage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::xxh3_64;
 
 const TILE_SIZE: u32 = 16;
@@ -151,6 +151,7 @@ pub struct AssetRegistry {
     tiles: Vec<RgbaImage>,
     grid_cols: u32,
     grid_rows: u32,
+    resolved_state_count: usize,
     fallback_model_id: u16,
     hidden_solid_lut: BlockColorInfo,
 }
@@ -170,7 +171,18 @@ impl AssetRegistry {
         mods_dir: Option<&Path>,
         manifest: Option<&BlockAppearanceManifest>,
     ) -> Result<Self, AssetError> {
-        let source = LayeredAssetSource::open_with_mods(vanilla_dir, polymer_pack, mods_dir)?;
+        Self::build_with_sources(vanilla_dir, polymer_pack, mods_dir, &[], manifest)
+    }
+
+    pub fn build_with_sources(
+        vanilla_dir: Option<&Path>,
+        polymer_pack: Option<&Path>,
+        mods_dir: Option<&Path>,
+        extra_asset_dirs: &[PathBuf],
+        manifest: Option<&BlockAppearanceManifest>,
+    ) -> Result<Self, AssetError> {
+        let source =
+            LayeredAssetSource::open_with_sources(vanilla_dir, polymer_pack, mods_dir, extra_asset_dirs)?;
         let colormaps = BiomeColormaps::load(&source);
 
         let mut manifest_blocks = BTreeMap::new();
@@ -282,6 +294,7 @@ impl AssetRegistry {
             atlas_height: atlas_height as u16,
             models,
         };
+        let resolved_state_count = key_to_id.len();
         let mut registry = Self {
             source,
             manifest_blocks,
@@ -297,6 +310,7 @@ impl AssetRegistry {
             tiles,
             grid_cols,
             grid_rows,
+            resolved_state_count,
             fallback_model_id,
             hidden_solid_lut: BlockColorInfo::DEFAULT_SOLID,
         };
@@ -500,6 +514,31 @@ impl AssetRegistry {
     #[must_use]
     pub fn revision_hash(&self) -> &str {
         &self.revision_hash
+    }
+
+    #[must_use]
+    pub fn atlas_meta(&self) -> AtlasMeta {
+        let state_count = self.manifest_blocks.len().max(self.key_to_id.len());
+        let resolved_states = self.resolved_state_count.min(self.key_to_id.len());
+        let resolved_percent = if state_count == 0 {
+            0.0
+        } else {
+            (resolved_states as f32 / state_count as f32) * 100.0
+        };
+        AtlasMeta {
+            atlas_width: self.atlas_rgba.width(),
+            atlas_height: self.atlas_rgba.height(),
+            tile_size: TILE_SIZE,
+            cell_size: TILE_SIZE,
+            gutter: 0,
+            grid_cols: self.grid_cols,
+            grid_rows: self.grid_rows,
+            tile_count: self.tiles.len() as u32,
+            model_count: self.models_bin_data.models.len() as u32,
+            state_count: state_count as u32,
+            resolved_states: resolved_states as u32,
+            resolved_percent,
+        }
     }
 
     /// Releases build-only caches (zip asset maps, raw tile copies, uncompressed atlas RGBA)

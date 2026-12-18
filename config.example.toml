@@ -11,6 +11,7 @@ mc_version = "26.2"
 world_dir = "/home/nnaup/Server/Game/Hoshisora_26.2/world"
 polymer_pack = "/srv/https/cdn/files/game/minecraft/polymer/resources+pack.zip"
 # mods_dir = "/path/to/server/mods" # Optional: load shared client/server mod JAR block assets
+# extra_asset_dirs = ["/path/to/client-pack/.cache"] # Optional read-only extra JAR/resource-pack dirs (layered after mods_dir)
 manifest_path = "/home/nnaup/Server/Game/Hoshisora_26.2/world/hoshisora-maps-manifest.json"
 live_socket = "/run/user/1001/hoshisora-maps.sock"
 dimensions = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]

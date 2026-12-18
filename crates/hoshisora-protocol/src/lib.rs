@@ -7,8 +7,9 @@ pub mod manifest;
 
 pub use chunk3d::{
     AIR_MODEL_ID, AtlasModelsBin, BlockModelDef, FaceUv, FilteredChunkShell, FilteredSection,
-    H3D1_MAGIC, H3D1_VERSION, HIDDEN_SOLID_MODEL_ID, HM3D_MAGIC, HM3D_VERSION, ModelCuboid,
-    RenderPass,
+    H3D1_MAGIC, H3D1_VERSION, HIDDEN_SOLID_MODEL_ID, HM2_FLAG_CUTOUT, HM2_FLAG_EMISSIVE,
+    HM2_FLAG_LOD_QUAD, HM2_FLAG_WATER, HM2_FLOATS_PER_VERTEX, HM3D_MAGIC, HM3D_VERSION,
+    ModelCuboid, RenderPass,
 };
 #[cfg(feature = "config")]
 pub use config::{AppConfig, MinecraftConfig, PrivacyConfig, RenderConfig, ServerConfig};
@@ -315,6 +316,34 @@ pub struct DimensionMeta {
     pub max_zoom: i8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AtlasMeta {
+    #[serde(default)]
+    pub atlas_width: u32,
+    #[serde(default)]
+    pub atlas_height: u32,
+    #[serde(default)]
+    pub tile_size: u32,
+    #[serde(default)]
+    pub cell_size: u32,
+    #[serde(default)]
+    pub gutter: u32,
+    #[serde(default)]
+    pub grid_cols: u32,
+    #[serde(default)]
+    pub grid_rows: u32,
+    #[serde(default)]
+    pub tile_count: u32,
+    #[serde(default)]
+    pub model_count: u32,
+    #[serde(default)]
+    pub state_count: u32,
+    #[serde(default)]
+    pub resolved_states: u32,
+    #[serde(default)]
+    pub resolved_percent: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapMetaResponse {
     pub version: String,
@@ -330,6 +359,8 @@ pub struct MapMetaResponse {
     pub max_3d_lod_level: u8,
     #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
+    pub atlas_meta: AtlasMeta,
 }
 
 #[cfg(test)]

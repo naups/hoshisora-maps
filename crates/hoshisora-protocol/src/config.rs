@@ -63,6 +63,9 @@ pub struct MinecraftConfig {
     pub polymer_pack: PathBuf,
     #[serde(default)]
     pub mods_dir: Option<PathBuf>,
+    /// Read-only extra asset directories (e.g. client-pack/.cache JARs) layered after mods_dir.
+    #[serde(default)]
+    pub extra_asset_dirs: Vec<PathBuf>,
     #[serde(default = "default_manifest_path")]
     pub manifest_path: PathBuf,
     #[serde(default = "default_live_socket")]
@@ -78,6 +81,7 @@ impl Default for MinecraftConfig {
             world_dir: default_world_dir(),
             polymer_pack: default_polymer_pack(),
             mods_dir: None,
+            extra_asset_dirs: Vec::new(),
             manifest_path: default_manifest_path(),
             live_socket: default_live_socket(),
             dimensions: default_dimensions(),
