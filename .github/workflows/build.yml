@@ -87,7 +87,7 @@ jobs:
           mkdir -p dist-package/web
           cp target/release/hoshisora-maps dist-package/
           cp -r web/dist dist-package/web/
-          (cd dist-package && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          (cd dist-package && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
