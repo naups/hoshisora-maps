@@ -127,6 +127,7 @@ const COMMON_VANILLA_BLOCKS: &[&str] = &[
 #[derive(Debug, Clone, Copy)]
 struct TextureSlot {
     slot_idx: usize,
+    rotated_idx: Option<usize>,
     avg_rgba: [u8; 4],
     pass: RenderPass,
 }
@@ -775,6 +776,17 @@ fn collect_candidate_keys(
         seed_waterlogged_variants(common, &mut core_keys);
     }
 
+    // Vanilla chest variants live in the entity renderer, not in blockstates/chest.json.
+    if blockstate_bases.contains("minecraft:chest") {
+        for facing in ["north", "east", "south", "west"] {
+            for kind in ["single", "left", "right"] {
+                let state = format!("minecraft:chest[facing={facing},type={kind}");
+                core_keys.insert(format!("{state}]"));
+                core_keys.insert(format!("{state},waterlogged=true]"));
+            }
+        }
+    }
+
     // Register Polymer item-wrapped blocks (e.g. polydecorations:*, tsa:*) not covered by blockstates
     for path in &overlay_paths {
         if let Some((ns, name)) = parse_asset_entry(path, "items/-/block", ".json") {
@@ -986,7 +998,13 @@ fn register_model_textures(
 ) {
     for c in &resolved.cuboids {
         for face in c.faces.iter().flatten() {
-            ensure_texture_slot(source, &face.tex_id, tex_to_slot, tiles);
+            let slot = ensure_texture_slot(source, &face.tex_id, tex_to_slot, tiles);
+            if face.quarter_turn && slot.rotated_idx.is_none() {
+                let rotated = image::imageops::rotate90(&tiles[slot.slot_idx]);
+                let key = normalize_namespaced_id(&face.tex_id);
+                tex_to_slot.get_mut(&key).unwrap().rotated_idx = Some(tiles.len());
+                tiles.push(rotated);
+            }
         }
     }
     if let Some(top) = &resolved.top_texture {
@@ -1021,6 +1039,7 @@ fn ensure_texture_slot(
     tiles.push(tile16);
     let slot = TextureSlot {
         slot_idx,
+        rotated_idx: None,
         avg_rgba,
         pass,
     };
@@ -1029,6 +1048,9 @@ fn ensure_texture_slot(
 }
 
 fn load_or_synthesize_tile(source: &LayeredAssetSource, norm_tex_id: &str) -> RgbaImage {
+    if let Some(tile) = crate::model::chest::tile(source, norm_tex_id) {
+        return tile;
+    }
     let tex_path = resolve_asset_path("textures", norm_tex_id, "png");
     let mut img = source
         .read_bytes(&tex_path)
@@ -1156,7 +1178,12 @@ fn build_model_and_lut(
             pass = merge_render_pass(pass, face_pass);
             cuboid_pass = merge_render_pass(cuboid_pass, face_pass);
 
-            let (tu0, tv0, tu1, tv1) = slot_uv_bounds(slot.slot_idx, grid);
+            let index = if rf.quarter_turn {
+                slot.rotated_idx.expect("quarter-turn texture registered")
+            } else {
+                slot.slot_idx
+            };
+            let (tu0, tv0, tu1, tv1) = slot_uv_bounds(index, grid);
             let tw = tu1 - tu0;
             let th = tv1 - tv0;
             faces[i] = Some(FaceUv {
@@ -1490,6 +1517,80 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
             .unwrap();
         buf
+    }
+
+    #[test]
+    fn face_rotation_samples_asymmetric_crops_without_changing_the_lut() {
+        let tile = RgbaImage::from_fn(16, 16, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        let source = LayeredAssetSource::from_overlay_map(
+            HashMap::from([
+                ("assets/demo/textures/block/grid.png".into(), encode_rgba_png(&tile)),
+                (
+                    "assets/demo/models/block/grid.json".into(),
+                    br##"{
+                        "textures":{"all":"demo:block/grid"},
+                        "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                            "down":{"texture":"#all","uv":[2,3,14,11]},
+                            "up":{"texture":"#all","uv":[2,3,14,11],"rotation":90},
+                            "north":{"texture":"#all","uv":[2,3,14,11],"rotation":180},
+                            "south":{"texture":"#all","uv":[2,3,14,11],"rotation":270},
+                            "west":{"texture":"#all","uv":[14,3,2,11],"rotation":90},
+                            "east":{"texture":"#all","uv":[9,9,15,15],"rotation":90}
+                        }}]
+                    }"##.to_vec(),
+                ),
+            ]),
+            None,
+        );
+        let resolved = resolve_block_model(&source, "demo:grid", None).unwrap();
+        let mut slots = HashMap::new();
+        let mut tiles = Vec::new();
+        register_model_textures(&source, &resolved, &mut slots, &mut tiles);
+        assert_eq!(tiles.len(), 2); // All odd quarter turns share one rotated texture.
+        let grid = AtlasGrid { cols: 2, width: 2 * CELL_SIZE, height: CELL_SIZE };
+        let (model, lut) = build_model_and_lut(2, "demo:grid", &resolved, None, &slots, grid);
+        assert_eq!(lut.rgba, linear_srgb_average(&tile));
+        assert_eq!(model.pass, RenderPass::Opaque);
+        let mut atlas = RgbaImage::new(grid.width, grid.height);
+        for (index, tile) in tiles.iter().enumerate() {
+            pack_tile_into_atlas(&mut atlas, tile, index as u32, 0);
+        }
+        let sample = |index: usize, u: f32, v: f32| {
+            let f = model.cuboids[0].faces[index].unwrap();
+            let x = (f.u0 + u * (f.u1 - f.u0)) * grid.width as f32;
+            let y = (f.v0 + v * (f.v1 - f.v0)) * grid.height as f32;
+            let [r, g, _, _] = atlas.get_pixel(x as u32, y as u32).0;
+            [r, g]
+        };
+        for (face, first, last) in [
+            (0, [2, 3], [13, 10]),
+            (FACE_UP, [2, 10], [13, 3]),
+            (FACE_NORTH, [13, 10], [2, 3]),
+            (FACE_SOUTH, [13, 3], [2, 10]),
+            (FACE_WEST, [13, 10], [2, 3]),
+            (FACE_EAST, [9, 14], [14, 9]),
+        ] {
+            assert_eq!(sample(face, 0.01, 0.01), first);
+            assert_eq!(sample(face, 0.99, 0.99), last);
+        }
+        assert_eq!(sample(FACE_UP, 0.01, 0.99), [13, 10]);
+        assert_eq!(sample(FACE_WEST, 0.01, 0.99), [2, 10]);
+    }
+
+    #[test]
+    fn chest_skin_faces_are_cropped_before_atlas_resizing() {
+        let skin = RgbaImage::from_fn(64, 64, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        let source = LayeredAssetSource::from_overlay_map(
+            HashMap::from([(
+                "assets/minecraft/textures/entity/chest/normal.png".into(),
+                encode_rgba_png(&skin),
+            )]),
+            None,
+        );
+        let front = load_or_synthesize_tile(&source, "hoshisora:chest/normal/base_front");
+        assert_eq!(front.dimensions(), (16, 16));
+        assert_eq!(front.get_pixel(0, 0).0, [55, 41, 0, 255]);
+        assert_eq!(front.get_pixel(15, 15).0, [42, 33, 0, 255]);
     }
 
     #[test]

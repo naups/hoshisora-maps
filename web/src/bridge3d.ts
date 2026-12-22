@@ -15,13 +15,25 @@ import {
   planQuadtreeView,
   updateGridAnchor,
 } from './lod/plan';
-import { LodStream, type WorkerResponse } from './lod/stream';
+import { LodStream, type MeshPayload, type WorkerResponse } from './lod/stream';
 import { SceneRenderer } from './render/scene';
 import { ViewControls } from './render/controls';
+import { FrameAdmission, type FrameAdmissionOptions } from './render/frame';
+import { createMetrics, type Metrics } from './render/metrics';
+import type { WorkerProfile } from './worker3d';
+
+declare global {
+  interface Window {
+    __hoshi3d?: Metrics;
+  }
+}
 
 export { projectWorldToScreen } from './lod/plan';
 
 const L0_THROTTLE_MS = 60;
+const uploadBytes = (mesh: MeshPayload): number =>
+  mesh.positions.byteLength + mesh.uvs.byteLength + mesh.rects.byteLength +
+  mesh.tints.byteLength + mesh.flags.byteLength + mesh.indices.byteLength;
 
 interface BridgeState {
   dim: string;
@@ -84,6 +96,11 @@ export async function mountBridge3D(opts: {
 }> {
   const revQuery = opts.assetsRev ? `?rev=${encodeURIComponent(opts.assetsRev)}` : '';
   const vQuery = opts.buildVer ? `?v=${encodeURIComponent(opts.buildVer)}` : '';
+  const profile3d = new URLSearchParams(window.location.search).get('profile3d') === '1';
+  const metrics = createMetrics(profile3d);
+  const metricsWindow = window as Window & { __hoshi3d?: Metrics };
+  if (metrics) metricsWindow.__hoshi3d = metrics;
+  else delete metricsWindow.__hoshi3d;
   const atlasMeta = normalizeAtlasMeta(opts.atlasMeta);
 
   const atlasRes = await fetch(`${opts.base}/api/v1/assets/atlas.webp${revQuery}`);
@@ -95,8 +112,11 @@ export async function mountBridge3D(opts: {
   let ro: ResizeObserver | null = null;
   let destroyed = false;
   let needsRender = true;
+  let wakeFrame: (() => void) | null = null;
+  const restored = { fn: () => {} };
   const markDirty = () => {
     needsRender = true;
+    if (wakeFrame) wakeFrame();
   };
 
   const replaceCanvas = (): HTMLCanvasElement => {
@@ -130,6 +150,7 @@ export async function mountBridge3D(opts: {
         base: opts.base,
         assetsRev: opts.assetsRev,
         buildVer: opts.buildVer,
+        profile: profile3d,
       });
     });
     await workerReady;
@@ -143,7 +164,9 @@ export async function mountBridge3D(opts: {
       onRendererKind: (kind) => {
         activeCanvas.dataset.renderer = kind;
       },
+      onRestored: () => restored.fn(),
       onError: (msg) => opts.onError(msg),
+      metrics,
     });
     await scene.init();
   } catch (err) {
@@ -156,6 +179,10 @@ export async function mountBridge3D(opts: {
   const activeWorker = worker;
   const renderer = scene;
   if (!activeWorker || !renderer) throw new Error('3D bridge initialization failed');
+  let stream: LodStream;
+  let l0Admissions!: FrameAdmission<MeshPayload>;
+  let lodAdmissions!: FrameAdmission<MeshPayload>;
+  if (metrics) metricsWindow.__hoshi3d = metrics;
 
   let dim = opts.dim;
   let night = opts.night;
@@ -175,19 +202,32 @@ export async function mountBridge3D(opts: {
   let lastPlanKey = '';
   let areaTimer: number | null = null;
 
-  const stream = new LodStream(activeWorker, {
+  stream = new LodStream(activeWorker, {
     onMesh: (key, mesh) => {
-      renderer.uploadMesh(key, mesh);
-      markDirty();
+      if (!stream.isMeshCurrent(key)) {
+        stream.reconcileMesh(key);
+        return;
+      }
+      (key.startsWith('l0:') ? l0Admissions : lodAdmissions).enqueueAdd(key, mesh);
     },
-    onRemove: (key) => {
-      renderer.removeMesh(key);
-      markDirty();
+    onRemove: (key, immediate = false) => {
+      const admissions = key.startsWith('l0:') ? l0Admissions : lodAdmissions;
+      if (immediate) admissions.removeNow(key);
+      else admissions.enqueueRemove(key);
     },
   });
   stream.setDimension(dim);
-  activeWorker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
-    if (!destroyed) stream.onMessage(ev.data);
+  activeWorker.onmessage = (ev: MessageEvent<WorkerResponse & { profile?: WorkerProfile }>) => {
+    const data = ev.data;
+    const profile = data.profile;
+    if (metrics && profile && data.epoch === stream.currentEpoch) {
+      for (const [name, value] of Object.entries(profile.values)) {
+        if (Number.isFinite(value)) metrics.record(name, value);
+      }
+      const transfer = performance.timeOrigin + performance.now() - profile.sentAt;
+      if (Number.isFinite(transfer) && transfer >= 0) metrics.record('worker.transfer.ms', transfer);
+    }
+    if (!destroyed) stream.onMessage(data);
   };
 
   const syncPlan = (): void => {
@@ -202,7 +242,10 @@ export async function mountBridge3D(opts: {
     anchorZ = nextAz;
     const cx = Math.floor(controls.targetX / 16);
     const cz = Math.floor(controls.targetZ / 16);
-    stream.setPlan(planQuadtreeView(cx, cz, reqRadius, lodPreset, maxLodLevel, [nextAx, nextAz]));
+    const plan = planQuadtreeView(cx, cz, reqRadius, lodPreset, maxLodLevel, [nextAx, nextAz]);
+    stream.setPlan(plan);
+    l0Admissions.retainNeeded((key) => stream.isMeshNeeded(key));
+    lodAdmissions.retainNeeded((key) => stream.isMeshNeeded(key));
     markDirty();
   };
 
@@ -253,47 +296,100 @@ export async function mountBridge3D(opts: {
   const vpBuf = new Float32Array(16);
   let prevTime = performance.now();
   let rafId = 0;
+  let running = false;
   const frame = (now: number): void => {
-    if (destroyed || !controls) return;
-    rafId = requestAnimationFrame(frame);
+    if (destroyed || !controls) {
+      running = false;
+      return;
+    }
+    running = true;
+    l0Admissions.flush();
+    lodAdmissions.flush(needsRender || controls.isMoving() ? undefined : uploadBytes);
     if (renderer.resize()) markDirty();
     const dt = Math.min(0.1, (now - prevTime) / 1000);
     prevTime = now;
     controls.update(dt);
-    if (!needsRender) return;
-    needsRender = false;
-    const lighting = computeLighting(dim, night, fullbright);
-    const fog = computeFogRange(lodPreset, maxLodLevel, reqRadius);
-    try {
-      renderer.render(
-        {
-          x: controls.targetX,
-          y: controls.targetY,
-          z: controls.targetZ,
-          yaw: controls.yaw,
-          pitch: controls.pitch,
-          dist: controls.dist,
-          controlMode: controls.controlMode,
-        },
-        lighting,
-        fog,
-        cutY,
-      );
-      renderer.writeViewProj(vpBuf);
-      opts.onFrameCamera?.(
-        vpBuf,
-        renderer.eye(),
-        activeCanvas.clientWidth,
-        activeCanvas.clientHeight,
-        controls.yaw,
-        false,
-      );
-    } catch (err) {
-      opts.onError(err instanceof Error ? err.message : '3D render failed');
+    if (needsRender) {
+      needsRender = false;
+      const lighting = computeLighting(dim, night, fullbright);
+      const fog = computeFogRange(lodPreset, maxLodLevel, reqRadius);
+      try {
+        renderer.render(
+          {
+            x: controls.targetX,
+            y: controls.targetY,
+            z: controls.targetZ,
+            yaw: controls.yaw,
+            pitch: controls.pitch,
+            dist: controls.dist,
+            controlMode: controls.controlMode,
+          },
+          lighting,
+          fog,
+          cutY,
+        );
+        renderer.writeViewProj(vpBuf);
+        opts.onFrameCamera?.(
+          vpBuf,
+          renderer.eye(),
+          activeCanvas.clientWidth,
+          activeCanvas.clientHeight,
+          controls.yaw,
+          renderer.zeroToOne,
+        );
+      } catch (err) {
+        needsRender = true;
+        opts.onError(err instanceof Error ? err.message : '3D render failed');
+      }
+    }
+    if (controls.isMoving() || needsRender || l0Admissions.size > 0 || lodAdmissions.size > 0) {
+      rafId = requestAnimationFrame(frame);
+    } else {
+      running = false;
     }
   };
+  const wake = (): void => {
+    if (destroyed || running) return;
+    prevTime = performance.now();
+    running = true;
+    rafId = requestAnimationFrame(frame);
+  };
+  wakeFrame = wake;
+  const admissionOptions: FrameAdmissionOptions<MeshPayload> = {
+    apply: (operation) => {
+      if (operation.kind === 'add') {
+        if (!stream.isMeshCurrent(operation.key)) {
+          stream.reconcileMesh(operation.key);
+          return;
+        }
+        renderer.uploadMesh(operation.key, operation.value);
+        stream.markInstalled(operation.key);
+      } else {
+        renderer.removeMesh(operation.key);
+        stream.markRemoved(operation.key);
+      }
+      needsRender = true;
+    },
+    onDiscard: (operation) => {
+      if (operation.kind === 'add') stream.discardMesh(operation.key);
+    },
+    wake,
+  };
+  l0Admissions = new FrameAdmission(admissionOptions);
+  lodAdmissions = new FrameAdmission(admissionOptions);
+  restored.fn = () => {
+    if (destroyed) return;
+    stream.clear(false);
+    l0Admissions.clear();
+    lodAdmissions.clear();
+    renderer.clearMeshes();
+    anchorX = null;
+    anchorZ = null;
+    lastPlanKey = '';
+    requestArea(true);
+    markDirty();
+  };
   requestArea(true);
-  rafId = requestAnimationFrame(frame);
 
   return {
     setState(s) {
@@ -340,9 +436,10 @@ export async function mountBridge3D(opts: {
       }
 
       if (dimChanged) {
-        stream.clear(true);
-        renderer.clearMeshes();
         stream.setDimension(dim);
+        l0Admissions.clear();
+        lodAdmissions.clear();
+        renderer.clearMeshes();
         anchorX = null;
         anchorZ = null;
         lastPlanKey = '';
@@ -371,10 +468,13 @@ export async function mountBridge3D(opts: {
         areaTimer = null;
       }
       cancelAnimationFrame(rafId);
+      wakeFrame = null;
       ro?.disconnect();
       ro = null;
       controls?.detach();
       controls = null;
+      l0Admissions.clear();
+      lodAdmissions.clear();
       stream.clear(false);
       activeWorker.postMessage({ type: 'clear_lod' });
       activeWorker.terminate();

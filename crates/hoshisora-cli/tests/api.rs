@@ -390,6 +390,37 @@ async fn root_api_endpoints_tiles_etag_chunk3d_markers_and_security() {
 }
 
 #[tokio::test]
+async fn shutdown_finishes_open_and_late_sse_streams() {
+    let tmp = TempDir::new("sse_shutdown");
+    let state = Arc::new(AppState::new(
+        setup_test_config(&tmp.0, "/"),
+        Arc::new(AssetRegistry::build(None, None, None).unwrap()),
+        LiveStateInner::new_shared(),
+    ));
+    let app = build_router(Arc::clone(&state));
+    let open = || {
+        app.clone().oneshot(
+            Request::get("/api/v1/live/sse")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let response = open().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = std::pin::pin!(to_bytes(response.into_body(), 1024));
+    assert!(futures_util::poll!(&mut body).is_pending());
+    state.stop_live_streams();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        assert!(body.await.unwrap().is_empty());
+        let late = open().await.unwrap();
+        assert_eq!(late.status(), StatusCode::OK);
+        assert!(to_bytes(late.into_body(), 1024).await.unwrap().is_empty());
+    })
+    .await
+    .expect("live streams should finish before graceful shutdown waits for clients");
+}
+
+#[tokio::test]
 async fn subpath_base_path_nesting_redirects_and_injects_meta() {
     let tmp = TempDir::new("subpath");
     let cfg = setup_test_config(&tmp.0, "/map/");
@@ -880,6 +911,38 @@ fn decode_h3db(buf: &[u8]) -> Vec<FilteredChunkShell> {
     }
     assert_eq!(pos, buf.len());
     out
+}
+
+#[tokio::test]
+async fn disabled_3d_chunk_routes_return_not_found_without_world_access() {
+    let tmp = TempDir::new("disabled_3d");
+    let mut cfg = setup_test_config(&tmp.0, "/");
+    cfg.minecraft.world_dir = tmp.0.join("missing-world");
+    cfg.render.max_3d_chunk_radius = 0;
+    let assets = Arc::new(AssetRegistry::build(None, None, None).unwrap());
+    let state = Arc::new(AppState::new(
+        cfg,
+        assets,
+        LiveStateInner::new_shared(),
+    ));
+    let app = build_router(Arc::clone(&state));
+    let permits_before = state.blocking_semaphore.available_permits();
+
+    for path in [
+        "/api/v1/chunk3d/overworld/0/0",
+        "/api/v1/chunk3d-tile/overworld/0/0",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    assert!(state.chunk3d_limiter.lock().unwrap().is_empty());
+    assert!(state.lod3d_limiter.lock().unwrap().is_empty());
+    assert_eq!(state.blocking_semaphore.available_permits(), permits_before);
 }
 
 #[tokio::test]

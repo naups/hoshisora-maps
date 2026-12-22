@@ -23,7 +23,7 @@ use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tile_engine::{ReadOnlyTilePool, db_path_for_dimension};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::compression::{
     CompressionLayer,
@@ -86,6 +86,7 @@ pub struct AppState {
     pub lod_builder: Arc<LodBuilder>,
     pub tile_pools: RwLock<HashMap<String, Arc<ReadOnlyTilePool>>>,
     pub live: SharedLiveState,
+    live_stop: watch::Sender<bool>,
     pub avatar_cache: Mutex<HashMap<String, Vec<u8>>>,
     pub chunk3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
     pub lod3d_limiter: Mutex<HashMap<IpAddr, TokenBucket>>,
@@ -157,12 +158,22 @@ impl AppState {
             lod_builder,
             tile_pools: RwLock::new(pools),
             live,
+            live_stop: watch::Sender::new(false),
             avatar_cache: Mutex::new(HashMap::new()),
             chunk3d_limiter: Mutex::new(HashMap::new()),
             lod3d_limiter: Mutex::new(HashMap::new()),
             blocking_semaphore: Arc::new(Semaphore::new(blocking_permits)),
             http_client,
         }
+    }
+
+    pub fn stop_live_streams(&self) {
+        self.live_stop.send_replace(true);
+    }
+
+    async fn live_stopped(&self) {
+        // A request accepted just before shutdown can subscribe after the signal.
+        let _ = self.live_stop.subscribe().wait_for(|stopped| *stopped).await;
     }
 
     fn get_or_open_tile_pool(&self, dim: &DimensionId) -> Option<Arc<ReadOnlyTilePool>> {
@@ -497,6 +508,9 @@ async fn get_chunk3d(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
+    if state.config.render.max_3d_chunk_radius == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let dim = DimensionId::from_str_loose(&dim_raw);
     if !state.config.minecraft.dimensions.contains(&dim) {
         return StatusCode::NOT_FOUND.into_response();
@@ -542,6 +556,9 @@ async fn get_chunk3d_tile(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
+    if state.config.render.max_3d_chunk_radius == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let dim = DimensionId::from_str_loose(&dim_raw);
     if !state.config.minecraft.dimensions.contains(&dim) {
         return StatusCode::NOT_FOUND.into_response();
@@ -862,7 +879,12 @@ async fn live_ws(
     State(state): State<Arc<AppState>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    ws.on_upgrade(move |socket| async move {
+        tokio::select! {
+            () = state.live_stopped() => {},
+            () = handle_ws(socket, Arc::clone(&state)) => {},
+        }
+    })
 }
 
 async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
@@ -922,7 +944,10 @@ async fn live_sse(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             (header::CACHE_CONTROL, "no-store"),
             (HeaderName::from_static("x-accel-buffering"), "no"),
         ],
-        Sse::new(initial_stream.chain(live_stream)).keep_alive(KeepAlive::default()),
+        Sse::new(initial_stream.chain(live_stream).take_until(async move {
+            state.live_stopped().await;
+        }))
+        .keep_alive(KeepAlive::default()),
     )
 }
 

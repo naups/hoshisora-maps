@@ -288,8 +288,10 @@ export class Map2D {
     );
   }
 
+  private tileRevision = -1;
+
   private tileKey(z: number, tx: number, tz: number): string {
-    return `${this.dim}:${this.layer}:${z}:${tx}:${tz}`;
+    return `${this.tileRevision}:${this.dim}:${this.layer}:${z}:${tx}:${tz}`;
   }
 
   private ensureTile(z: number, tx: number, tz: number, priority: number): TileEntry | undefined {
@@ -299,7 +301,7 @@ export class Map2D {
 
     if (!this.pending.has(key)) {
       this.pending.add(key);
-      const url = `${this.base}/api/v1/tiles/${this.dim}/${this.layer}/${z}/${tx}/${tz}.webp`;
+      const url = `${this.base}/api/v1/tiles/${this.dim}/${this.layer}/${z}/${tx}/${tz}.webp?v=${this.tileRevision}`;
       this.queue.push({ key, url, priority });
     }
     return undefined;
@@ -336,6 +338,14 @@ export class Map2D {
   private loop = (): void => {
     this.rafId = requestAnimationFrame(this.loop);
     if (this.canvas.hidden) return;
+    // Retire both memory and CDN entries, even when the camera is stationary.
+    const revision = Math.floor(Date.now() / 300_000);
+    if (revision !== this.tileRevision) {
+      this.tileRevision = revision;
+      this.queue.length = 0;
+      this.pending.clear();
+      this.dirty = true;
+    }
     const players = this.live.getInterpolatedPlayers();
     if (this.dirty || players.length > 0) {
       this.draw(players);

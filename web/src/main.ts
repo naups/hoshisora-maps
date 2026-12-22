@@ -24,6 +24,7 @@ import {
   getBasePath,
   lodPresetLevel,
   normalizeDimSlug,
+  normalizeViewMode,
   parse3dSettings,
   parseHash,
   parseSavedView,
@@ -202,27 +203,31 @@ function scheduleHashSync(): void {
   }, 220);
 }
 
+function persistView(): void {
+  try {
+    localStorage.setItem(
+      VIEW_STORAGE_KEY,
+      JSON.stringify({
+        dim: state.dim,
+        mode: state.mode,
+        x: Math.round(state.x * 100) / 100,
+        y: Math.round(state.y * 100) / 100,
+        z: Math.round(state.z * 100) / 100,
+        zoom: Math.round(state.zoom * 100) / 100,
+        yaw: Math.round(viewYaw * 1000) / 1000,
+        pitch: Math.round(viewPitch * 1000) / 1000,
+      }),
+    );
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
 function scheduleViewPersist(): void {
   if (viewSaveTimer !== null) clearTimeout(viewSaveTimer);
   viewSaveTimer = window.setTimeout(() => {
     viewSaveTimer = null;
-    try {
-      localStorage.setItem(
-        VIEW_STORAGE_KEY,
-        JSON.stringify({
-          dim: state.dim,
-          mode: state.mode,
-          x: Math.round(state.x * 100) / 100,
-          y: Math.round(state.y * 100) / 100,
-          z: Math.round(state.z * 100) / 100,
-          zoom: Math.round(state.zoom * 100) / 100,
-          yaw: Math.round(viewYaw * 1000) / 1000,
-          pitch: Math.round(viewPitch * 1000) / 1000,
-        }),
-      );
-    } catch {
-      // Ignore storage quota / privacy errors
-    }
+    persistView();
   }, 250);
 }
 
@@ -735,7 +740,7 @@ function updateCutYReadout(y: number): void {
 }
 
 function max3dRadius(): number {
-  return Math.max(1, meta.max_3d_chunk_radius || 8);
+  return Math.max(1, meta.max_3d_chunk_radius ?? 8);
 }
 
 function syncSettings3dUi(): void {
@@ -847,12 +852,13 @@ function set3dUiVisible(visible: boolean): void {
   controls3dHint.hidden = !visible;
   touch3dPad.hidden = !visible;
   compass3dBtn.hidden = !visible;
-  settings3dBtn.hidden = !visible;
+  settings3dBtn.hidden = !visible || meta.max_3d_chunk_radius === 0;
   pick3dBtn.hidden = visible;
   if (!visible) settings3dPanel.hidePopover?.();
 }
 
 async function setViewMode(mode: ViewMode, syncSurfaceOnEnter = true): Promise<void> {
+  mode = normalizeViewMode(mode, meta.max_3d_chunk_radius);
   if (mode === state.mode) return;
   state.mode = mode;
   const seq = ++viewModeSeq;
@@ -1132,17 +1138,30 @@ function applyHash(rawHash: string): void {
   if (next.pitch !== undefined) viewPitch = next.pitch;
   if (state.dim !== prevDim) tools.refreshRuler();
 
-  if (next.mode && next.mode !== state.mode) {
-    void setViewMode(next.mode, next.y === undefined);
+  const mode = next.mode && normalizeViewMode(next.mode, meta.max_3d_chunk_radius);
+  if (mode && mode !== state.mode) {
+    void setViewMode(mode, next.y === undefined);
   } else {
+    if (next.mode && mode !== next.mode) {
+      history.replaceState(null, '', formatHash({ ...state, yaw: viewYaw, pitch: viewPitch }));
+      if (viewSaveTimer !== null) {
+        clearTimeout(viewSaveTimer);
+        viewSaveTimer = null;
+      }
+      persistView();
+    }
+    // setYawPitch reports the bridge's current target back to state.
+    applyStateToActiveView();
     if (state.mode === '3d' && (next.yaw !== undefined || next.pitch !== undefined)) {
       bridge3d?.setYawPitch(viewYaw, viewPitch);
     }
-    applyStateToActiveView();
   }
 }
 
 async function boot(): Promise<void> {
+  viewModeBtn.disabled = true;
+  viewModeBtn.hidden = true;
+  set3dUiVisible(false);
   const initialHash = parseHash(location.hash);
   let savedView: ReturnType<typeof parseSavedView> = null;
   if (!initialHash) {
@@ -1193,6 +1212,9 @@ async function boot(): Promise<void> {
     // Fallback to DEFAULT_META if server offline
   }
 
+  viewModeBtn.disabled = meta.max_3d_chunk_radius === 0;
+  viewModeBtn.hidden = meta.max_3d_chunk_radius === 0;
+
   try {
     settings3d = parse3dSettings(localStorage.getItem(SETTINGS_3D_KEY), max3dRadius(), meta.ui);
   } catch {
@@ -1212,9 +1234,13 @@ async function boot(): Promise<void> {
   live.start();
   void fetchMarkers();
 
-  const initialMode = initialHash?.mode ?? savedView?.mode ?? '2d';
+  const requestedMode = initialHash?.mode ?? savedView?.mode ?? '2d';
+  const initialMode = normalizeViewMode(requestedMode, meta.max_3d_chunk_radius);
   if (initialMode === '3d') {
     await setViewMode('3d', initialHash?.y === undefined && savedView === null);
+  } else if (requestedMode === '3d') {
+    scheduleHashSync();
+    scheduleViewPersist();
   }
 }
 

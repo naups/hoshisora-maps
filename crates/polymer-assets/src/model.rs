@@ -3,6 +3,9 @@ use hoshisora_protocol::{BlockAppearanceEntry, TintKind, VisualKind};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(crate) mod chest;
+mod create;
+
 const MAX_PARENT_DEPTH: usize = 16;
 
 pub const FACE_DOWN: usize = 0;
@@ -18,6 +21,8 @@ pub struct ResolvedFace {
     pub tex_id: String,
     /// Normalized in Minecraft `0.0..=16.0` texture space.
     pub uv: [f32; 4],
+    /// Whether the crop references the clockwise quarter-turn of this texture.
+    pub quarter_turn: bool,
     pub tint: bool,
     pub cull_face: u8,
     pub force_translucent: bool,
@@ -300,7 +305,7 @@ fn resolve_visible_client_blockstate(
         if !applies.is_empty() {
             let mut cuboids = Vec::new();
             for apply in applies {
-                resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, &mut cuboids);
+                apply_variant(source, &apply, &cb_props, &mut cuboids);
             }
             return (!cuboids.is_empty()).then_some(cuboids);
         }
@@ -344,7 +349,71 @@ fn apply_blockstate_json(
     cuboids: &mut Vec<ResolvedCuboid>,
 ) {
     for apply in select_blockstate_applies(bs_json, props) {
-        resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, cuboids);
+        apply_variant(source, &apply, props, cuboids);
+    }
+}
+
+fn apply_variant(
+    source: &LayeredAssetSource,
+    apply: &VariantApply,
+    props: &BTreeMap<String, String>,
+    cuboids: &mut Vec<ResolvedCuboid>,
+) {
+    // Only replace the particle-only vanilla stub. Preserve explicit resource-pack geometry.
+    if matches!(apply.model.as_str(), "minecraft:block/chest" | "block/chest")
+        && let Some(model) = source.read_json("assets/minecraft/models/block/chest.json")
+        && model.get("elements").is_none()
+        && model.get("parent").is_none()
+        && model.pointer("/textures/particle").is_some()
+    {
+        let kind = props.get("type").map_or("single", String::as_str);
+        cuboids.extend(chest::closed(kind, infer_props_rot_y(props)));
+        return;
+    }
+
+    // The press and mill item models include the moving parts in their idle pose.
+    if matches!(apply.model.as_str(), "create:block/mechanical_press/block" | "create:block/millstone/block") {
+        let start = cuboids.len();
+        let item = format!("{}/item", apply.model.trim_end_matches("/block"));
+        resolve_model_chain(source, &item, apply.rot_x, apply.rot_y, cuboids);
+        if cuboids.len() > start {
+            if apply.model == "create:block/mechanical_press/block" {
+                for c in &mut cuboids[start..] {
+                    c.from[1] -= 0.25;
+                    c.to[1] -= 0.25;
+                    c.rot_origin[1] -= 0.25;
+                }
+            }
+            return;
+        }
+    }
+    let start = cuboids.len();
+    resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, cuboids);
+    if apply.model != "create:block/mechanical_mixer/block" || cuboids.len() == start {
+        return;
+    }
+    // ponytail: fixed idle pose; animation would need live kinetic state, not chunk NBT.
+    let casing_end = cuboids.len();
+    for part in ["pole", "head"] {
+        let model = format!("create:block/mechanical_mixer/{part}");
+        let before = cuboids.len();
+        resolve_model_chain(source, &model, 0, 0, cuboids);
+        if cuboids.len() == before {
+            cuboids.truncate(casing_end);
+            return;
+        }
+    }
+    // The shaftless wheel is OBJ-only; the item's gear elements share the partials' origin.
+    let mut item = Vec::new();
+    resolve_model_chain(source, "create:block/mechanical_mixer/item", 0, 0, &mut item);
+    cuboids.extend(item.into_iter().filter(|c| {
+        c.faces.iter().flatten().any(|face| face.tex_id == "create:block/cogwheel")
+    }));
+    for part in &mut cuboids[casing_end..] {
+        part.from[1] -= 7.0 / 16.0;
+        part.to[1] -= 7.0 / 16.0;
+        part.rot_origin[1] -= 7.0 / 16.0;
+        apply_blockstate_rotation(part, apply.rot_x, apply.rot_y);
     }
 }
 
@@ -767,6 +836,14 @@ fn resolve_model_chain(
     let mut saw_explicit_elements = false;
     for (id, maybe_json) in &chain {
         if let Some(json) = maybe_json {
+            if json.get("loader").and_then(Value::as_str) == Some("neoforge:obj")
+                && json.get("elements").is_none()
+            {
+                cuboids = create::wheel(id);
+                if !cuboids.is_empty() {
+                    break;
+                }
+            }
             if let Some(elements) = json.get("elements").and_then(Value::as_array) {
                 saw_explicit_elements = true;
                 for el in elements {
@@ -825,7 +902,7 @@ fn parse_element(el: &Value, textures: &HashMap<String, TextureEntry>) -> Option
         let Some((tex_id, force_translucent)) = resolve_texture_ref(tex_raw, textures) else {
             continue;
         };
-        let uv = face_val
+        let [u0, v0, u1, v1] = face_val
             .get("uv")
             .and_then(parse_vec4)
             .unwrap_or_else(|| default_face_uv(idx, from, to));
@@ -836,9 +913,17 @@ fn parse_element(el: &Value, textures: &HashMap<String, TextureEntry>) -> Option
             .and_then(face_name_to_index)
             .unwrap_or(CULL_NONE);
 
+        // HM3D already supports signed extents. Only a swap of the axes needs a second tile.
+        let (uv, quarter_turn) = match face_val.get("rotation").and_then(Value::as_i64) {
+            Some(90) => ([16.0 - v1, u0, 16.0 - v0, u1], true),
+            Some(180) => ([u1, v1, u0, v0], false),
+            Some(270) => ([16.0 - v0, u1, 16.0 - v1, u0], true),
+            _ => ([u0, v0, u1, v1], false),
+        };
         faces[idx] = Some(ResolvedFace {
             tex_id,
             uv,
+            quarter_turn,
             tint,
             cull_face,
             force_translucent,
@@ -961,12 +1046,10 @@ fn rotate_cuboid_x90(c: &mut ResolvedCuboid) {
     let rot_pt = |p: [f32; 3]| -> [f32; 3] {
         [p[0], 0.5 + (p[2] - 0.5), 0.5 - (p[1] - 0.5)]
     };
-    let p0 = rot_pt(c.from);
-    let p1 = rot_pt(c.to);
-    for i in 0..3 {
-        c.from[i] = p0[i].min(p1[i]);
-        c.to[i] = p0[i].max(p1[i]);
-    }
+    c.from = rot_pt(c.from);
+    c.to = rot_pt(c.to);
+    // Undo only the axis reversal introduced by this turn, not the model's own.
+    std::mem::swap(&mut c.from[2], &mut c.to[2]);
     c.rot_origin = rot_pt(c.rot_origin);
     if c.rot_axis == 2 {
         c.rot_axis = 3;
@@ -1000,12 +1083,9 @@ fn rotate_cuboid_y90(c: &mut ResolvedCuboid) {
     let rot_pt = |p: [f32; 3]| -> [f32; 3] {
         [0.5 - (p[2] - 0.5), p[1], 0.5 + (p[0] - 0.5)]
     };
-    let p0 = rot_pt(c.from);
-    let p1 = rot_pt(c.to);
-    for i in 0..3 {
-        c.from[i] = p0[i].min(p1[i]);
-        c.to[i] = p0[i].max(p1[i]);
-    }
+    c.from = rot_pt(c.from);
+    c.to = rot_pt(c.to);
+    std::mem::swap(&mut c.from[0], &mut c.to[0]);
     c.rot_origin = rot_pt(c.rot_origin);
     if c.rot_axis == 1 {
         c.rot_axis = 3;
@@ -1075,6 +1155,7 @@ pub fn is_air_id(block_id: &str) -> bool {
             | "minecraft:light"
             | "minecraft:structure_void"
             | "minecraft:moving_piston"
+            | "create:water_wheel_structure"
     )
 }
 
@@ -1409,6 +1490,7 @@ fn make_box_ft(
         Some(ResolvedFace {
             tex_id: tex_ids[i].to_string(),
             uv: default_face_uv(i, raw_from, raw_to),
+            quarter_turn: false,
             tint,
             cull_face: if cull { i as u8 } else { CULL_NONE },
             force_translucent: force_translucent[i],
@@ -1428,6 +1510,7 @@ fn make_cross_cuboids(tex_id: &str, tint: bool, force_translucent: bool) -> Vec<
     let f = |tex: &str| ResolvedFace {
         tex_id: tex.to_string(),
         uv: [0.0, 0.0, 16.0, 16.0],
+        quarter_turn: false,
         tint,
         cull_face: CULL_NONE,
         force_translucent,
@@ -1746,6 +1829,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blockstate_rotations_preserve_reversed_element_extents() {
+        let el = serde_json::json!({
+            "from": [2, 16, 2], "to": [14, 2, 14],
+            "faces": {"up": {"texture": "demo:block/grid"}}
+        });
+        let mut c = parse_element(&el, &HashMap::new()).unwrap();
+        let original = c.clone();
+        apply_blockstate_rotation(&mut c, 0, 90);
+        assert_eq!(c.from, original.from);
+        assert_eq!(c.to, original.to);
+        apply_blockstate_rotation(&mut c, 90, 0);
+        assert!(c.from[2] > c.to[2]);
+        assert!(c.faces[FACE_NORTH].is_some());
+        apply_blockstate_rotation(&mut c, 270, 270);
+        assert_eq!(c, original);
+    }
+
+    #[test]
+    fn static_block_entities_keep_their_parts_and_orientation() {
+        let mut assets = HashMap::new();
+        for (block, model) in [
+            ("minecraft/chest", "minecraft:block/chest"),
+            (
+                "create/mechanical_mixer",
+                "create:block/mechanical_mixer/block",
+            ),
+        ] {
+            let (ns, name) = block.split_once('/').unwrap();
+            assets.insert(
+                format!("assets/{ns}/blockstates/{name}.json"),
+                serde_json::json!({"variants":{"":{"model":model}}})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        assets.insert(
+            "assets/minecraft/models/block/chest.json".into(),
+            br#"{"textures":{"particle":"block/oak_planks"}}"#.to_vec(),
+        );
+        for part in ["block", "pole", "head"] {
+            assets.insert(
+                format!("assets/create/models/block/mechanical_mixer/{part}.json"),
+                serde_json::json!({"elements":[{"from":[1,0,1],"to":[2,8,2],
+                    "faces":{"up":{"texture":format!("create:block/{part}")}}}]})
+                .to_string()
+                .into_bytes(),
+            );
+        }
+        let src = LayeredAssetSource::from_overlay_map(assets, None);
+        let get = |key| resolve_block_model(&src, key, None).unwrap().cuboids;
+        let mixer = get("create:mechanical_mixer");
+        assert_eq!(mixer.len(), 3);
+        assert_eq!(mixer[0].from[1], 0.0);
+        for part in &mixer[1..] {
+            assert_eq!(part.from[1], -7.0 / 16.0);
+            assert_eq!(part.to[1], 1.0 / 16.0);
+        }
+        let single = get("minecraft:chest[facing=north,type=single]");
+        assert_eq!(single.len(), 3);
+        assert_eq!(single[0].from[0], 1.0 / 16.0);
+        assert_eq!(single[1].to[1], 14.0 / 16.0);
+        assert_eq!(single[2].from[2], 0.0);
+        let left = get("minecraft:chest[facing=east,type=left,waterlogged=false]");
+        let right = get("minecraft:chest[facing=east,type=right,waterlogged=false]");
+        for (l, r) in left.iter().zip(&right) {
+            assert_eq!(l.to[2], 1.0);
+            assert_eq!(r.from[2], 0.0);
+            assert!(l.faces[FACE_SOUTH].is_none());
+            assert!(r.faces[FACE_NORTH].is_none());
+        }
+        assert_eq!(left[2].to[0], 1.0);
+        assert_eq!(right[2].to[0], 1.0);
+    }
+
+    #[test]
     fn resolves_parent_inheritance_var_chaining_variants_and_rotations() {
         let mut overlay = HashMap::new();
         overlay.insert(
@@ -1889,6 +2047,7 @@ mod tests {
             "structure_void",
             "minecraft:moving_piston",
             "moving_piston",
+            "create:water_wheel_structure[facing=east]",
         ] {
             assert!(is_air_id(id), "{id} should be air");
         }

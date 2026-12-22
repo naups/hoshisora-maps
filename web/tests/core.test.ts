@@ -29,6 +29,7 @@ import {
   formatHash,
   normalizeAtlasMeta,
   normalizeDimSlug,
+  normalizeViewMode,
   parse3dSettings,
   parseHash,
   parseSavedView,
@@ -63,6 +64,14 @@ describe('hash & dimension helpers', () => {
     );
     expect(normalizeDimSlug('minecraft:the_nether')).toBe('the_nether');
     expect(normalizeDimSlug('DIM1')).toBe('the_end');
+  });
+
+  test('normalizes requested 3D mode when the server disables 3D', () => {
+    const requestedMode = parseHash('#overworld:0:64:0:0:3d')!.mode!;
+    const savedMode = parseSavedView('{"dim":"overworld","mode":"3d","x":0,"y":64,"z":0,"zoom":0,"yaw":0,"pitch":0}')!.mode;
+    expect(normalizeViewMode(requestedMode, 0)).toBe('2d');
+    expect(normalizeViewMode(savedMode, 0)).toBe('2d');
+    expect(normalizeViewMode('3d', undefined)).toBe('3d');
   });
 
   test('normalizes atlas metadata defaults and derives grid dimensions', () => {
@@ -550,6 +559,7 @@ describe('3D lighting, settings, and camera mode helpers', () => {
     const stream = new LodStream(fake, {
       onMesh(key, mesh) {
         added.set(key, mesh);
+        stream.markInstalled(key);
       },
       onRemove(key) {
         removed.push(key);
@@ -569,7 +579,11 @@ describe('3D lighting, settings, and camera mode helpers', () => {
       epoch: stream.currentEpoch,
       tx: first.tx,
       tz: first.tz,
-      vertices: new Float32Array(0),
+      positions: new Float32Array(0),
+      uvs: new Uint16Array(0),
+      rects: new Uint16Array(0),
+      tints: new Uint8Array(0),
+      flags: new Float32Array(0),
       indices: new Uint32Array([0, 1, 2]),
       opaqueIndexCount: 3,
       cutoutIndexCount: 0,

@@ -8,6 +8,16 @@ use zip::ZipArchive;
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
+const CHEST_SKINS: [&str; 3] = [
+    "assets/minecraft/textures/entity/chest/normal.png",
+    "assets/minecraft/textures/entity/chest/normal_left.png",
+    "assets/minecraft/textures/entity/chest/normal_right.png",
+];
+
+fn cache_ready(dir: &Path) -> bool {
+    dir.join(".complete").is_file() && CHEST_SKINS.iter().all(|name| dir.join(name).is_file())
+}
+
 const EXTRACT_PREFIXES: &[&str] = &[
     "assets/minecraft/blockstates/",
     "assets/minecraft/models/",
@@ -50,7 +60,7 @@ impl Drop for TempFileGuard {
 }
 
 /// Ensures vanilla client blockstates, models, block textures, and colormaps for `mc_version`
-/// exist under `cache_dir/<mc_version>/`, downloading once from Mojang if `.complete` is absent.
+/// exist under `cache_dir/<mc_version>/`. Refresh caches predating the chest skins.
 pub async fn ensure_vanilla_assets(
     cache_dir: &Path,
     mc_version: &str,
@@ -67,7 +77,7 @@ pub async fn ensure_vanilla_assets(
 
     let target = cache_dir.join(mc_version);
     let complete_marker = target.join(".complete");
-    if complete_marker.is_file() {
+    if cache_ready(&target) {
         return Ok(target);
     }
 
@@ -138,7 +148,9 @@ pub(crate) fn extract_vanilla_jar(jar_path: &Path, target: &Path) -> Result<usiz
             continue;
         };
         let norm = entry.name().replace('\\', "/");
-        if !EXTRACT_PREFIXES.iter().any(|prefix| norm.starts_with(prefix)) {
+        if !CHEST_SKINS.contains(&norm.as_str())
+            && !EXTRACT_PREFIXES.iter().any(|prefix| norm.starts_with(prefix))
+        {
             continue;
         }
         let out_path = target.join(rel_path);
@@ -179,6 +191,12 @@ mod tests {
         std::fs::create_dir_all(&version_dir).unwrap();
         std::fs::write(version_dir.join(".complete"), b"26.2").unwrap();
 
+        assert!(!cache_ready(&version_dir));
+        for name in CHEST_SKINS {
+            let file = version_dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"png").unwrap();
+        }
         let out = ensure_vanilla_assets(&root, "26.2").await.unwrap();
         assert_eq!(out, version_dir);
 
@@ -210,6 +228,10 @@ mod tests {
                 .unwrap();
             zw.write_all(b"png").unwrap();
 
+            for name in CHEST_SKINS {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(b"png").unwrap();
+            }
             zw.start_file("assets/minecraft/sounds/ambient.ogg", opts)
                 .unwrap();
             zw.write_all(b"ogg").unwrap();
@@ -222,7 +244,8 @@ mod tests {
 
         let target = root.join("out");
         let count = extract_vanilla_jar(&jar_path, &target).unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 4 + CHEST_SKINS.len());
+        assert!(CHEST_SKINS.iter().all(|path| target.join(path).is_file()));
         assert!(target.join("assets/minecraft/blockstates/stone.json").is_file());
         assert!(target.join("assets/minecraft/models/block/stone.json").is_file());
         assert!(target.join("assets/minecraft/textures/block/stone.png").is_file());

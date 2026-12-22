@@ -5,6 +5,7 @@ import type { LightingResult } from '../lod/plan';
 import type { MeshPayload } from '../lod/stream';
 import { createMeshGeometry, releaseGeometryCpu } from './geometry';
 import { createMaterials, type Materials } from './materials';
+import type { Metrics } from './metrics';
 
 export interface CameraSnapshot {
   x: number;
@@ -23,10 +24,14 @@ export interface SceneOptions {
   quality: QualityPreset;
   replaceCanvas: () => HTMLCanvasElement;
   onRendererKind?: (kind: string) => void;
+  onRestored?: () => void;
   onError?: (msg: string) => void;
+  metrics?: Metrics;
 }
 
 const FAR_BASE = 2400;
+const geometryBytes = (geo: THREE.BufferGeometry): number =>
+  Object.values(geo.attributes).reduce((bytes, attr) => bytes + attr.array.byteLength, geo.index?.array.byteLength ?? 0);
 
 export class SceneRenderer {
   readonly scene: THREE.Scene;
@@ -34,7 +39,10 @@ export class SceneRenderer {
   private renderer: THREE.WebGPURenderer | null = null;
   private materials: Materials | null = null;
   private canvas: HTMLCanvasElement;
-  private meshes = new Map<string, { object: THREE.Mesh; bounds: Float32Array }>();
+  private meshes = new Map<
+    string,
+    { object: THREE.Mesh; bounds: Float32Array; vertices: number; indices: number; bytes: number }
+  >();
   private pendingCpuRelease = new Set<THREE.BufferGeometry>();
   private quality: QualityPreset;
   private width = 0;
@@ -43,9 +51,28 @@ export class SceneRenderer {
   private cssHeight = 0;
   private dpr = 0;
   private forceWebGL = false;
+  get zeroToOne(): boolean {
+    return this.renderer?.coordinateSystem === THREE.WebGPUCoordinateSystem;
+  }
+
+  private retireMesh(object: THREE.Mesh, geometry: THREE.BufferGeometry): void {
+    this.pendingCpuRelease.delete(geometry);
+    this.scene.remove(object);
+    object.onAfterRender = () => {};
+    object.dispose();
+    geometry.dispose();
+  }
+
   private disposed = false;
   private recreating = false;
+  private pendingUploadBytes = 0;
+  private pendingUploadMeshes = 0;
+  private vertexCount = 0;
+  private indexCount = 0;
+  private cpuBytes = 0;
+  private timestampPending: Promise<void> | null = null;
   private vpTmp = new THREE.Matrix4();
+
   private readonly raycaster = new THREE.Raycaster();
   private readonly contextLost = (ev: Event) => {
     ev.preventDefault();
@@ -75,10 +102,11 @@ export class SceneRenderer {
       canvas: this.canvas,
       antialias: this.quality !== 'low',
       forceWebGL,
+      trackTimestamp: Boolean(this.opts.metrics),
     });
     renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
     renderer.onDeviceLost = () => {
-      if (!this.disposed) void this.recreateRenderer(true);
+      if (!this.disposed && this.renderer === renderer) void this.recreateRenderer(true);
     };
     await renderer.init();
     if (this.disposed) {
@@ -96,6 +124,13 @@ export class SceneRenderer {
     if (this.disposed || this.recreating) return;
     this.recreating = true;
     try {
+      this.canvas.removeEventListener('webglcontextlost', this.contextLost);
+      this.clearMeshes();
+      this.width = 0;
+      this.height = 0;
+      this.cssWidth = 0;
+      this.cssHeight = 0;
+      this.dpr = 0;
       const prev = this.renderer;
       this.renderer = null;
       if (prev) {
@@ -108,6 +143,7 @@ export class SceneRenderer {
       this.canvas = this.opts.replaceCanvas();
       this.forceWebGL = forceWebGL;
       await this.initRenderer(forceWebGL);
+      this.opts.onRestored?.();
     } catch (err) {
       this.opts.onError?.(err instanceof Error ? err.message : 'Renderer recreate failed');
     } finally {
@@ -146,25 +182,57 @@ export class SceneRenderer {
       return;
     }
     if (!this.materials) return;
+    const prepStart = this.opts.metrics ? performance.now() : 0;
     const prev = this.meshes.get(key);
     if (prev) {
-      this.scene.remove(prev.object);
-      prev.object.geometry.dispose();
+      this.vertexCount -= prev.vertices;
+      this.indexCount -= prev.indices;
+      this.cpuBytes -= prev.bytes;
+      this.retireMesh(prev.object, prev.object.geometry);
     }
     const geometry = createMeshGeometry(mesh);
     const object = new THREE.Mesh(geometry, this.materials.list);
+    const entry = {
+      object,
+      bounds: new Float32Array(mesh.bounds),
+      vertices: Math.floor(mesh.positions.length / 3),
+      indices: mesh.indices.length,
+      bytes: mesh.positions.byteLength + mesh.uvs.byteLength + mesh.rects.byteLength + mesh.tints.byteLength + mesh.flags.byteLength + mesh.indices.byteLength + mesh.bounds.byteLength,
+    };
+    object.onAfterRender = (_renderer, _scene, _camera, drawnGeometry) => {
+      if (drawnGeometry !== geometry || !this.pendingCpuRelease.delete(geometry)) return;
+      const releasedBytes = geometryBytes(geometry) - (geometry.index?.array.byteLength ?? 0);
+      this.cpuBytes -= releasedBytes;
+      entry.bytes -= releasedBytes;
+      releaseGeometryCpu(geometry);
+      this.opts.metrics?.record('cpu.bytes', this.cpuBytes);
+    };
     object.frustumCulled = true;
     this.scene.add(object);
-    this.meshes.set(key, { object, bounds: new Float32Array(mesh.bounds) });
+    this.meshes.set(key, entry);
     this.pendingCpuRelease.add(geometry);
+    this.pendingUploadBytes += geometryBytes(geometry);
+    this.pendingUploadMeshes++;
+    this.vertexCount += entry.vertices;
+    this.indexCount += entry.indices;
+    this.cpuBytes += entry.bytes;
+    this.opts.metrics?.record('cpu.bytes', this.cpuBytes);
+    this.opts.metrics?.record('geometry.prep.ms', performance.now() - prepStart);
+    this.opts.metrics?.record('mesh.vertices', Math.floor(mesh.positions.length / 3));
+    this.opts.metrics?.record('mesh.indices', mesh.indices.length);
+    this.opts.metrics?.record('mesh.bytes.cpu', entry.bytes);
   }
 
   removeMesh(key: string): void {
     const prev = this.meshes.get(key);
     if (!prev) return;
     this.scene.remove(prev.object);
-    prev.object.geometry.dispose();
+    this.vertexCount -= prev.vertices;
+    this.indexCount -= prev.indices;
+    this.cpuBytes -= prev.bytes;
+    this.retireMesh(prev.object, prev.object.geometry);
     this.meshes.delete(key);
+    this.opts.metrics?.record('cpu.bytes', this.cpuBytes);
   }
 
   clearMeshes(): void {
@@ -201,10 +269,27 @@ export class SceneRenderer {
     materials.update(lighting.sun, lighting.sky, fog, cutY);
     const bg = this.scene.background as THREE.Color;
     bg.setRGB(lighting.sky[0], lighting.sky[1], lighting.sky[2]);
+    const renderStart = this.opts.metrics ? performance.now() : 0;
     renderer.render(this.scene, this.camera);
-    if (this.pendingCpuRelease.size > 0) {
-      for (const geo of this.pendingCpuRelease) releaseGeometryCpu(geo);
-      this.pendingCpuRelease.clear();
+    if (this.opts.metrics) {
+      this.opts.metrics.record('render.cpu.ms', performance.now() - renderStart);
+      this.opts.metrics.record('upload.bytes', this.pendingUploadBytes);
+      this.opts.metrics.record('upload.meshes', this.pendingUploadMeshes);
+      this.opts.metrics.record('meshes', this.meshes.size);
+      this.opts.metrics.record('draw.calls', renderer.info.render.drawCalls);
+      this.opts.metrics.record('vertices', this.vertexCount);
+      this.opts.metrics.record('indices', this.indexCount);
+      this.opts.metrics.record('cpu.bytes', this.cpuBytes);
+      this.opts.metrics.record('gpu.resources', renderer.info.memory.total);
+      const memory = performance as Performance & { memory?: { usedJSHeapSize: number } };
+      if (memory.memory) this.opts.metrics.record('js.heap.bytes', memory.memory.usedJSHeapSize);
+      this.pendingUploadBytes = 0;
+      this.pendingUploadMeshes = 0;
+      if (!this.timestampPending) {
+        this.timestampPending = renderer.resolveTimestampsAsync().then((ms) => {
+          if (ms !== undefined && Number.isFinite(ms)) this.opts.metrics?.record('gpu.render.ms', ms);
+        }).catch(() => {}).finally(() => { this.timestampPending = null; });
+      }
     }
   }
 

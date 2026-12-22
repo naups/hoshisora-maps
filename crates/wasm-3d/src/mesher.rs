@@ -847,16 +847,9 @@ fn emit_custom_cuboid(
 ) {
     let [wx, wy, wz] = world;
     let [lx, ly, lz] = local;
-    let min_pt = [
-        cuboid.from[0].min(cuboid.to[0]),
-        cuboid.from[1].min(cuboid.to[1]),
-        cuboid.from[2].min(cuboid.to[2]),
-    ];
-    let max_pt = [
-        cuboid.from[0].max(cuboid.to[0]),
-        cuboid.from[1].max(cuboid.to[1]),
-        cuboid.from[2].max(cuboid.to[2]),
-    ];
+    // Interior surfaces can reverse an axis. Sorting the endpoints moves the floor to the rim.
+    let from = cuboid.from;
+    let to = cuboid.to;
     let has_rot = cuboid.rot_axis != 0 && cuboid.rot_angle.abs() > 1e-5;
     let (sin_a, cos_a) = if has_rot {
         cuboid.rot_angle.to_radians().sin_cos()
@@ -868,7 +861,7 @@ fn emit_custom_cuboid(
         let Some(face_uv) = cuboid.faces[face_idx].as_ref() else {
             continue;
         };
-        if face_has_zero_area(face_idx, min_pt, max_pt) {
+        if face_has_zero_area(face_idx, from, to) {
             continue;
         }
         if face_uv.cull_face < 6 {
@@ -891,8 +884,8 @@ fn emit_custom_cuboid(
             }
         }
 
-        let mut positions = box_face_positions(spec.corners, min_pt, max_pt);
-        let flush_outer = !has_rot && is_flush_outer_face(face_idx, min_pt, max_pt);
+        let mut positions = box_face_positions(spec.corners, from, to);
+        let flush_outer = !has_rot && is_flush_outer_face(face_idx, from, to);
 
         let mut ao = [0u8; 4];
         if flush_outer {
@@ -1513,6 +1506,39 @@ mod tests {
         }
         assert_eq!(seam_x_faces, 0);
         assert_eq!(mesh.vertices.len(), 10 * 4 * FLOATS_PER_VERTEX);
+    }
+
+    #[test]
+    fn reversed_y_keeps_the_floor_below_the_rim_and_the_walls_facing_inward() {
+        let mut model = unit_cube_model(3, RenderPass::Cutout, false, TintKind::None);
+        model.is_full_cube = false;
+        let inner = &mut model.cuboids[0];
+        inner.from = [0.125, 1.0, 0.125];
+        inner.to = [0.875, 0.125, 0.875];
+        inner.faces[0] = None;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![model],
+        };
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, 3);
+        let chunk = FilteredChunkShell {
+            cx: 0,
+            cz: 0,
+            min_section: 0,
+            sections: vec![sec],
+        };
+        let mesh = mesh_chunks(&models, &[chunk]);
+        assert_eq!(mesh.cutout_index_count, 30);
+        let vertex = |i: usize| &mesh.vertices[i * FLOATS_PER_VERTEX..][..3];
+        for i in 0..4 {
+            assert_eq!(vertex(i)[1], 2.125);
+        }
+        // North wall: its first edge rises, so the indexed face points south.
+        assert_eq!(vertex(4), &[4.875, 2.125, 7.125]);
+        assert_eq!(vertex(5), &[4.875, 3.0, 7.125]);
+        assert_eq!(vertex(6), &[4.125, 3.0, 7.125]);
     }
 
     #[test]

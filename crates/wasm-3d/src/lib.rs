@@ -1,12 +1,14 @@
 pub mod decode;
 pub mod lod_mesher;
 pub mod mesher;
+mod timing;
 
 use decode::{Wasm3dError, decode_chunk_payload, decode_lod_payload, decompress_zstd};
 use hoshisora_protocol::{AtlasModelsBin, LodSection};
 use lod_mesher::{LodNeighbors, mesh_lod_section, mesh_lod_section_with_neighbors};
 use mesher::{MeshBuffers, mesh_chunks_in_bounds};
 use std::collections::{HashMap, VecDeque};
+use timing::Profiler;
 use wasm_bindgen::prelude::*;
 
 const LOD_CACHE_CAP: usize = 384;
@@ -49,9 +51,19 @@ pub struct MeshEngine {
     models: AtlasModelsBin,
     lod_cache: HashMap<(u8, i32, i32), LodSection>,
     lod_lru: VecDeque<(u8, i32, i32)>,
+    profiler: Profiler,
 }
 
 impl MeshEngine {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn from_models_bin_with_clock(
+        models_bin: &[u8],
+        clock: fn() -> f64,
+    ) -> Result<Self, Wasm3dError> {
+        let mut engine = Self::from_models_bin(models_bin)?;
+        engine.profiler = Profiler::with_clock(clock);
+        Ok(engine)
+    }
     /// Decodes `models.bin` in pure Rust without touching JS error types.
     pub fn from_models_bin(models_bin: &[u8]) -> Result<Self, Wasm3dError> {
         let models = AtlasModelsBin::decode(models_bin)?;
@@ -59,6 +71,7 @@ impl MeshEngine {
             models,
             lod_cache: HashMap::new(),
             lod_lru: VecDeque::new(),
+            profiler: Profiler::new(),
         })
     }
 
@@ -76,34 +89,53 @@ impl MeshEngine {
         min_cz: i32,
         max_cz: i32,
     ) -> Result<MeshBuffers, Wasm3dError> {
+        self.profiler.begin();
+        let decompress_start = self.profiler.start(0);
         let raw = decompress_zstd(zst_bytes)?;
+        self.profiler.finish(0, decompress_start);
+        let decode_start = self.profiler.start(1);
         let chunks = decode_chunk_payload(&raw)?;
-        Ok(mesh_chunks_in_bounds(
-            &self.models,
-            &chunks,
-            min_cx,
-            max_cx,
-            min_cz,
-            max_cz,
-        ))
+        self.profiler.finish(1, decode_start);
+        let mesh_start = self.profiler.start(2);
+        let mesh = mesh_chunks_in_bounds(&self.models, &chunks, min_cx, max_cx, min_cz, max_cz);
+        self.profiler.finish(2, mesh_start);
+        Ok(mesh)
     }
 
     /// Decompresses a zstd `HLOD` section payload and returns interleaved LOD mesh buffers.
     pub fn mesh_lod_zst_buffers(&self, zst_bytes: &[u8]) -> Result<MeshBuffers, Wasm3dError> {
+        self.profiler.begin();
+        let decompress_start = self.profiler.start(0);
         let raw = decompress_zstd(zst_bytes)?;
+        self.profiler.finish(0, decompress_start);
+        let decode_start = self.profiler.start(1);
         let section = decode_lod_payload(&raw)?;
-        Ok(mesh_lod_section(&section))
+        self.profiler.finish(1, decode_start);
+        let mesh_start = self.profiler.start(2);
+        let mesh = mesh_lod_section(&section);
+        self.profiler.finish(2, mesh_start);
+        Ok(mesh)
+    }
+
+    fn promote_lod(&mut self, key: (u8, i32, i32)) {
+        if let Some(pos) = self.lod_lru.iter().position(|&k| k == key) {
+            self.lod_lru.remove(pos);
+        }
+        self.lod_lru.push_back(key);
     }
 
     /// Decompresses and inserts an `HLOD` section into the bounded LRU cache (`384` entries max).
     pub fn put_lod_zst_bytes(&mut self, zst_bytes: &[u8]) -> Result<(), Wasm3dError> {
+        self.profiler.begin();
+        let decompress_start = self.profiler.start(0);
         let raw = decompress_zstd(zst_bytes)?;
+        self.profiler.finish(0, decompress_start);
+        let decode_start = self.profiler.start(1);
         let section = decode_lod_payload(&raw)?;
+        self.profiler.finish(1, decode_start);
         let key = (section.level, section.sx, section.sz);
         if self.lod_cache.contains_key(&key) {
-            if let Some(pos) = self.lod_lru.iter().position(|&k| k == key) {
-                self.lod_lru.remove(pos);
-            }
+            self.promote_lod(key);
         } else {
             while self.lod_cache.len() >= LOD_CACHE_CAP {
                 let Some(oldest) = self.lod_lru.pop_front() else {
@@ -111,37 +143,52 @@ impl MeshEngine {
                 };
                 self.lod_cache.remove(&oldest);
             }
+            self.promote_lod(key);
         }
-        self.lod_lru.push_back(key);
         self.lod_cache.insert(key, section);
         Ok(())
     }
 
     /// Meshes a cached `HLOD` section using its cached cardinal neighbors.
     pub fn mesh_cached_lod_buffers(
-        &self,
+        &mut self,
         level: u8,
         sx: i32,
         sz: i32,
     ) -> Result<MeshBuffers, Wasm3dError> {
+        self.mesh_cached_lod_buffers_masked(level, sx, sz, 0x0F)
+    }
+
+    fn mesh_cached_lod_buffers_masked(
+        &mut self,
+        level: u8,
+        sx: i32,
+        sz: i32,
+        neighbor_mask: u8,
+    ) -> Result<MeshBuffers, Wasm3dError> {
+        self.profiler.begin();
         let Some(section) = self.lod_cache.get(&(level, sx, sz)) else {
             return Err(Wasm3dError::LodNotCached { level, sx, sz });
         };
-        let neighbors = LodNeighbors {
-            neg_x: sx
-                .checked_sub(1)
-                .and_then(|x| self.lod_cache.get(&(level, x, sz))),
-            pos_x: sx
-                .checked_add(1)
-                .and_then(|x| self.lod_cache.get(&(level, x, sz))),
-            neg_z: sz
-                .checked_sub(1)
-                .and_then(|z| self.lod_cache.get(&(level, sx, z))),
-            pos_z: sz
-                .checked_add(1)
-                .and_then(|z| self.lod_cache.get(&(level, sx, z))),
+        let neighbor = |dx: i32, dz: i32, bit: u8| {
+            if neighbor_mask & bit == 0 {
+                return None;
+            }
+            let x = sx.checked_add(dx)?;
+            let z = sz.checked_add(dz)?;
+            self.lod_cache.get(&(level, x, z))
         };
-        Ok(mesh_lod_section_with_neighbors(section, neighbors))
+        let neighbors = LodNeighbors {
+            neg_x: neighbor(-1, 0, 1),
+            pos_x: neighbor(1, 0, 2),
+            neg_z: neighbor(0, -1, 4),
+            pos_z: neighbor(0, 1, 8),
+        };
+        let mesh_start = self.profiler.start(2);
+        let mesh = mesh_lod_section_with_neighbors(section, neighbors);
+        self.profiler.finish(2, mesh_start);
+        self.promote_lod((level, sx, sz));
+        Ok(mesh)
     }
 }
 
@@ -193,19 +240,33 @@ impl MeshEngine {
         self.lod_lru.clear();
     }
 
+    pub fn set_profiling(&self, enabled: bool) {
+        self.profiler.set_enabled(enabled);
+    }
+
+    pub fn last_timings_ms(&self) -> Vec<f64> {
+        self.profiler.take()
+    }
+
     pub fn put_lod_zst(&mut self, zst_bytes: &[u8]) -> Result<(), JsValue> {
         self.put_lod_zst_bytes(zst_bytes)
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
-    pub fn mesh_cached_lod(
-        &self,
+    pub fn mesh_cached_lod(&mut self, level: u8, sx: i32, sz: i32) -> Result<ChunkMesh, JsValue> {
+        self.mesh_cached_lod_masked(level, sx, sz, 0x0F)
+    }
+
+    /// Meshes a cached section; mask bits select `-X`, `+X`, `-Z`, `+Z` neighbors in bits 0..=3.
+    pub fn mesh_cached_lod_masked(
+        &mut self,
         level: u8,
         sx: i32,
         sz: i32,
+        neighbor_mask: u8,
     ) -> Result<ChunkMesh, JsValue> {
         let buffers = self
-            .mesh_cached_lod_buffers(level, sx, sz)
+            .mesh_cached_lod_buffers_masked(level, sx, sz, neighbor_mask)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         Ok(ChunkMesh { buffers })
     }
@@ -220,6 +281,10 @@ mod tests {
         LOD_FLAG_OPAQUE, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection, LodSlice,
         ModelCuboid, RenderPass, TintKind,
     };
+
+    fn fixed_clock() -> f64 {
+        100.0
+    }
 
     #[test]
     fn mesh_engine_end_to_end_h3db_zst() {
@@ -388,7 +453,8 @@ mod tests {
             sections: vec![halo_sec],
         };
 
-        let mut engine = MeshEngine::from_models_bin(&models.encode().unwrap()).unwrap();
+        let mut engine =
+            MeshEngine::from_models_bin_with_clock(&models.encode().unwrap(), fixed_clock).unwrap();
         let tile_zst = wrap_zstd_raw_frame(&encode_h3db(&[core, halo]));
         let tile_mesh = engine
             .mesh_chunk_tile_zst_buffers(&tile_zst, 0, 0, 0, 0)
@@ -454,11 +520,11 @@ mod tests {
         assert!(!engine.has_lod(1, 0, 0));
         assert_eq!(engine.lod_cache_len(), 2);
 
-        // Cross-section neighbor culling leaves 5 faces (30 indices) on sec0.
+        // A successful cached mesh hit refreshes (0, 0, 0) before the cache fills.
         let cached_mesh = engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
         assert_eq!(cached_mesh.indices.len(), 30);
 
-        // Fill remaining capacity up to LOD_CACHE_CAP entries, refresh (0, 0, 0), then insert next -> (0, 1, 0) evicted.
+        // Fill remaining capacity, then insert next -> the second entry (0, 1, 0) is evicted.
         for sx in 2..LOD_CACHE_CAP as i32 {
             let dummy = LodSection {
                 level: 0,
@@ -471,9 +537,6 @@ mod tests {
                 .put_lod_zst_bytes(&wrap_zstd_raw_frame(&dummy.encode().unwrap()))
                 .unwrap();
         }
-        engine
-            .put_lod_zst_bytes(&wrap_zstd_raw_frame(&sec0.encode().unwrap()))
-            .unwrap();
         let extra = LodSection {
             level: 0,
             sx: LOD_CACHE_CAP as i32,
@@ -496,9 +559,11 @@ mod tests {
                 sz: 0
             })
         ));
-        assert!(engine
-            .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0)
-            .is_ok());
+        assert!(
+            engine
+                .mesh_cached_lod_buffers(0, LOD_CACHE_CAP as i32, 0)
+                .is_ok()
+        );
         assert_eq!(engine.lod_cache_len(), LOD_CACHE_CAP);
 
         engine.clear_lod_cache();
@@ -512,5 +577,155 @@ mod tests {
                 sz: 0
             })
         ));
+    }
+
+    #[test]
+    fn masked_cached_lod_selects_each_cardinal_neighbor_without_eviction() {
+        fn section(
+            sx: i32,
+            sz: i32,
+            cells: &[(usize, usize)],
+            material: LodMaterial,
+        ) -> LodSection {
+            let mut slice = LodSlice {
+                slice_y: 0,
+                voxel_indices: vec![LOD_AIR_IDX; LOD_SECTION_XZ * LOD_SECTION_XZ * LOD_SLICE_Y],
+                light: Vec::new(),
+                top_heights: Vec::new(),
+            };
+            for &(x, z) in cells {
+                slice.voxel_indices[z * LOD_SECTION_XZ + x] = 2;
+            }
+            LodSection {
+                level: 0,
+                sx,
+                sz,
+                materials: vec![material],
+                slices: vec![slice],
+            }
+        }
+
+        let target_material = LodMaterial {
+            top_rgb: [1, 2, 3],
+            side_rgb: [101, 102, 103],
+            alpha: 255,
+            flags: LOD_FLAG_OPAQUE,
+        };
+        let neighbor_material = LodMaterial {
+            top_rgb: [201, 202, 203],
+            side_rgb: [204, 205, 206],
+            alpha: 255,
+            flags: LOD_FLAG_OPAQUE,
+        };
+        let target = section(0, 0, &[(0, 4), (31, 8), (12, 0), (20, 31)], target_material);
+        let neighbors = [
+            section(-1, 0, &[(31, 4)], neighbor_material.clone()),
+            section(1, 0, &[(0, 8)], neighbor_material.clone()),
+            section(0, -1, &[(12, 31)], neighbor_material.clone()),
+            section(0, 1, &[(20, 0)], neighbor_material),
+        ];
+        let bytes = |s: &LodSection| wrap_zstd_raw_frame(&s.encode().unwrap());
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: Vec::new(),
+        };
+
+        let mut engine = MeshEngine::from_models_bin(&models.encode().unwrap()).unwrap();
+        engine.put_lod_zst_bytes(&bytes(&target)).unwrap();
+        let missing = engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
+        assert_eq!(missing.indices.len(), 144);
+        for neighbor in &neighbors {
+            engine.put_lod_zst_bytes(&bytes(neighbor)).unwrap();
+        }
+
+        let count_plane = |mesh: &MeshBuffers, axis: usize, value: f32| {
+            mesh.indices
+                .chunks_exact(6)
+                .filter(|tri| {
+                    [0, 1, 2, 5].iter().all(|&k| {
+                        (mesh.vertices[tri[k] as usize * mesher::FLOATS_PER_VERTEX + axis] - value)
+                            .abs()
+                            < 1e-6
+                    })
+                })
+                .count()
+        };
+        let mask_zero = engine.mesh_cached_lod_buffers_masked(0, 0, 0, 0).unwrap();
+        assert_eq!(mask_zero, missing);
+        assert_eq!(engine.lod_lru.back(), Some(&(0, 0, 0)));
+        assert_eq!(count_plane(&mask_zero, 0, 0.0), 1);
+        assert!(
+            mask_zero
+                .vertices
+                .chunks_exact(mesher::FLOATS_PER_VERTEX)
+                .any(|v| {
+                    v[0].abs() < 1e-6
+                        && v[2] >= 4.0
+                        && v[2] <= 5.0
+                        && v[9..12]
+                            .iter()
+                            .zip([
+                                101.0 / 255.0 * 0.6,
+                                102.0 / 255.0 * 0.6,
+                                103.0 / 255.0 * 0.6,
+                            ])
+                            .all(|(&actual, expected)| (actual - expected).abs() < 1e-6)
+                })
+        );
+
+        for (mask, axis, value) in [(1, 0, 0.0), (2, 0, 32.0), (4, 2, 0.0), (8, 2, 32.0)] {
+            let mesh = engine
+                .mesh_cached_lod_buffers_masked(0, 0, 0, mask)
+                .unwrap();
+            assert_eq!(mesh.indices.len(), 138);
+            assert_eq!(count_plane(&mesh, axis, value), 0);
+        }
+
+        let legacy = engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
+        let all = engine
+            .mesh_cached_lod_buffers_masked(0, 0, 0, 0x0F)
+            .unwrap();
+        assert_eq!(all, legacy);
+        assert_eq!(all.indices.len(), 120);
+        let legacy_api = engine.mesh_cached_lod(0, 0, 0).unwrap();
+        let all_api = engine.mesh_cached_lod_masked(0, 0, 0, 0x0F).unwrap();
+        assert_eq!(legacy_api.buffers, all_api.buffers);
+        assert!(
+            neighbors
+                .iter()
+                .all(|neighbor| engine.has_lod(0, neighbor.sx, neighbor.sz))
+        );
+    }
+
+    #[test]
+    fn profiling_is_opt_in_and_cached_mesh_is_separate() {
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: Vec::new(),
+        };
+        let mut engine =
+            MeshEngine::from_models_bin_with_clock(&models.encode().unwrap(), fixed_clock).unwrap();
+        let section = LodSection {
+            level: 0,
+            sx: 0,
+            sz: 0,
+            materials: Vec::new(),
+            slices: Vec::new(),
+        };
+        let zst = wrap_zstd_raw_frame(&section.encode().unwrap());
+
+        assert_eq!(engine.last_timings_ms(), vec![-1.0; 3]);
+        engine.set_profiling(true);
+        engine.put_lod_zst_bytes(&zst).unwrap();
+        assert_eq!(engine.last_timings_ms(), vec![0.0, 0.0, -1.0]);
+        engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
+        assert_eq!(engine.last_timings_ms(), vec![-1.0, -1.0, 0.0]);
+        assert_eq!(engine.last_timings_ms(), vec![-1.0; 3]);
+
+        engine.set_profiling(false);
+        engine.mesh_cached_lod_buffers(0, 0, 0).unwrap();
+        assert_eq!(engine.last_timings_ms(), vec![-1.0; 3]);
     }
 }

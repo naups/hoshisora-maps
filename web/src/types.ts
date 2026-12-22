@@ -1,5 +1,10 @@
 export type LayerId = 0 | 1 | 2;
 export type ViewMode = '2d' | '3d';
+
+export function normalizeViewMode(mode: ViewMode, max3dRadius?: number): ViewMode {
+  return mode === '3d' && max3dRadius === 0 ? '2d' : mode;
+}
+
 export type ConnectionMode = 'ws' | 'sse' | 'offline';
 export type ControlMode = 'orbit' | 'invert' | 'spectate';
 export type FullbrightMode = 'auto' | 'on' | 'off';

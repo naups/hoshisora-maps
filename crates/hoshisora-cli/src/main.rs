@@ -371,12 +371,15 @@ async fn cmd_serve(cfg: AppConfig) -> Result<(), DynError> {
         assets.revision_hash()
     );
 
-    let router = build_router(state);
+    let router = build_router(Arc::clone(&state));
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        state.stop_live_streams();
+    })
     .await?;
 
     if let Some(h) = render_handle {

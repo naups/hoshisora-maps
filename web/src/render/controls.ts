@@ -359,14 +359,17 @@ export class ViewControls {
       return;
     }
     this.keys.add(e.code);
+    this.opts.onDirty();
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
     if (isUiInputActive(e.target)) {
       this.keys.clear();
+      this.opts.onDirty();
       return;
     }
     this.keys.delete(e.code);
+    this.opts.onDirty();
   };
 
   private onFocusIn = (e: FocusEvent): void => {
@@ -391,6 +394,10 @@ export class ViewControls {
       this.padActions.delete(action);
     }
   };
+
+  isMoving(): boolean {
+    return this.keys.size > 0 || this.padActions.size > 0;
+  }
 
   update(dt: number): void {
     if (isUiInputActive(document.activeElement)) this.keys.clear();
