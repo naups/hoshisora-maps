@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Block Lab · MinecraftBaru</title>
+  <link rel="stylesheet" href="/lab.css">
+  <script type="module" src="/lab.js"></script>
+</head>
+<body>
+  <header><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#8cddff" d="M16 1 30 8 16 15 2 8Z"/><path fill="#38bdf8" d="M2 10 15 17V31L2 24Z"/><path fill="#087bad" d="M30 10 17 17V31L30 24Z"/></svg><strong>Block Lab</strong><span>MinecraftBaru</span><small>DEV</small></header>
+  <aside>
+    <h2>Katalog blok</h2>
+    <a id="windmill" href="/assembly/windmill">Kincir angin <span>Rakitan ↗</span></a>
+    <label for="search">Cari blok</label><input id="search" type="search" placeholder="Nama atau ID blok" autocomplete="off">
+    <div class="filters">
+      <label>Mod<select id="mod"><option value="">Semua mod</option></select></label>
+      <label>Model<select id="status"><option value="">Semua</option><option value="model">Termuat</option><option value="missing">Pengganti</option><option value="hidden">Tak terlihat</option></select></label>
+    </div>
+    <output id="result" for="search mod status">Memuat katalog…</output>
+    <select aria-label="Pilih blok" id="blocks" size="12"></select>
+    <div class="step"><button id="prev">← Sebelumnya</button><button id="next">Berikutnya →</button></div>
+  </aside>
+  <main>
+    <section class="viewport">
+      <div class="heading"><div><h1 id="name">Memuat model…</h1><code id="id"></code></div><button id="reset">Atur ulang</button></div>
+      <canvas tabindex="0" aria-label="Model 3D. Gunakan tombol panah untuk memutar, plus dan minus untuk zoom."></canvas>
+      <p id="notice" role="status">Menyiapkan kanvas 3D…</p>
+      <div class="hint">Seret untuk memutar · Gulir atau cubit untuk zoom</div>
+    </section>
+    <section class="info">
+      <div><h2 id="legend">Legenda</h2><p id="description"></p><nav id="parts" aria-label="Bagian rakitan"></nav></div>
+      <label id="variant-label">Varian<select id="variant"></select></label>
+    </section>
+  </main>
+</body>
+</html>

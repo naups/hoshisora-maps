@@ -514,6 +514,11 @@ impl AssetRegistry {
         self.resolved_state_count = self.resolved_manifest_keys.len();
     }
 
+    #[must_use]
+    pub fn is_fallback_model(&self, id: u16) -> bool {
+        id == self.fallback_model_id || Some(id) == self.placeholder_model_id
+    }
+
     /// Looks up a blockstate's `model_id`, falling back to stripping `[...]` properties and then to fallback ID.
     #[must_use]
     pub fn lookup_id(&self, canonical_key: &str) -> u16 {

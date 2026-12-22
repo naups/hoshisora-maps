@@ -1,0 +1,63 @@
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+:root { font: 15px/1.45 system-ui,sans-serif; color-scheme: dark; color: #f1f5f9; background: #10192a; --muted: #adbed2; --line: #314057; --accent: #65ccff }
+body { margin: 0; display: grid; height: 100dvh; grid-template: 64px minmax(0,1fr) / clamp(305px,25vw,380px) minmax(0,1fr) }
+header, .step, .filters, .heading, .info, nav, #windmill { display: flex; align-items: center; gap: 12px }
+header { grid-column: 1/-1; padding: 0 24px; border-bottom: 1px solid var(--line); background: #0a1120 }
+header strong {font-size: 20px; letter-spacing: -.03em}
+header span { color: var(--muted); padding-left: 14px; border-left: 1px solid var(--line) }
+small { margin-left: auto; color: var(--accent); font: 600 13px monospace }
+main, aside { min-width: 0; display: flex; flex-direction: column }
+aside { gap: 14px; padding: 22px; overflow: auto; border-right: 1px solid var(--line) }
+h1,h2,p { margin: 0; overflow-wrap: anywhere }
+h2 { font-size: 18px; letter-spacing: -.02em }
+h1 { font-size: clamp(22px,2vw,34px); line-height: 1.16; letter-spacing: -.035em }
+code { display: block; font-size: 13px; color: #415470; margin-top: 6px; overflow-wrap: anywhere }
+input,select,button,#windmill { min-width: 0; max-width: 100%; border-radius: 7px; background: #19263b; color: inherit; border: 1px solid #41516a; padding: 9px 10px; font: inherit }
+button, select, #windmill { cursor: pointer }
+button { font-size: 14px; font-weight: 600 }
+button:hover:not(:disabled),#windmill:hover { background: #2a405c; color: white }
+button:disabled { opacity: .5; cursor: default }
+:focus-visible { outline: solid 3px var(--accent); outline-offset: 2px }
+label,output { color: var(--muted); font-size: 13px; font-weight: 550 }
+label { display: block; min-width: 0 }
+label select { width: 100%; margin-top: 6px; color: white; font-size: 14px; font-weight: 400 }
+#search { margin-top: -9px }
+.filters label,.step button { flex: 1 }
+.filters select { padding-inline: 6px }
+.step button { white-space: nowrap; padding-inline: 4px; font-size: 13px }
+#blocks { width: 100%; flex: 1; min-height: 136px; margin-top: -6px; padding: 4px; background: #0b1322; scrollbar-color: #475c79 transparent; font-size: 14px }
+option { padding: 8px; white-space: normal; overflow-wrap: anywhere }
+option:checked { background: #215575; color: white }
+a { color: var(--accent); text-underline-offset: 3px }
+#windmill { justify-content: space-between; text-decoration: none; font-weight: 600; color: var(--accent); background: #142e45; border-color: #235478 }
+#windmill span { font-size: 13px }
+.viewport { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; color: #10233b; background: radial-gradient(ellipse at center, #f1f7fc, #ccdeee) }
+.heading { padding: 24px 28px 0; justify-content: space-between; align-items: start }
+.heading div { min-width: 0 }
+#reset { flex-shrink: 0; color: #173451; border-color: #90a8c0; background: #f3f9ff }
+#reset:hover { background: white; color: #10233b }
+canvas { display: block; min-height: 0; width: 100%; flex: 1; touch-action: none; cursor: grab }
+canvas:active { cursor: grabbing }
+canvas:focus-visible { outline-offset: -4px; outline-color: #126293 }
+#notice { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); background: #12243b; color: #fff; padding: 12px 16px; border-radius: 6px; text-align: center }
+.hint { text-align: center; font-size: 13px; color: #364e68; padding: 8px 12px 16px }
+.info { padding: 22px 28px; justify-content: space-between; align-items: start; flex-wrap: wrap }
+.info > div { flex: 1 1 280px }
+.info p { color: var(--muted); max-width: 68ch; margin-top: 5px; font-size: 14px }
+.info label { flex: 0 1 340px; max-width: 100% }
+nav { flex-wrap: wrap; font-size: 14px; margin-top: 8px }
+@media(max-width:760px) {
+  body { display: flex; flex-direction: column; height: auto }
+  header { height: 54px; padding: 0 14px; gap: 8px }
+  header strong { font-size: 17px }
+  header span { font-size: 13px }
+  main { order: 1 }
+  aside { order: 2; padding: 16px; border-top: 1px solid var(--line) }
+  .heading, .info { padding: 16px }
+  .viewport { flex: none; min-height: 390px; height: 56dvh }
+  .hint { font-size: 12px }
+  #blocks { flex: none; height: 210px }
+  .info label { flex-grow: 1 }
+  input, select, label select { font-size: 16px }
+}
