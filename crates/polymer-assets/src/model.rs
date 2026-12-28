@@ -292,7 +292,8 @@ fn resolve_block_model_inner(
     }
 
     // 7. Built-in vanilla fallback geometry when vanilla cache is absent
-    if cuboids.is_empty()
+    // Keep curated builtin shapes for fluid-like particle stubs (water/lava heights).
+    if (cuboids.is_empty() || synthesized_from_particle)
         && triangles.is_empty()
         && let Some(builtin) = builtin_block_model(block_id, &props)
     {
@@ -1145,11 +1146,15 @@ fn resolve_model_chain(
                 cuboids.push(make_flat_item_cuboid(&tex, ft));
             }
         } else {
-            let allow_particle = has_structural_texture(&textures);
-            if !allow_particle {
+            let has_structural = has_structural_texture(&textures);
+            if !has_structural {
                 *synthesized_from_particle = true;
             }
-            cuboids = synthesize_cube_from_textures(&textures, false, allow_particle);
+            cuboids = if !has_structural && textures.contains_key("particle") {
+                synthesize_particle_cube(&textures).into_iter().collect()
+            } else {
+                synthesize_cube_from_textures(&textures, false, has_structural)
+            };
         }
     }
     for mut c in cuboids {
@@ -1269,11 +1274,15 @@ fn resolve_chain_geometry(
             return Vec::new();
         }
     }
-    let allow_particle = has_structural_texture(textures);
-    if !allow_particle {
+    let has_structural = has_structural_texture(textures);
+    if !has_structural {
         *synthesized_from_particle = true;
     }
-    if let Some(c) = synthesize_cube_from_textures(textures, false, allow_particle).pop() {
+    if !has_structural && textures.contains_key("particle") {
+        if let Some(c) = synthesize_particle_cube(textures) {
+            out.push(c);
+        }
+    } else if let Some(c) = synthesize_cube_from_textures(textures, false, has_structural).pop() {
         out.push(c);
     }
     Vec::new()
@@ -1923,6 +1932,18 @@ fn builtin_parent_cuboids(
         }
         _ => None,
     }
+}
+
+/// Particle-only stubs (banners, shulkers, heads, copper chests/statues, decorated pot, conduit)
+/// get a particle-textured cube that stays non-occluding and out of the greedy full-cube path.
+fn synthesize_particle_cube(textures: &HashMap<String, TextureEntry>) -> Option<ResolvedCuboid> {
+    let mut c = synthesize_cube_from_textures(textures, false, true).pop()?;
+    // Identity axis (0 deg) fails atlas's `rot_axis == 0` full-cube classification.
+    c.rot_axis = 2;
+    for face in c.faces.iter_mut().flatten() {
+        face.force_translucent = true;
+    }
+    Some(c)
 }
 
 fn has_structural_texture(textures: &HashMap<String, TextureEntry>) -> bool {
@@ -3316,7 +3337,51 @@ mod tests {
             br#"{"variants":{"":{"model":"demo:block/particle"}}}"#.to_vec(),
         );
         let src = LayeredAssetSource::from_overlay_map(overlay, None);
-        assert!(resolve_block_model(&src, "demo:particle", None).is_none());
+        let model = resolve_block_model(&src, "demo:particle", None).unwrap();
+        assert!(model.synthesized_from_particle);
+        assert_eq!(model.cuboids.len(), 1);
+        let cuboid = &model.cuboids[0];
+        assert_ne!(cuboid.rot_axis, 0);
+        assert_eq!(cuboid.rot_angle, 0.0);
+        for face in cuboid.faces.iter().flatten() {
+            assert_eq!(face.tex_id, "demo:block/x");
+            assert!(face.force_translucent);
+        }
+
+        // Atlas must classify the particle cube as non-occluding, not a full cube.
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_particle_stub_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::create_dir_all(tmp.join("assets/minecraft/models/block")).unwrap();
+        std::fs::write(
+            tmp.join("assets/minecraft/blockstates/particle.json"),
+            br#"{"variants":{"":{"model":"minecraft:block/particle"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("assets/minecraft/models/block/particle.json"),
+            br#"{"textures":{"particle":"demo:block/x"}}"#,
+        )
+        .unwrap();
+        let registry = crate::atlas::AssetRegistry::build(Some(&tmp), None, None).unwrap();
+        let id = registry.lookup_id("minecraft:particle");
+        let def = registry
+            .models()
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap();
+        assert!(!def.is_full_cube);
+        assert!(!def.opaque);
+        assert_eq!(def.pass, hoshisora_protocol::RenderPass::Translucent);
+        assert_eq!(def.cuboids.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
         let mut overlay = HashMap::new();
         overlay.insert(
             "assets/demo/models/block/all.json".into(),
