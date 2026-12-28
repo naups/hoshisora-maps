@@ -866,8 +866,27 @@ fn emit_triangles(
         }
         let (s_self, b_self) = hood.light_at(wx, wy, wz);
         let (s_nbr, b_nbr) = hood.light_at(nx, ny, nz);
-        let sky = s_self.max(s_nbr);
-        let block = b_self.max(b_nbr).max(model.light_emission);
+        let mut sky = s_self.max(s_nbr);
+        let mut block = b_self.max(b_nbr);
+        // A solid neighbour samples as (0,0); borrow the brightest open cardinal cell.
+        if models.is_opaque_occluder(hood.model_id(nx, ny, nz)) {
+            for [dx, dy, dz] in [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ] {
+                if models.is_opaque_occluder(hood.model_id(wx + dx, wy + dy, wz + dz)) {
+                    continue;
+                }
+                let (s, b) = hood.light_at(wx + dx, wy + dy, wz + dz);
+                sky = sky.max(s);
+                block = block.max(b);
+            }
+        }
+        let block = block.max(model.light_emission);
         let base = resolve_biome_rgb(model.tint, sec, lx, ly, lz);
         let rgb = if t.tint {
             if model.tint == TintKind::Water {
@@ -2892,6 +2911,57 @@ mod tests {
         assert_eq!(&v0[5..9], &[0.0, 0.0, 1.0, 1.0]);
         for c in &v0[9..12] {
             assert!((c - 0.8).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn triangle_against_opaque_neighbour_borrows_open_cardinal_light() {
+        let gear_id = 4u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: gear_id,
+                pass: RenderPass::Opaque,
+                is_full_cube: false,
+                opaque: false,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: Vec::new(),
+                textures: vec!["demo:block/gear".into()],
+                triangles: vec![ModelTriangle {
+                    pos: [[0.25, 0.25, 1.0], [0.75, 0.25, 1.0], [0.5, 0.75, 1.0]],
+                    uv: [[0.1, 0.2], [0.3, 0.2], [0.2, 0.4]],
+                    tex_id: 0,
+                    tint: false,
+                    cull_face: 255,
+                    normal_axis: 3,
+                    normal_positive: true,
+                }],
+            }],
+        };
+
+        let mut sec = empty_section(0);
+        sec.skylight = vec![0; 2048];
+        // Open +X neighbour (5, 2, 7) is fully lit: idx = 2*256 + 7*16 + 5 = 629.
+        sec.skylight[629 >> 1] = 0xF0;
+        set_block(&mut sec, 4, 2, 7, gear_id);
+        set_block(&mut sec, 4, 2, 8, HIDDEN_SOLID_MODEL_ID);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.vertices.len(), 3 * FLOATS_PER_VERTEX);
+        let shade = normal_shade([0.0, 0.0, 1.0]);
+        let v0 = &mesh.vertices[..FLOATS_PER_VERTEX];
+        for c in &v0[9..12] {
+            assert!((c - shade).abs() < 1e-4);
         }
     }
 
