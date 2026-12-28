@@ -4,7 +4,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod chest;
-mod create;
+pub(crate) mod obj;
+pub use obj::ObjTriangle;
 
 const MAX_PARENT_DEPTH: usize = 16;
 
@@ -46,6 +47,10 @@ pub struct ResolvedModel {
     pub top_texture: Option<String>,
     pub primary_texture: Option<String>,
     pub tint_hint: TintKind,
+    /// `neoforge:obj` mesh triangles; empty for element models.
+    pub triangles: Vec<obj::ObjTriangle>,
+    pub synthesized_from_particle: bool,
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,21 +132,50 @@ fn resolve_block_model_inner(
     if is_air_id(block_id) {
         return None;
     }
+    if is_invisible_technical_block(block_id, &props)
+        || manifest_entry.is_some_and(|e| e.render_shape.as_deref() == Some("INVISIBLE"))
+    {
+        return Some(ResolvedModel {
+            cuboids: Vec::new(),
+            top_texture: None,
+            primary_texture: None,
+            tint_hint: TintKind::None,
+            triangles: Vec::new(),
+            synthesized_from_particle: false,
+            hidden: true,
+        });
+    }
 
     let mut cuboids = Vec::new();
+    let mut triangles = Vec::new();
+    let mut synthesized_from_particle = false;
     let mut resolved_via_blockstate = false;
 
     // 1. Direct blockstate JSON (vanilla or Polymer pack override like farmersdelight:stove or minecraft:note_block)
     let bs_path = resolve_asset_path("blockstates", block_id, "json");
     if let Some(bs_json) = source.read_json(&bs_path) {
-        apply_blockstate_json(source, &bs_json, &props, &mut cuboids);
+        apply_blockstate_json(
+            source,
+            &bs_json,
+            &props,
+            &mut cuboids,
+            &mut triangles,
+            &mut synthesized_from_particle,
+        );
     }
     if cuboids.is_empty()
         && let Some(vanilla_json) = source.read_vanilla_json(&bs_path)
     {
-        apply_blockstate_json(source, &vanilla_json, &props, &mut cuboids);
+        apply_blockstate_json(
+            source,
+            &vanilla_json,
+            &props,
+            &mut cuboids,
+            &mut triangles,
+            &mut synthesized_from_particle,
+        );
     }
-    if !cuboids.is_empty() {
+    if !cuboids.is_empty() || !triangles.is_empty() {
         resolved_via_blockstate = true;
     }
 
@@ -149,30 +183,54 @@ fn resolve_block_model_inner(
 
     // 2. Manifest explicit model_id (supports PolymerBlock & DisplayEntity item wrappers)
     if cuboids.is_empty()
+        && triangles.is_empty()
         && let Some(entry) = manifest_entry
         && let Some(model_ref) = entry.model_id.as_deref()
     {
-        resolve_model_or_item_ref(source, model_ref, &props, rot_y, &mut cuboids);
+        resolve_model_or_item_ref(
+            source,
+            model_ref,
+            &props,
+            rot_y,
+            &mut cuboids,
+            &mut triangles,
+            &mut synthesized_from_particle,
+        );
     }
 
     // 3. Polymer item-model wrappers (`assets/<ns>/items/-/block/<name>.json`, `assets/<ns>/items/<name>.json`)
-    if cuboids.is_empty() {
+    if cuboids.is_empty() && triangles.is_empty() {
         let (ns, path) = split_ns(block_id);
         let stripped = strip_model_type_prefix(path);
         let item_candidates = [
             format!("assets/{ns}/items/-/block/{stripped}.json"),
             format!("assets/{ns}/items/{stripped}.json"),
         ];
-        resolve_item_candidates(source, &item_candidates, &props, rot_y, &mut cuboids);
+        resolve_item_candidates(
+            source,
+            &item_candidates,
+            &props,
+            rot_y,
+            &mut cuboids,
+            &mut triangles,
+            &mut synthesized_from_particle,
+        );
     }
 
     // 4. Direct model fallback (`assets/<ns>/models/block/<name>.json` or `models/item/<name>.json`)
-    if cuboids.is_empty() {
+    if cuboids.is_empty() && triangles.is_empty() {
         let (ns, path) = split_ns(block_id);
         for direct in [format!("{ns}:block/{path}"), format!("{ns}:item/{path}")] {
             if source.contains(&resolve_asset_path("models", &direct, "json")) {
-                resolve_model_chain(source, &direct, 0, rot_y, &mut cuboids);
-                if !cuboids.is_empty() {
+                triangles.extend(resolve_model_chain(
+                    source,
+                    &direct,
+                    0,
+                    rot_y,
+                    &mut cuboids,
+                    &mut synthesized_from_particle,
+                ));
+                if !cuboids.is_empty() || !triangles.is_empty() {
                     break;
                 }
             }
@@ -181,6 +239,7 @@ fn resolve_block_model_inner(
 
     // 5. Manifest explicit `textures` map fallback
     if cuboids.is_empty()
+        && triangles.is_empty()
         && let Some(entry) = manifest_entry
         && !entry.textures.is_empty()
     {
@@ -197,7 +256,15 @@ fn resolve_block_model_inner(
                 )
             })
             .collect();
-        cuboids.extend(synthesize_cube_from_textures(&tex_map, false));
+        let allow_particle = entry.is_full_cube == Some(true) || has_structural_texture(&tex_map);
+        if entry.is_full_cube == Some(true) && !has_structural_texture(&tex_map) {
+            synthesized_from_particle = true;
+        }
+        cuboids.extend(synthesize_cube_from_textures(
+            &tex_map,
+            false,
+            allow_particle,
+        ));
     }
 
     // 6. Manifest `client_blockstate` fallback or visible DisplayEntity attachment (e.g. wall_lantern -> lantern)
@@ -209,31 +276,37 @@ fn resolve_block_model_inner(
                 && let Some(cb_cuboids) =
                     resolve_visible_client_blockstate(source, client_bs, visited_states)
             {
-                cuboids.extend(cb_cuboids);
+                cuboids.extend(cb_cuboids.0);
+                triangles.extend(cb_cuboids.1);
             }
         } else if cuboids.is_empty()
+            && triangles.is_empty()
             && let Some(resolved) =
                 resolve_block_model_inner(source, client_bs, None, visited_states)
         {
             cuboids = resolved.cuboids;
+            triangles = resolved.triangles;
         }
     }
 
     // 7. Built-in vanilla fallback geometry when vanilla cache is absent
     if cuboids.is_empty()
+        && triangles.is_empty()
         && let Some(builtin) = builtin_block_model(block_id, &props)
     {
         return Some(builtin);
     }
 
-    if cuboids.is_empty() {
+    if cuboids.is_empty() && triangles.is_empty() {
         return None;
     }
 
     Some(finalize_resolved_model(
         cuboids,
+        triangles,
         block_id,
         manifest_entry.map(|e| e.tint),
+        synthesized_from_particle,
     ))
 }
 
@@ -264,13 +337,22 @@ fn resolve_item_candidates(
     props: &BTreeMap<String, String>,
     rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
+    triangles: &mut Vec<obj::ObjTriangle>,
+    synthesized_from_particle: &mut bool,
 ) -> bool {
     for cand in candidates {
         if let Some(item_json) = source.read_json(cand)
             && let Some(refs) = extract_item_model_refs(&item_json, props)
         {
             for r in refs {
-                resolve_model_chain(source, &r, 0, rot_y, out);
+                triangles.extend(resolve_model_chain(
+                    source,
+                    &r,
+                    0,
+                    rot_y,
+                    out,
+                    synthesized_from_particle,
+                ));
             }
             if !out.is_empty() {
                 return true;
@@ -284,7 +366,7 @@ fn resolve_visible_client_blockstate(
     source: &LayeredAssetSource,
     client_bs: &str,
     visited_states: &mut HashSet<String>,
-) -> Option<Vec<ResolvedCuboid>> {
+) -> Option<(Vec<ResolvedCuboid>, Vec<obj::ObjTriangle>)> {
     let canon = canonicalize_key(client_bs);
     let (cb_id, cb_props) = parse_canonical_key(&canon);
     if is_air_id(cb_id)
@@ -304,13 +386,23 @@ fn resolve_visible_client_blockstate(
         let applies = select_blockstate_applies(&bs_json, &cb_props);
         if !applies.is_empty() {
             let mut cuboids = Vec::new();
+            let mut triangles = Vec::new();
+            let mut synthesized_from_particle = false;
             for apply in applies {
-                apply_variant(source, &apply, &cb_props, &mut cuboids);
+                apply_variant(
+                    source,
+                    &apply,
+                    &cb_props,
+                    &mut cuboids,
+                    &mut triangles,
+                    &mut synthesized_from_particle,
+                );
             }
-            return (!cuboids.is_empty()).then_some(cuboids);
+            return (!cuboids.is_empty() || !triangles.is_empty()).then_some((cuboids, triangles));
         }
     }
-    resolve_block_model_inner(source, client_bs, None, visited_states).map(|r| r.cuboids)
+    resolve_block_model_inner(source, client_bs, None, visited_states)
+        .map(|r| (r.cuboids, r.triangles))
 }
 
 fn resolve_model_or_item_ref(
@@ -319,10 +411,19 @@ fn resolve_model_or_item_ref(
     props: &BTreeMap<String, String>,
     rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
+    triangles: &mut Vec<obj::ObjTriangle>,
+    synthesized_from_particle: &mut bool,
 ) {
     let model_json_path = resolve_asset_path("models", model_ref, "json");
     if source.contains(&model_json_path) {
-        resolve_model_chain(source, model_ref, 0, rot_y, out);
+        triangles.extend(resolve_model_chain(
+            source,
+            model_ref,
+            0,
+            rot_y,
+            out,
+            synthesized_from_particle,
+        ));
         return;
     }
 
@@ -334,12 +435,27 @@ fn resolve_model_or_item_ref(
         item_candidates.push(format!("assets/{ns}/items/{stripped}.json"));
     }
     item_candidates.push(format!("assets/{ns}/items/-/block/{stripped}.json"));
-    if resolve_item_candidates(source, &item_candidates, props, rot_y, out) {
+    if resolve_item_candidates(
+        source,
+        &item_candidates,
+        props,
+        rot_y,
+        out,
+        triangles,
+        synthesized_from_particle,
+    ) {
         return;
     }
 
     // Even if JSON wasn't on disk, try model_chain in case `model_ref` is a built-in template
-    resolve_model_chain(source, model_ref, 0, rot_y, out);
+    triangles.extend(resolve_model_chain(
+        source,
+        model_ref,
+        0,
+        rot_y,
+        out,
+        synthesized_from_particle,
+    ));
 }
 
 fn apply_blockstate_json(
@@ -347,9 +463,18 @@ fn apply_blockstate_json(
     bs_json: &Value,
     props: &BTreeMap<String, String>,
     cuboids: &mut Vec<ResolvedCuboid>,
+    triangles: &mut Vec<obj::ObjTriangle>,
+    synthesized_from_particle: &mut bool,
 ) {
     for apply in select_blockstate_applies(bs_json, props) {
-        apply_variant(source, &apply, props, cuboids);
+        apply_variant(
+            source,
+            &apply,
+            props,
+            cuboids,
+            triangles,
+            synthesized_from_particle,
+        );
     }
 }
 
@@ -358,10 +483,14 @@ fn apply_variant(
     apply: &VariantApply,
     props: &BTreeMap<String, String>,
     cuboids: &mut Vec<ResolvedCuboid>,
+    triangles: &mut Vec<obj::ObjTriangle>,
+    synthesized_from_particle: &mut bool,
 ) {
     // Only replace the particle-only vanilla stub. Preserve explicit resource-pack geometry.
-    if matches!(apply.model.as_str(), "minecraft:block/chest" | "block/chest")
-        && let Some(model) = source.read_json("assets/minecraft/models/block/chest.json")
+    if matches!(
+        apply.model.as_str(),
+        "minecraft:block/chest" | "block/chest"
+    ) && let Some(model) = source.read_json("assets/minecraft/models/block/chest.json")
         && model.get("elements").is_none()
         && model.get("parent").is_none()
         && model.pointer("/textures/particle").is_some()
@@ -372,10 +501,20 @@ fn apply_variant(
     }
 
     // The press and mill item models include the moving parts in their idle pose.
-    if matches!(apply.model.as_str(), "create:block/mechanical_press/block" | "create:block/millstone/block") {
+    if matches!(
+        apply.model.as_str(),
+        "create:block/mechanical_press/block" | "create:block/millstone/block"
+    ) {
         let start = cuboids.len();
         let item = format!("{}/item", apply.model.trim_end_matches("/block"));
-        resolve_model_chain(source, &item, apply.rot_x, apply.rot_y, cuboids);
+        triangles.extend(resolve_model_chain(
+            source,
+            &item,
+            apply.rot_x,
+            apply.rot_y,
+            cuboids,
+            synthesized_from_particle,
+        ));
         if cuboids.len() > start {
             if apply.model == "create:block/mechanical_press/block" {
                 for c in &mut cuboids[start..] {
@@ -388,7 +527,14 @@ fn apply_variant(
         }
     }
     let start = cuboids.len();
-    resolve_model_chain(source, &apply.model, apply.rot_x, apply.rot_y, cuboids);
+    triangles.extend(resolve_model_chain(
+        source,
+        &apply.model,
+        apply.rot_x,
+        apply.rot_y,
+        cuboids,
+        synthesized_from_particle,
+    ));
     if apply.model != "create:block/mechanical_mixer/block" || cuboids.len() == start {
         return;
     }
@@ -397,7 +543,14 @@ fn apply_variant(
     for part in ["pole", "head"] {
         let model = format!("create:block/mechanical_mixer/{part}");
         let before = cuboids.len();
-        resolve_model_chain(source, &model, 0, 0, cuboids);
+        triangles.extend(resolve_model_chain(
+            source,
+            &model,
+            0,
+            0,
+            cuboids,
+            synthesized_from_particle,
+        ));
         if cuboids.len() == before {
             cuboids.truncate(casing_end);
             return;
@@ -405,9 +558,19 @@ fn apply_variant(
     }
     // The shaftless wheel is OBJ-only; the item's gear elements share the partials' origin.
     let mut item = Vec::new();
-    resolve_model_chain(source, "create:block/mechanical_mixer/item", 0, 0, &mut item);
+    triangles.extend(resolve_model_chain(
+        source,
+        "create:block/mechanical_mixer/item",
+        0,
+        0,
+        &mut item,
+        synthesized_from_particle,
+    ));
     cuboids.extend(item.into_iter().filter(|c| {
-        c.faces.iter().flatten().any(|face| face.tex_id == "create:block/cogwheel")
+        c.faces
+            .iter()
+            .flatten()
+            .any(|face| face.tex_id == "create:block/cogwheel")
     }));
     for part in &mut cuboids[casing_end..] {
         part.from[1] -= 7.0 / 16.0;
@@ -419,8 +582,10 @@ fn apply_variant(
 
 fn finalize_resolved_model(
     mut cuboids: Vec<ResolvedCuboid>,
+    triangles: Vec<obj::ObjTriangle>,
     block_id: &str,
     manifest_tint: Option<TintKind>,
+    synthesized_from_particle: bool,
 ) -> ResolvedModel {
     let mut best_y = f32::NEG_INFINITY;
     let mut top_texture = None;
@@ -445,6 +610,13 @@ fn finalize_resolved_model(
             if is_water_texture(&face.tex_id) {
                 uses_water_tex = true;
             }
+        }
+    }
+
+    if primary_texture.is_none() && !triangles.is_empty() {
+        primary_texture = Some(triangles[0].material.clone());
+        if top_texture.is_none() {
+            top_texture = Some(triangles[0].material.clone());
         }
     }
 
@@ -474,6 +646,9 @@ fn finalize_resolved_model(
         top_texture,
         primary_texture,
         tint_hint,
+        triangles,
+        synthesized_from_particle,
+        hidden: false,
     }
 }
 
@@ -647,7 +822,10 @@ fn collect_default_when_props(when: &Value, props: &mut BTreeMap<String, String>
     }
 }
 
-fn extract_item_model_refs(item_json: &Value, props: &BTreeMap<String, String>) -> Option<Vec<String>> {
+fn extract_item_model_refs(
+    item_json: &Value,
+    props: &BTreeMap<String, String>,
+) -> Option<Vec<String>> {
     let node = item_json.get("model").unwrap_or(item_json);
     let mut out = Vec::new();
     collect_item_model_node(node, props, &mut out, 0);
@@ -788,11 +966,24 @@ fn resolve_model_chain(
     rot_x: i32,
     rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
-) {
+    synthesized_from_particle: &mut bool,
+) -> Vec<obj::ObjTriangle> {
+    if model_id.ends_with("/particle") {
+        let sibling = format!("{}block", model_id.trim_end_matches("particle"));
+        if source.contains(&resolve_asset_path("models", &sibling, "json")) {
+            return resolve_model_chain(
+                source,
+                &sibling,
+                rot_x,
+                rot_y,
+                out,
+                synthesized_from_particle,
+            );
+        }
+    }
     let mut chain: Vec<(String, Option<Value>)> = Vec::new();
     let mut seen = HashSet::new();
     let mut current = Some(normalize_namespaced_id(model_id));
-
     while let Some(id) = current {
         if chain.len() >= MAX_PARENT_DEPTH || !seen.insert(id.clone()) {
             break;
@@ -807,9 +998,7 @@ fn resolve_model_chain(
         chain.push((id, json));
         current = next;
     }
-
-    // Merge textures from root-most parent to child
-    let mut textures: HashMap<String, TextureEntry> = HashMap::new();
+    let mut textures = HashMap::new();
     for (id, maybe_json) in chain.iter().rev() {
         if let Some(json) = maybe_json {
             if let Some(tex_obj) = json.get("textures").and_then(Value::as_object) {
@@ -831,19 +1020,66 @@ fn resolve_model_chain(
         }
     }
 
-    // Find closest elements array (or built-in parent geometry)
+    if let Some((_, Some(json))) = chain.first()
+        && json.get("children").and_then(Value::as_object).is_some()
+    {
+        let children = json.get("children").and_then(Value::as_object).unwrap();
+        let selected =
+            if json.get("loader").and_then(Value::as_str) == Some("neoforge:separate_transforms") {
+                children
+                    .get("base")
+                    .and_then(Value::as_object)
+                    .unwrap_or(children)
+            } else {
+                children
+            };
+        let mut names: Vec<_> = selected.keys().collect();
+        if let Some(order) = json.get("item_render_order").and_then(Value::as_array) {
+            let order: Vec<_> = order.iter().filter_map(Value::as_str).collect();
+            names.sort_by_key(|name| {
+                order
+                    .iter()
+                    .position(|item| *item == name.as_str())
+                    .unwrap_or(usize::MAX)
+            });
+        } else {
+            names.sort();
+        }
+        let mut all = Vec::new();
+        for name in names {
+            if let Some(child) = selected.get(name) {
+                all.extend(resolve_inline_model(
+                    source,
+                    child,
+                    &textures,
+                    rot_x,
+                    rot_y,
+                    out,
+                    synthesized_from_particle,
+                ));
+            }
+        }
+        return all;
+    }
+
+    if let Some((_, Some(json))) = chain.iter().find(|(_, maybe_json)| {
+        maybe_json.as_ref().is_some_and(|json| {
+            json.get("elements").is_none()
+                && matches!(
+                    json.get("loader")
+                        .or_else(|| json.get("porting_lib:loader"))
+                        .and_then(Value::as_str),
+                    Some("neoforge:obj" | "forge:obj" | "porting_lib:obj")
+                )
+        })
+    }) {
+        return resolve_obj_model(source, json, &textures, rot_x, rot_y);
+    }
+
     let mut cuboids = Vec::new();
     let mut saw_explicit_elements = false;
     for (id, maybe_json) in &chain {
         if let Some(json) = maybe_json {
-            if json.get("loader").and_then(Value::as_str) == Some("neoforge:obj")
-                && json.get("elements").is_none()
-            {
-                cuboids = create::wheel(id);
-                if !cuboids.is_empty() {
-                    break;
-                }
-            }
             if let Some(elements) = json.get("elements").and_then(Value::as_array) {
                 saw_explicit_elements = true;
                 for el in elements {
@@ -858,8 +1094,6 @@ fn resolve_model_chain(
             break;
         }
     }
-
-    // Handle `builtin/generated` / `item/generated` (`layer0`) or texture-only block models
     if !saw_explicit_elements && cuboids.is_empty() && !textures.is_empty() {
         let is_generated = chain
             .iter()
@@ -869,15 +1103,214 @@ fn resolve_model_chain(
                 cuboids.push(make_flat_item_cuboid(&tex, ft));
             }
         } else {
-            cuboids = synthesize_cube_from_textures(&textures, false);
+            let allow_particle = has_structural_texture(&textures);
+            if !allow_particle {
+                *synthesized_from_particle = true;
+            }
+            cuboids = synthesize_cube_from_textures(&textures, false, allow_particle);
         }
     }
-
     for mut c in cuboids {
         if rot_x != 0 || rot_y != 0 {
             apply_blockstate_rotation(&mut c, rot_x, rot_y);
         }
         out.push(c);
+    }
+    Vec::new()
+}
+
+fn resolve_inline_model(
+    source: &LayeredAssetSource,
+    json: &Value,
+    inherited: &HashMap<String, TextureEntry>,
+    rot_x: i32,
+    rot_y: i32,
+    out: &mut Vec<ResolvedCuboid>,
+    synthesized_from_particle: &mut bool,
+) -> Vec<obj::ObjTriangle> {
+    let mut textures = inherited.clone();
+    if let Some(map) = json.get("textures").and_then(Value::as_object) {
+        for (k, v) in map {
+            if let Some(entry) = parse_texture_entry(v) {
+                textures.insert(k.clone(), entry);
+            }
+        }
+    }
+    if let Some(parent) = json.get("parent").and_then(Value::as_str) {
+        let mut chain = Vec::new();
+        let mut id = Some(normalize_namespaced_id(parent));
+        let mut seen = HashSet::new();
+        while let Some(current) = id {
+            if chain.len() >= MAX_PARENT_DEPTH || !seen.insert(current.clone()) {
+                break;
+            }
+            let parent_json = source.read_json(&resolve_asset_path("models", &current, "json"));
+            id = parent_json
+                .as_ref()
+                .and_then(|v| v.get("parent"))
+                .and_then(Value::as_str)
+                .map(normalize_namespaced_id);
+            chain.push((current, parent_json));
+        }
+        for (_, parent_json) in chain.iter().rev() {
+            if let Some(map) = parent_json
+                .as_ref()
+                .and_then(|v| v.get("textures"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in map {
+                    if let Some(entry) = parse_texture_entry(v) {
+                        textures.entry(k.clone()).or_insert(entry);
+                    }
+                }
+            }
+        }
+        let mut all = chain;
+        all.insert(0, ("inline".into(), Some(json.clone())));
+        return resolve_chain_geometry(
+            source,
+            &all,
+            &textures,
+            rot_x,
+            rot_y,
+            out,
+            synthesized_from_particle,
+        );
+    }
+    resolve_chain_geometry(
+        source,
+        &[("inline".into(), Some(json.clone()))],
+        &textures,
+        rot_x,
+        rot_y,
+        out,
+        synthesized_from_particle,
+    )
+}
+
+fn resolve_chain_geometry(
+    source: &LayeredAssetSource,
+    chain: &[(String, Option<Value>)],
+    textures: &HashMap<String, TextureEntry>,
+    rot_x: i32,
+    rot_y: i32,
+    out: &mut Vec<ResolvedCuboid>,
+    synthesized_from_particle: &mut bool,
+) -> Vec<obj::ObjTriangle> {
+    for (id, maybe_json) in chain {
+        if let Some(json) = maybe_json {
+            if let Some(elements) = json.get("elements").and_then(Value::as_array) {
+                for el in elements {
+                    if let Some(c) = parse_element(el, textures) {
+                        out.push(c);
+                    }
+                }
+                return Vec::new();
+            }
+            if json.get("elements").is_none()
+                && matches!(
+                    json.get("loader")
+                        .or_else(|| json.get("porting_lib:loader"))
+                        .and_then(Value::as_str),
+                    Some("neoforge:obj" | "forge:obj" | "porting_lib:obj")
+                )
+            {
+                return resolve_obj_model(source, json, textures, rot_x, rot_y);
+            }
+        } else if let Some(mut cuboids) = builtin_parent_cuboids(id, textures) {
+            for c in &mut cuboids {
+                if rot_x != 0 || rot_y != 0 {
+                    apply_blockstate_rotation(c, rot_x, rot_y);
+                }
+            }
+            out.extend(cuboids);
+            return Vec::new();
+        }
+    }
+    let allow_particle = has_structural_texture(textures);
+    if !allow_particle {
+        *synthesized_from_particle = true;
+    }
+    if let Some(c) = synthesize_cube_from_textures(textures, false, allow_particle).pop() {
+        out.push(c);
+    }
+    Vec::new()
+}
+
+fn resolve_obj_model(
+    source: &LayeredAssetSource,
+    json: &Value,
+    textures: &HashMap<String, TextureEntry>,
+    rot_x: i32,
+    rot_y: i32,
+) -> Vec<obj::ObjTriangle> {
+    let Some(model) = json.get("model").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let obj_id = model.trim_end_matches(".obj");
+    let obj_id = obj_id
+        .split_once(":models/")
+        .map_or_else(|| obj_id.to_string(), |(ns, path)| format!("{ns}:{path}"));
+    let path = resolve_asset_path("models", &obj_id, "obj");
+    let Some(bytes) = source.read_bytes(&path) else {
+        return Vec::new();
+    };
+    let flip_v = json
+        .get("flip_v")
+        .or_else(|| json.get("flip-v"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parsed = obj::parse_obj(
+        std::str::from_utf8(bytes.as_ref()).unwrap_or_default(),
+        flip_v,
+    );
+    let mtl_path = parsed_obj_mtl_path(
+        std::str::from_utf8(bytes.as_ref()).unwrap_or_default(),
+        &path,
+    );
+    let materials = mtl_path
+        .and_then(|p| source.read_bytes(&p))
+        .map(|b| obj::parse_mtl_materials(std::str::from_utf8(b.as_ref()).unwrap_or_default()))
+        .unwrap_or_default();
+    parsed
+        .into_iter()
+        .filter_map(|mut tri| {
+            let raw = materials
+                .get(&tri.material)
+                .cloned()
+                .or_else(|| textures.get("0").map(|_| "#0".into()))
+                .or_else(|| textures.get("particle").map(|_| "#particle".into()))?;
+            let (material, _) = resolve_texture_ref(&raw, textures)?;
+            tri.material = material;
+            for p in &mut tri.pos {
+                rotate_triangle(p, rot_x, rot_y);
+            }
+            Some(tri)
+        })
+        .collect()
+}
+
+fn parsed_obj_mtl_path(text: &str, obj_path: &str) -> Option<String> {
+    let mtl = text.lines().find_map(|line| {
+        line.split_whitespace()
+            .collect::<Vec<_>>()
+            .get(1)
+            .filter(|_| line.starts_with("mtllib "))
+            .map(|v| v.to_string())
+    })?;
+    let base = obj_path
+        .rsplit_once('/')
+        .map(|(p, _)| p)
+        .unwrap_or(obj_path);
+    Some(format!("{base}/{mtl}"))
+}
+
+fn rotate_triangle(p: &mut [f32; 3], rot_x: i32, rot_y: i32) {
+    for _ in 0..(rot_x.rem_euclid(360) / 90) {
+        *p = [p[0], 0.5 + (p[2] - 0.5), 0.5 - (p[1] - 0.5)];
+    }
+    for _ in 0..(rot_y.rem_euclid(360) / 90) {
+        *p = [0.5 - (p[2] - 0.5), p[1], 0.5 + (p[0] - 0.5)];
     }
 }
 
@@ -906,7 +1339,10 @@ fn parse_element(el: &Value, textures: &HashMap<String, TextureEntry>) -> Option
             .get("uv")
             .and_then(parse_vec4)
             .unwrap_or_else(|| default_face_uv(idx, from, to));
-        let tint = face_val.get("tintindex").and_then(Value::as_i64).is_some_and(|i| i >= 0);
+        let tint = face_val
+            .get("tintindex")
+            .and_then(Value::as_i64)
+            .is_some_and(|i| i >= 0);
         let cull_face = face_val
             .get("cullface")
             .and_then(Value::as_str)
@@ -999,6 +1435,9 @@ fn resolve_texture_ref(
             force_translucent |= entry.force_translucent;
             cur = entry.value.trim();
         } else {
+            if matches!(cur, "0" | "all") {
+                return None;
+            }
             return Some((normalize_namespaced_id(cur), force_translucent));
         }
     }
@@ -1043,9 +1482,7 @@ pub fn apply_blockstate_rotation(cuboid: &mut ResolvedCuboid, rot_x: i32, rot_y:
 
 fn rotate_cuboid_x90(c: &mut ResolvedCuboid) {
     // Verified against bamboo_basket.json: x=90 maps +Y (up) -> -Z (north) -> -Y (down) -> +Z (south)
-    let rot_pt = |p: [f32; 3]| -> [f32; 3] {
-        [p[0], 0.5 + (p[2] - 0.5), 0.5 - (p[1] - 0.5)]
-    };
+    let rot_pt = |p: [f32; 3]| -> [f32; 3] { [p[0], 0.5 + (p[2] - 0.5), 0.5 - (p[1] - 0.5)] };
     c.from = rot_pt(c.from);
     c.to = rot_pt(c.to);
     // Undo only the axis reversal introduced by this turn, not the model's own.
@@ -1080,9 +1517,7 @@ fn rotate_cuboid_x90(c: &mut ResolvedCuboid) {
 
 fn rotate_cuboid_y90(c: &mut ResolvedCuboid) {
     // y=90 clockwise looking down: -Z (north) -> +X (east) -> +Z (south) -> -X (west)
-    let rot_pt = |p: [f32; 3]| -> [f32; 3] {
-        [0.5 - (p[2] - 0.5), p[1], 0.5 + (p[0] - 0.5)]
-    };
+    let rot_pt = |p: [f32; 3]| -> [f32; 3] { [0.5 - (p[2] - 0.5), p[1], 0.5 + (p[0] - 0.5)] };
     c.from = rot_pt(c.from);
     c.to = rot_pt(c.to);
     std::mem::swap(&mut c.from[0], &mut c.to[0]);
@@ -1144,6 +1579,16 @@ fn split_ns(id: &str) -> (&str, &str) {
 }
 
 #[must_use]
+pub fn is_invisible_technical_block(block_id: &str, props: &BTreeMap<String, String>) -> bool {
+    let id = normalize_namespaced_id(block_id);
+    matches!(
+        id.as_str(),
+        "create:crushing_wheel_controller" | "create:fake_track" | "railways:casing_collision"
+    ) || (id == "create:track" || id.starts_with("railways:track_"))
+        && props.get("shape").map(String::as_str) == Some("none")
+}
+
+#[must_use]
 pub fn is_air_id(block_id: &str) -> bool {
     let (base, _) = parse_canonical_key(block_id);
     matches!(
@@ -1163,7 +1608,10 @@ pub(crate) fn is_water_texture(tex_id: &str) -> bool {
     let norm = normalize_namespaced_id(tex_id);
     let path = norm.split_once(':').map_or(norm.as_str(), |(_, p)| p);
     let key = path.rsplit('/').next().unwrap_or(path);
-    matches!(key, "water" | "water_still" | "water_flow" | "water_overlay")
+    matches!(
+        key,
+        "water" | "water_still" | "water_flow" | "water_overlay"
+    )
 }
 
 pub(crate) fn is_submerged_plant_id(block_id: &str) -> bool {
@@ -1176,11 +1624,7 @@ pub(crate) fn is_submerged_plant_id(block_id: &str) -> bool {
     )
 }
 
-pub(crate) fn is_water_fluid_block(
-    block_id: &str,
-    tint: TintKind,
-    uses_water_tex: bool,
-) -> bool {
+pub(crate) fn is_water_fluid_block(block_id: &str, tint: TintKind, uses_water_tex: bool) -> bool {
     let norm = normalize_namespaced_id(block_id);
     matches!(
         norm.as_str(),
@@ -1247,8 +1691,7 @@ fn builtin_parent_cuboids(
                 return Some(tex);
             }
         }
-        resolve_texture_ref("#all", textures)
-            .or_else(|| resolve_texture_ref("#particle", textures))
+        resolve_texture_ref("#all", textures).or_else(|| resolve_texture_ref("#particle", textures))
     };
 
     match parent_id {
@@ -1422,9 +1865,18 @@ fn builtin_parent_cuboids(
     }
 }
 
+fn has_structural_texture(textures: &HashMap<String, TextureEntry>) -> bool {
+    [
+        "all", "top", "bottom", "side", "end", "front", "north", "0", "1", "texture",
+    ]
+    .iter()
+    .any(|key| textures.contains_key(*key))
+}
+
 fn synthesize_cube_from_textures(
     textures: &HashMap<String, TextureEntry>,
     tinted: bool,
+    allow_particle: bool,
 ) -> Vec<ResolvedCuboid> {
     let resolve_entry = |e: &TextureEntry| {
         resolve_texture_ref(&e.value, textures).map(|(id, ft)| (id, ft || e.force_translucent))
@@ -1434,8 +1886,8 @@ fn synthesize_cube_from_textures(
         .or_else(|| textures.get("top"))
         .or_else(|| textures.get("side"))
         .or_else(|| textures.get("0"))
-        .or_else(|| textures.get("particle"))
-        .or_else(|| textures.values().next())
+        .or_else(|| allow_particle.then(|| textures.get("particle")).flatten())
+        .or_else(|| allow_particle.then(|| textures.values().next()).flatten())
         .and_then(resolve_entry);
     let Some(fb) = fallback else {
         return Vec::new();
@@ -1546,10 +1998,7 @@ fn make_flat_item_cuboid(tex_id: &str, force_translucent: bool) -> ResolvedCuboi
     )
 }
 
-fn builtin_block_model(
-    block_id: &str,
-    props: &BTreeMap<String, String>,
-) -> Option<ResolvedModel> {
+fn builtin_block_model(block_id: &str, props: &BTreeMap<String, String>) -> Option<ResolvedModel> {
     let path = block_id.strip_prefix("minecraft:")?;
     let tex = format!("minecraft:block/{path}");
     let tint = infer_block_tint(block_id, false);
@@ -1574,13 +2023,11 @@ fn builtin_block_model(
         | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower"
         | "lily_of_the_valley" | "rose_bush" | "peony" | "lilac" | "sunflower" | "seagrass"
         | "tall_seagrass" | "kelp" | "kelp_plant" | "oak_sapling" | "spruce_sapling"
-        | "birch_sapling" | "cobweb" | "dead_bush" | "sweet_berry_bush" => {
-            make_cross_cuboids(
-                &tex,
-                tint != TintKind::None && !is_submerged_plant_id(block_id),
-                false,
-            )
-        }
+        | "birch_sapling" | "cobweb" | "dead_bush" | "sweet_berry_bush" => make_cross_cuboids(
+            &tex,
+            tint != TintKind::None && !is_submerged_plant_id(block_id),
+            false,
+        ),
         "water" | "flowing_water" | "bubble_column" => {
             let water = "minecraft:block/water_still";
             vec![make_box(
@@ -1593,7 +2040,13 @@ fn builtin_block_model(
         }
         "lava" | "flowing_lava" => {
             let lava = "minecraft:block/lava_still";
-            vec![make_box([0.0, 0.0, 0.0], [1.0, 0.875, 1.0], [lava; 6], false, false)]
+            vec![make_box(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.875, 1.0],
+                [lava; 6],
+                false,
+                false,
+            )]
         }
         "snow" => {
             let layers = props
@@ -1651,7 +2104,13 @@ fn builtin_block_model(
                 Some("double") => (0.0, 1.0),
                 _ => (0.0, 0.5),
             };
-            vec![make_box([0.0, y0, 0.0], [1.0, y1, 1.0], [&t; 6], false, y1 - y0 >= 1.0)]
+            vec![make_box(
+                [0.0, y0, 0.0],
+                [1.0, y1, 1.0],
+                [&t; 6],
+                false,
+                y1 - y0 >= 1.0,
+            )]
         }
         _ if path.ends_with("_stairs") => {
             let mat = path.strip_suffix("_stairs").unwrap_or(path);
@@ -1708,7 +2167,13 @@ fn builtin_block_model(
         _ => return None,
     };
 
-    Some(finalize_resolved_model(cuboids, block_id, None))
+    Some(finalize_resolved_model(
+        cuboids,
+        Vec::new(),
+        block_id,
+        None,
+        false,
+    ))
 }
 
 #[must_use]
@@ -1957,10 +2422,7 @@ mod tests {
         let east_face = c.faces[FACE_EAST].as_ref().unwrap();
         assert_eq!(east_face.tex_id, "demo:block/stove_front_on");
         assert_eq!(east_face.cull_face, FACE_EAST as u8);
-        assert_eq!(
-            east.top_texture.as_deref(),
-            Some("demo:block/stove_top_on")
-        );
+        assert_eq!(east.top_texture.as_deref(), Some("demo:block/stove_top_on"));
     }
 
     #[test]
@@ -2130,7 +2592,11 @@ mod tests {
         );
 
         let src = LayeredAssetSource::from_overlay_map(overlay, Some(&base));
-        for key in ["minecraft:kelp[age=3]", "minecraft:kelp", "minecraft:kelp[age=25]"] {
+        for key in [
+            "minecraft:kelp[age=3]",
+            "minecraft:kelp",
+            "minecraft:kelp[age=25]",
+        ] {
             let resolved = resolve_block_model(&src, key, None)
                 .unwrap_or_else(|| panic!("{key} should fall back to vanilla kelp.json"));
             assert_eq!(resolved.cuboids.len(), 2, "{key} should have cross cuboids");
@@ -2235,14 +2701,10 @@ mod tests {
         }
 
         let manifest_water = BlockAppearanceEntry {
-            visual_kind: VisualKind::Vanilla,
-            client_blockstate: None,
             model_id: Some("demo:block/pool".into()),
-            textures: BTreeMap::new(),
             tint: TintKind::Water,
-            light_emission: 0,
-            opaque: true,
             waterlogged: true,
+            ..Default::default()
         };
         let pool = resolve_block_model(&src, "demo:pool", Some(&manifest_water)).unwrap();
         assert_eq!(pool.tint_hint, TintKind::Water);
@@ -2302,16 +2764,17 @@ mod tests {
             assert!(face.force_translucent);
         }
 
-        let chime = resolve_block_model(&src, "polydecorations:wind_chime", Some(&BlockAppearanceEntry {
-            visual_kind: VisualKind::DisplayEntity,
-            client_blockstate: Some("minecraft:barrier".into()),
-            model_id: Some("polydecorations:block/wind_chime/base".into()),
-            textures: BTreeMap::new(),
-            tint: TintKind::None,
-            light_emission: 0,
-            opaque: false,
-            waterlogged: false,
-        }))
+        let chime = resolve_block_model(
+            &src,
+            "polydecorations:wind_chime",
+            Some(&BlockAppearanceEntry {
+                visual_kind: VisualKind::DisplayEntity,
+                client_blockstate: Some("minecraft:barrier".into()),
+                model_id: Some("polydecorations:block/wind_chime/base".into()),
+                opaque: false,
+                ..Default::default()
+            }),
+        )
         .unwrap();
         let c = &chime.cuboids[0];
         assert_eq!(
@@ -2335,7 +2798,10 @@ mod tests {
         ] {
             assert_eq!(infer_block_tint(id, true), TintKind::None, "{id}");
         }
-        assert_eq!(infer_block_tint("minecraft:oak_leaves", true), TintKind::Foliage);
+        assert_eq!(
+            infer_block_tint("minecraft:oak_leaves", true),
+            TintKind::Foliage
+        );
 
         let mut overlay = HashMap::new();
         overlay.insert(
@@ -2409,15 +2875,15 @@ mod tests {
         // `rotation=4` rotates north -> east
         let tsa_entry = BlockAppearanceEntry {
             visual_kind: VisualKind::DisplayEntity,
-            client_blockstate: Some("minecraft:soul_campfire[facing=west,lit=false,signal_fire=true]".into()),
+            client_blockstate: Some(
+                "minecraft:soul_campfire[facing=west,lit=false,signal_fire=true]".into(),
+            ),
             model_id: Some("tsa:block/carpentry_table".into()),
-            textures: BTreeMap::new(),
-            tint: TintKind::None,
-            light_emission: 0,
             opaque: false,
-            waterlogged: false,
+            ..Default::default()
         };
-        let carpentry = resolve_block_model(&src, "tsa:carpentry_table[rotation=4]", Some(&tsa_entry)).unwrap();
+        let carpentry =
+            resolve_block_model(&src, "tsa:carpentry_table[rotation=4]", Some(&tsa_entry)).unwrap();
         assert_eq!(carpentry.cuboids.len(), 1);
         assert!(carpentry.cuboids[0].faces[FACE_EAST].is_some());
         assert!(carpentry.cuboids[0].faces[FACE_NORTH].is_none());
@@ -2425,13 +2891,9 @@ mod tests {
         // `range_dispatch` without `fallback` picks lowest threshold entry
         let gauge_entry = BlockAppearanceEntry {
             visual_kind: VisualKind::DisplayEntity,
-            client_blockstate: None,
             model_id: Some("demo:item/gauge".into()),
-            textures: BTreeMap::new(),
-            tint: TintKind::None,
-            light_emission: 0,
             opaque: false,
-            waterlogged: false,
+            ..Default::default()
         };
         let gauge = resolve_block_model(&src, "demo:gauge", Some(&gauge_entry)).unwrap();
         assert_eq!(gauge.primary_texture.as_deref(), Some("demo:block/low"));
@@ -2449,11 +2911,9 @@ mod tests {
             visual_kind: VisualKind::DisplayEntity,
             client_blockstate: Some("minecraft:lantern[hanging=false]".into()),
             model_id: Some("polydecorations:block/lantern_support".into()),
-            textures: BTreeMap::new(),
-            tint: TintKind::None,
             light_emission: 15,
             opaque: false,
-            waterlogged: false,
+            ..Default::default()
         };
         let wl = resolve_block_model(
             &src,
@@ -2467,5 +2927,251 @@ mod tests {
             wl.cuboids[1].faces[FACE_UP].as_ref().unwrap().tex_id,
             "minecraft:block/lantern"
         );
+    }
+
+    #[test]
+    fn invisible_technical_blocks_have_no_geometry() {
+        let src = LayeredAssetSource::from_overlay_map(HashMap::new(), None);
+        for key in [
+            "create:crushing_wheel_controller",
+            "create:fake_track",
+            "railways:casing_collision",
+            "create:track[shape=none]",
+            "railways:track_fancy[shape=none]",
+        ] {
+            let model = resolve_block_model(&src, key, None).unwrap();
+            assert!(model.hidden, "{key}");
+            assert!(model.cuboids.is_empty());
+            assert!(model.triangles.is_empty());
+        }
+        let mut overlay = HashMap::new();
+        overlay.insert("assets/demo/models/block/x.json".into(), br##"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"}}}],"textures":{"all":"demo:block/x"}}"##.to_vec());
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let entry = BlockAppearanceEntry {
+            model_id: Some("demo:block/x".into()),
+            render_shape: Some("INVISIBLE".into()),
+            ..Default::default()
+        };
+        let hidden = resolve_block_model(&src, "demo:x", Some(&entry)).unwrap();
+        assert!(hidden.hidden);
+        assert!(hidden.cuboids.is_empty());
+        let entry = BlockAppearanceEntry {
+            model_id: Some("demo:block/x".into()),
+            ..Default::default()
+        };
+        assert!(resolve_block_model(&src, "demo:x", Some(&entry)).is_some());
+    }
+
+    #[test]
+    fn obj_loader_parses_create_cogwheel() {
+        let mut overlay = HashMap::new();
+        overlay.insert("assets/create/models/block/cogwheel/block.json".into(), br#"{"parent":"create:block/large_wheels","textures":{"0":"create:block/cogwheel_axis","1":"create:block/axis_top","2":"create:block/cogwheel_1","3":"create:block/cogwheel_2","particle":"minecraft:block/stripped_spruce_log_top"},"loader":"neoforge:obj","flip_v":true,"model":"create:models/block/cogwheel/block.obj"}"#.to_vec());
+        overlay.insert(
+            "assets/create/models/block/large_wheels.json".into(),
+            br#"{"parent":"minecraft:block/block"}"#.to_vec(),
+        );
+        overlay.insert("assets/create/models/block/cogwheel/block.obj".into(), b"mtllib block.mtl\nv 0 0 0.25\nv 1 0 0.25\nv 1 1 0.25\nv 0 1 0.25\nvt 0 0.25\nvt 1 0.25\nvt 1 0.75\nvt 0 0.75\nusemtl cogwheel_1\nf 1/1 2/2 3/3 4/4\n".to_vec());
+        overlay.insert(
+            "assets/create/models/block/cogwheel/block.mtl".into(),
+            b"newmtl cogwheel_1\nmap_Kd #2\n".to_vec(),
+        );
+        overlay.insert("assets/create/blockstates/cogwheel.json".into(), br#"{"variants":{"axis=y":{"model":"create:block/cogwheel/block"},"axis=z":{"model":"create:block/cogwheel/block","x":90}}}"#.to_vec());
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "create:cogwheel[axis=y]", None).unwrap();
+        assert!(model.cuboids.is_empty());
+        assert_eq!(model.triangles.len(), 2);
+        assert!(
+            model
+                .triangles
+                .iter()
+                .all(|t| t.material == "create:block/cogwheel_1")
+        );
+        assert!(
+            model
+                .triangles
+                .iter()
+                .flat_map(|t| t.pos)
+                .all(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
+        );
+        assert_eq!(
+            model.triangles[0]
+                .uv
+                .iter()
+                .find(|uv| uv[0] == 0.0)
+                .unwrap()[1],
+            12.0
+        );
+        let rotated = resolve_block_model(&src, "create:cogwheel[axis=z]", None).unwrap();
+        assert!(
+            rotated
+                .triangles
+                .iter()
+                .flat_map(|t| t.pos)
+                .all(|p| p.iter().all(|v| *v >= -1e-5 && *v <= 1.0 + 1e-5))
+        );
+    }
+
+    #[test]
+    fn obj_model_without_mtllib_uses_texture_0() {
+        let mut overlay = HashMap::new();
+        overlay.insert("assets/create/models/block/cogwheel/block.json".into(), br#"{"textures":{"0":"create:block/cogwheel_axis"},"loader":"neoforge:obj","model":"create:models/block/cogwheel/block.obj"}"#.to_vec());
+        overlay.insert("assets/create/models/block/cogwheel/block.obj".into(), b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n".to_vec());
+        overlay.insert(
+            "assets/create/blockstates/cogwheel.json".into(),
+            br#"{"variants":{"":{"model":"create:block/cogwheel/block"}}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "create:cogwheel", None).unwrap();
+        assert_eq!(model.triangles.len(), 2);
+        assert!(
+            model
+                .triangles
+                .iter()
+                .all(|t| t.material == "create:block/cogwheel_axis")
+        );
+    }
+
+    #[test]
+    fn invisible_blocks_resolve_to_explicit_hidden_model() {
+        let src = LayeredAssetSource::from_overlay_map(HashMap::new(), None);
+        for key in [
+            "create:crushing_wheel_controller",
+            "create:fake_track",
+            "railways:casing_collision",
+            "railways:track_oak[shape=none,turn=true,waterlogged=true]",
+        ] {
+            let model = resolve_block_model(&src, key, None).unwrap();
+            assert!(model.hidden);
+            assert!(model.cuboids.is_empty());
+            assert!(model.triangles.is_empty());
+        }
+    }
+
+    #[test]
+    fn undefined_texture_variables_are_rejected() {
+        let textures = HashMap::from([(
+            "particle".into(),
+            TextureEntry {
+                value: "demo:block/x".into(),
+                force_translucent: false,
+            },
+        )]);
+        assert!(resolve_texture_ref("#all", &textures).is_none());
+        assert!(resolve_texture_ref("#0", &textures).is_none());
+        assert_eq!(
+            resolve_texture_ref("#planks", &textures).unwrap().0,
+            "minecraft:block/spruce_planks"
+        );
+    }
+
+    #[test]
+    fn obj_loader_on_parent_with_named_textures() {
+        let mut overlay = HashMap::new();
+        overlay.insert("assets/demo/models/block/parent.json".into(), br#"{"loader":"neoforge:obj","model":"demo:models/block/parent.obj","parent":"demo:block/textures"}"#.to_vec());
+        overlay.insert(
+            "assets/demo/models/block/textures.json".into(),
+            br#"{"textures":{"axis":"demo:block/axis"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/parent.obj".into(),
+            b"mtllib parent.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl mat\nf 1/1 2/2 3/3\n"
+                .to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/parent.mtl".into(),
+            b"newmtl mat\nmap_Kd #axis\n".to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/blockstates/parent.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/parent"}}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "demo:parent", None).unwrap();
+        assert_eq!(model.triangles.len(), 1);
+        assert_eq!(model.triangles[0].material, "demo:block/axis");
+    }
+
+    #[test]
+    fn composite_loader_merges_children() {
+        let mut overlay = HashMap::new();
+        overlay.insert("assets/demo/models/block/comp.json".into(), br##"{"loader":"neoforge:composite","textures":{"a":"demo:block/a"},"children":{"overlay":{"textures":{"a":"demo:block/b"},"elements":[{"from":[0,8,0],"to":[16,16,16],"faces":{"up":{"texture":"#a"}}}]},"base":{"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"up":{"texture":"#a"}}}]}}}"##.to_vec());
+        overlay.insert(
+            "assets/demo/blockstates/comp.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/comp"}}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "demo:comp", None).unwrap();
+        assert_eq!(model.cuboids.len(), 2);
+        assert_eq!(
+            model.cuboids[0].faces[FACE_UP].as_ref().unwrap().tex_id,
+            "demo:block/a"
+        );
+        assert_eq!(
+            model.cuboids[1].faces[FACE_UP].as_ref().unwrap().tex_id,
+            "demo:block/b"
+        );
+    }
+
+    #[test]
+    fn particle_only_stub_is_not_a_full_cube() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/demo/models/block/particle.json".into(),
+            br#"{"textures":{"particle":"demo:block/x"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/blockstates/particle.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/particle"}}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        assert!(resolve_block_model(&src, "demo:particle", None).is_none());
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/demo/models/block/all.json".into(),
+            br#"{"textures":{"all":"demo:block/x"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/blockstates/all.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/all"}}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        assert_eq!(
+            resolve_block_model(&src, "demo:all", None)
+                .unwrap()
+                .cuboids
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_invisible_render_shape_hides_entityblock_animated_keeps_its_model() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/demo/blockstates/ber.json".into(),
+            br#"{"variants":{"":{"model":"demo:block/ber"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/ber.json".into(),
+            br#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"demo:block/ber"}}}]}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let entry = |shape: &str| BlockAppearanceEntry {
+            render_shape: Some(shape.to_string()),
+            ..Default::default()
+        };
+        let model = |shape: &str| resolve_block_model(&src, "demo:ber", Some(&entry(shape)));
+
+        let hidden = model("INVISIBLE").unwrap();
+        assert!(hidden.hidden);
+        assert!(hidden.cuboids.is_empty() && hidden.triangles.is_empty());
+
+        let animated = model("ENTITYBLOCK_ANIMATED").unwrap();
+        assert!(!animated.hidden);
+        assert_eq!(animated.cuboids.len(), 1);
+
+        let normal = model("MODEL").unwrap();
+        assert!(!normal.hidden);
+        assert_eq!(normal.cuboids.len(), 1);
     }
 }

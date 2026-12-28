@@ -7,7 +7,8 @@ pub const AIR_MODEL_ID: u16 = 0;
 pub const HIDDEN_SOLID_MODEL_ID: u16 = 0xFFFF;
 
 pub const HM3D_MAGIC: [u8; 4] = *b"HM3D";
-pub const HM3D_VERSION: u8 = 1;
+pub const HM3D_VERSION: u8 = 2;
+pub const HM3D_VERSION_V1: u8 = 1;
 
 /// HM2 vertex layout: pos(3), local_uv(2), atlas_rect(4), tint(4: rgb + alpha/light), flags(1).
 pub const HM2_FLOATS_PER_VERTEX: usize = 14;
@@ -69,7 +70,11 @@ pub(crate) fn pack_indices(indices: &[u16], bits: u8) -> Vec<u8> {
     out
 }
 
-pub(crate) fn unpack_indices(buf: &[u8], count: usize, bits: u8) -> Result<Vec<u16>, ProtocolError> {
+pub(crate) fn unpack_indices(
+    buf: &[u8],
+    count: usize,
+    bits: u8,
+) -> Result<Vec<u16>, ProtocolError> {
     if bits == 0 {
         return Ok(vec![0u16; count]);
     }
@@ -133,19 +138,25 @@ impl FilteredChunkShell {
             out.push(flags);
             if !sec.skylight.is_empty() {
                 if sec.skylight.len() != 2048 {
-                    return Err(ProtocolError::InvalidData("skylight must be 2048 bytes".into()));
+                    return Err(ProtocolError::InvalidData(
+                        "skylight must be 2048 bytes".into(),
+                    ));
                 }
                 out.extend_from_slice(&sec.skylight);
             }
             if !sec.blocklight.is_empty() {
                 if sec.blocklight.len() != 2048 {
-                    return Err(ProtocolError::InvalidData("blocklight must be 2048 bytes".into()));
+                    return Err(ProtocolError::InvalidData(
+                        "blocklight must be 2048 bytes".into(),
+                    ));
                 }
                 out.extend_from_slice(&sec.blocklight);
             }
             if !sec.biome_tints.is_empty() {
                 if sec.biome_tints.len() != 64 {
-                    return Err(ProtocolError::InvalidData("biome_tints must be 64 entries".into()));
+                    return Err(ProtocolError::InvalidData(
+                        "biome_tints must be 64 entries".into(),
+                    ));
                 }
                 for &rgb in &sec.biome_tints {
                     out.extend_from_slice(&rgb.to_le_bytes()[..3]);
@@ -191,7 +202,9 @@ impl FilteredChunkShell {
             let packed_len = u16::from_le_bytes(buf[pos + 1..pos + 3].try_into().unwrap()) as usize;
             pos += 3;
             if !matches!(bits, 0 | 4 | 5 | 6 | 8 | 12) {
-                return Err(ProtocolError::InvalidData(format!("invalid bit width {bits}")));
+                return Err(ProtocolError::InvalidData(format!(
+                    "invalid bit width {bits}"
+                )));
             }
             if pos + packed_len + 1 > buf.len() {
                 return Err(ProtocolError::UnexpectedEof);
@@ -270,7 +283,9 @@ impl TryFrom<u8> for RenderPass {
             0 => Ok(Self::Opaque),
             1 => Ok(Self::Cutout),
             2 => Ok(Self::Translucent),
-            _ => Err(ProtocolError::InvalidData(format!("invalid render pass {v}"))),
+            _ => Err(ProtocolError::InvalidData(format!(
+                "invalid render pass {v}"
+            ))),
         }
     }
 }
@@ -298,6 +313,23 @@ pub struct ModelCuboid {
     pub rot_origin: [f32; 3],
 }
 
+/// One textured triangle of an arbitrary (OBJ) mesh, in block-local units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelTriangle {
+    /// Positions ordered counter-clockwise when seen from the front.
+    pub pos: [[f32; 3]; 3],
+    /// Texture coordinates in Minecraft `0.0..=16.0` space, one per `pos` entry.
+    pub uv: [[f32; 2]; 3],
+    pub tex_id: u16,
+    pub tint: bool,
+    /// `0..=5` cardinal face whose opaque neighbour hides this triangle, `255` = never cull.
+    pub cull_face: u8,
+    /// `1`=X `2`=Y `3`=Z `0`=none; dominant axis of the face normal, used for directional shading.
+    pub normal_axis: u8,
+    /// Sign of the dominant normal component (`true` = positive).
+    pub normal_positive: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockModelDef {
     pub id: u16,
@@ -308,6 +340,9 @@ pub struct BlockModelDef {
     pub light_emission: u8,
     pub tint: TintKind,
     pub cuboids: Vec<ModelCuboid>,
+    /// Atlas texture indices referenced by `triangles`, in `tex_id` order.
+    pub textures: Vec<String>,
+    pub triangles: Vec<ModelTriangle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,7 +366,8 @@ impl AtlasModelsBin {
         for m in &self.models {
             out.extend_from_slice(&m.id.to_le_bytes());
             out.push(m.pass as u8);
-            let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((m.submerged as u8) << 2);
+            let flags =
+                (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((m.submerged as u8) << 2);
             out.push(flags);
             out.push(m.light_emission);
             let (tint_tag, tint_rgb) = match m.tint {
@@ -375,6 +411,35 @@ impl AtlasModelsBin {
                     out.push(face.cull_face);
                 }
             }
+            let tex_len = u16::try_from(m.textures.len())
+                .map_err(|_| ProtocolError::TooLarge(m.textures.len()))?;
+            out.extend_from_slice(&tex_len.to_le_bytes());
+            for t in &m.textures {
+                let bytes = t.as_bytes();
+                let len =
+                    u16::try_from(bytes.len()).map_err(|_| ProtocolError::TooLarge(bytes.len()))?;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            let tri_len = u32::try_from(m.triangles.len())
+                .map_err(|_| ProtocolError::TooLarge(m.triangles.len()))?;
+            out.extend_from_slice(&tri_len.to_le_bytes());
+            for t in &m.triangles {
+                for p in t.pos {
+                    out.extend_from_slice(&p[0].to_le_bytes());
+                    out.extend_from_slice(&p[1].to_le_bytes());
+                    out.extend_from_slice(&p[2].to_le_bytes());
+                }
+                for uv in t.uv {
+                    out.extend_from_slice(&uv[0].to_le_bytes());
+                    out.extend_from_slice(&uv[1].to_le_bytes());
+                }
+                out.extend_from_slice(&t.tex_id.to_le_bytes());
+                out.push(t.tint as u8);
+                out.push(t.cull_face);
+                out.push(t.normal_axis);
+                out.push(t.normal_positive as u8);
+            }
         }
         Ok(out)
     }
@@ -386,9 +451,11 @@ impl AtlasModelsBin {
         if buf[0..4] != HM3D_MAGIC {
             return Err(ProtocolError::InvalidMagic);
         }
-        if buf[4] != HM3D_VERSION {
-            return Err(ProtocolError::UnsupportedVersion(buf[4]));
-        }
+        let has_triangles = match buf[4] {
+            HM3D_VERSION_V1 => false,
+            HM3D_VERSION => true,
+            v => return Err(ProtocolError::UnsupportedVersion(v)),
+        };
         let atlas_width = u16::from_le_bytes(buf[5..7].try_into().unwrap());
         let atlas_height = u16::from_le_bytes(buf[7..9].try_into().unwrap());
         let count = u32::from_le_bytes(buf[9..13].try_into().unwrap()) as usize;
@@ -489,6 +556,94 @@ impl AtlasModelsBin {
                     rot_origin,
                 });
             }
+            let (textures, triangles) = if has_triangles {
+                if pos + 2 > buf.len() {
+                    return Err(ProtocolError::UnexpectedEof);
+                }
+                let tex_len = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+                let mut textures = Vec::with_capacity(tex_len);
+                for _ in 0..tex_len {
+                    if pos + 2 > buf.len() {
+                        return Err(ProtocolError::UnexpectedEof);
+                    }
+                    let len = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+                    pos += 2;
+                    if pos + len > buf.len() {
+                        return Err(ProtocolError::UnexpectedEof);
+                    }
+                    let texture = std::str::from_utf8(&buf[pos..pos + len])
+                        .map_err(|_| ProtocolError::InvalidData("invalid texture name".into()))?
+                        .to_string();
+                    pos += len;
+                    textures.push(texture);
+                }
+                if pos + 4 > buf.len() {
+                    return Err(ProtocolError::UnexpectedEof);
+                }
+                let tri_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let mut triangles = Vec::with_capacity(tri_len);
+                for _ in 0..tri_len {
+                    let pos_data = [
+                        [
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                        ],
+                        [
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                        ],
+                        [
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                            read_f32(buf, &mut pos)?,
+                        ],
+                    ];
+                    let uv = [
+                        [read_f32(buf, &mut pos)?, read_f32(buf, &mut pos)?],
+                        [read_f32(buf, &mut pos)?, read_f32(buf, &mut pos)?],
+                        [read_f32(buf, &mut pos)?, read_f32(buf, &mut pos)?],
+                    ];
+                    if pos + 5 > buf.len() {
+                        return Err(ProtocolError::UnexpectedEof);
+                    }
+                    let tex_id = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap());
+                    let tint = buf[pos + 2] != 0;
+                    let cull_face = buf[pos + 3];
+                    let normal_axis = buf[pos + 4];
+                    let normal_positive = if pos + 6 > buf.len() {
+                        return Err(ProtocolError::UnexpectedEof);
+                    } else {
+                        buf[pos + 5] != 0
+                    };
+                    pos += 6;
+                    if normal_axis > 3 {
+                        return Err(ProtocolError::InvalidData(
+                            "invalid triangle normal axis".into(),
+                        ));
+                    }
+                    if cull_face > 5 && cull_face != 255 {
+                        return Err(ProtocolError::InvalidData(
+                            "invalid triangle cull face".into(),
+                        ));
+                    }
+                    triangles.push(ModelTriangle {
+                        pos: pos_data,
+                        uv,
+                        tex_id,
+                        tint,
+                        cull_face,
+                        normal_axis,
+                        normal_positive,
+                    });
+                }
+                (textures, triangles)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             models.push(BlockModelDef {
                 id,
                 pass,
@@ -498,6 +653,8 @@ impl AtlasModelsBin {
                 light_emission,
                 tint,
                 cuboids,
+                textures,
+                triangles,
             });
         }
         Ok(Self {
@@ -554,7 +711,7 @@ mod tests {
 
     #[test]
     fn hm3d_roundtrip() {
-        let bin = AtlasModelsBin {
+        let mut bin = AtlasModelsBin {
             atlas_width: 512,
             atlas_height: 512,
             models: vec![
@@ -588,6 +745,8 @@ mod tests {
                         rot_angle: 90.0,
                         rot_origin: [0.5, 0.5, 0.5],
                     }],
+                    textures: Vec::new(),
+                    triangles: Vec::new(),
                 },
                 BlockModelDef {
                     id: 43,
@@ -598,13 +757,71 @@ mod tests {
                     light_emission: 0,
                     tint: TintKind::None,
                     cuboids: Vec::new(),
+                    textures: Vec::new(),
+                    triangles: Vec::new(),
                 },
             ],
         };
+        bin.models.push(BlockModelDef {
+            id: 44,
+            pass: RenderPass::Cutout,
+            is_full_cube: false,
+            opaque: false,
+            submerged: false,
+            light_emission: 0,
+            tint: TintKind::None,
+            cuboids: Vec::new(),
+            textures: vec!["create:block/cogwheel_1".into()],
+            triangles: vec![ModelTriangle {
+                pos: [[0.25, 0.5, 0.25], [0.75, 0.5, 0.25], [0.5, 1.0, 0.5]],
+                uv: [[0.0, 0.0], [16.0, 0.0], [8.0, 16.0]],
+                tex_id: 0,
+                tint: false,
+                cull_face: 255,
+                normal_axis: 1,
+                normal_positive: true,
+            }],
+        });
         let enc = bin.encode().unwrap();
         let dec = AtlasModelsBin::decode(&enc).unwrap();
         assert_eq!(dec, bin);
         assert!(dec.models[0].submerged);
         assert!(!dec.models[1].submerged);
+        assert_eq!(dec.models[2].triangles.len(), 1);
+        assert_eq!(
+            dec.models[2].textures,
+            vec!["create:block/cogwheel_1".to_string()]
+        );
+    }
+
+    #[test]
+    fn hm3d_v1_buffer_still_decodes_without_triangles() {
+        let v1 = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: 1,
+                pass: RenderPass::Opaque,
+                is_full_cube: true,
+                opaque: true,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: Vec::new(),
+                textures: Vec::new(),
+                triangles: Vec::new(),
+            }],
+        };
+        let mut bytes = v1.encode().unwrap();
+        bytes[4] = HM3D_VERSION_V1;
+        bytes.truncate(bytes.len() - 6);
+        let dec = AtlasModelsBin::decode(&bytes).unwrap();
+        assert_eq!(dec.models.len(), 1);
+        assert!(dec.models[0].triangles.is_empty());
+        assert!(dec.models[0].textures.is_empty());
+        assert!(matches!(
+            AtlasModelsBin::decode(&bytes[..4]),
+            Err(ProtocolError::UnexpectedEof)
+        ));
     }
 }

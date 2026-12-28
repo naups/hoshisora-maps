@@ -15,7 +15,10 @@ pub struct LayeredAssetSource {
 }
 
 impl LayeredAssetSource {
-    pub fn open(vanilla_dir: Option<&Path>, polymer_pack: Option<&Path>) -> Result<Self, AssetError> {
+    pub fn open(
+        vanilla_dir: Option<&Path>,
+        polymer_pack: Option<&Path>,
+    ) -> Result<Self, AssetError> {
         Self::open_with_mods(vanilla_dir, polymer_pack, None)
     }
 
@@ -158,12 +161,13 @@ fn is_mod_block_asset(key: &str) -> bool {
         return false;
     }
     (sub.starts_with("blockstates/") && sub.ends_with(".json"))
-        || (sub.starts_with("models/") && sub.ends_with(".json"))
-        || ((sub.starts_with("textures/block/")
-            || sub.starts_with("textures/item/")
-            || sub.starts_with("textures/entity/")
-            || sub.starts_with("textures/colormap/"))
-            && sub.ends_with(".png"))
+        || (sub.starts_with("models/")
+            && (sub.ends_with(".json") || sub.ends_with(".obj") || sub.ends_with(".mtl")))
+        || (sub.starts_with("textures/")
+            && !sub.starts_with("textures/gui/")
+            && !sub.starts_with("textures/font/")
+            && !sub.starts_with("textures/particle/")
+            && (sub.ends_with(".png") || sub.ends_with(".png.mcmeta")))
 }
 
 const MAX_MOD_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
@@ -307,6 +311,32 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
+    fn mod_assets_include_obj_mtl_mcmeta_and_exclude_gui_font_particle() {
+        assert!(is_mod_block_asset(
+            "assets/create/models/block/cogwheel/block.obj"
+        ));
+        assert!(is_mod_block_asset(
+            "assets/create/models/block/cogwheel/block.mtl"
+        ));
+        assert!(is_mod_block_asset(
+            "assets/create/textures/block/cogwheel_1.png.mcmeta"
+        ));
+        assert!(is_mod_block_asset(
+            "assets/create/textures/block/cogwheel_1.png"
+        ));
+        assert!(is_mod_block_asset(
+            "assets/minecraft/textures/entity/chest/normal.png"
+        ));
+        assert!(!is_mod_block_asset(
+            "assets/minecraft/textures/gui/widgets.png"
+        ));
+        assert!(!is_mod_block_asset("assets/minecraft/font/default.json"));
+        assert!(!is_mod_block_asset(
+            "assets/minecraft/textures/particle/generic_0.png"
+        ));
+        assert!(!is_mod_block_asset("assets/create/sounds/click.ogg"));
+    }
+
     fn resolve_asset_path_formats_with_and_without_namespace() {
         assert_eq!(
             resolve_asset_path("models", "farmersdelight:block/stove_on", "json"),
@@ -387,12 +417,18 @@ mod tests {
         {
             let f = File::create(&jar_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("assets/demo/blockstates/crate.json", SimpleFileOptions::default())
-                .unwrap();
+            zw.start_file(
+                "assets/demo/blockstates/crate.json",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
             zw.write_all(br#"{"variants":{"":{"model":"demo:block/crate"}}}"#)
                 .unwrap();
-            zw.start_file("assets/demo/models/block/crate.json", SimpleFileOptions::default())
-                .unwrap();
+            zw.start_file(
+                "assets/demo/models/block/crate.json",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
             zw.write_all(br#"{"source":"mod"}"#).unwrap();
             zw.start_file("assets/demo/sounds/click.ogg", SimpleFileOptions::default())
                 .unwrap();
@@ -407,24 +443,31 @@ mod tests {
         {
             let f = File::create(&pack_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("assets/demo/models/block/crate.json", SimpleFileOptions::default())
-                .unwrap();
+            zw.start_file(
+                "assets/demo/models/block/crate.json",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
             zw.write_all(br#"{"source":"polymer"}"#).unwrap();
             zw.finish().unwrap();
         }
 
-        let src = LayeredAssetSource::open_with_mods(None, Some(&pack_path), Some(&mods_dir)).unwrap();
+        let src =
+            LayeredAssetSource::open_with_mods(None, Some(&pack_path), Some(&mods_dir)).unwrap();
         assert!(src.contains("assets/demo/blockstates/crate.json"));
         assert!(!src.contains("assets/demo/sounds/click.ogg"));
         assert!(!src.contains("com/example/Mod.class"));
         assert_eq!(
-            src.read_json("assets/demo/models/block/crate.json").unwrap()["source"],
+            src.read_json("assets/demo/models/block/crate.json")
+                .unwrap()["source"],
             "polymer"
         );
 
         let src_no_pack = LayeredAssetSource::open_with_mods(None, None, Some(&mods_dir)).unwrap();
         assert_eq!(
-            src_no_pack.read_json("assets/demo/models/block/crate.json").unwrap()["source"],
+            src_no_pack
+                .read_json("assets/demo/models/block/crate.json")
+                .unwrap()["source"],
             "mod"
         );
 
@@ -454,8 +497,10 @@ mod tests {
                 .unwrap();
             zw.start_file("assets/nested/models/block/foo.json", opts)
                 .unwrap();
-            zw.write_all(br#"{"parent":"minecraft:block/cube_all","textures":{"all":"nested:block/foo"}}"#)
-                .unwrap();
+            zw.write_all(
+                br#"{"parent":"minecraft:block/cube_all","textures":{"all":"nested:block/foo"}}"#,
+            )
+            .unwrap();
             zw.start_file("assets/nested/textures/block/foo.png", opts)
                 .unwrap();
             zw.write_all(b"fake-png-bytes").unwrap();
@@ -480,7 +525,8 @@ mod tests {
         assert!(src.contains("assets/nested/models/block/foo.json"));
         assert!(src.contains("assets/nested/textures/block/foo.png"));
         assert_eq!(
-            src.read_json("assets/nested/models/block/foo.json").unwrap()["textures"]["all"],
+            src.read_json("assets/nested/models/block/foo.json")
+                .unwrap()["textures"]["all"],
             "nested:block/foo"
         );
 

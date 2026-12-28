@@ -9,7 +9,7 @@ pub use chunk3d::{
     AIR_MODEL_ID, AtlasModelsBin, BlockModelDef, FaceUv, FilteredChunkShell, FilteredSection,
     H3D1_MAGIC, H3D1_VERSION, HIDDEN_SOLID_MODEL_ID, HM2_FLAG_CUTOUT, HM2_FLAG_EMISSIVE,
     HM2_FLAG_LOD_QUAD, HM2_FLAG_WATER, HM2_FLOATS_PER_VERTEX, HM3D_MAGIC, HM3D_VERSION,
-    ModelCuboid, RenderPass,
+    HM3D_VERSION_V1, ModelCuboid, ModelTriangle, RenderPass,
 };
 #[cfg(feature = "config")]
 pub use config::{AppConfig, MinecraftConfig, PrivacyConfig, RenderConfig, ServerConfig};
@@ -19,8 +19,7 @@ pub use live::{
 };
 pub use lod3d::{
     HLOD_MAGIC, HLOD_VERSION, LOD_AIR_IDX, LOD_FLAG_CUTOUT, LOD_FLAG_EMISSIVE, LOD_FLAG_OPAQUE,
-    LOD_FLAG_WATER, LOD_HIDDEN_IDX, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection,
-    LodSlice,
+    LOD_FLAG_WATER, LOD_HIDDEN_IDX, LOD_SECTION_XZ, LOD_SLICE_Y, LodMaterial, LodSection, LodSlice,
 };
 pub use manifest::{BlockAppearanceEntry, BlockAppearanceManifest, TintKind, VisualKind};
 
@@ -369,17 +368,17 @@ mod tests {
 
     #[test]
     fn dimension_loose_and_slug() {
-        assert_eq!(DimensionId::from_str_loose("overworld"), DimensionId::Overworld);
+        assert_eq!(
+            DimensionId::from_str_loose("overworld"),
+            DimensionId::Overworld
+        );
         assert_eq!(DimensionId::from_str_loose("DIM-1"), DimensionId::TheNether);
         assert_eq!(
             DimensionId::from_str_loose("minecraft:the_end"),
             DimensionId::TheEnd
         );
         assert_eq!(DimensionId::TheNether.slug(), "the_nether");
-        assert_eq!(
-            DimensionId::Custom("mod:sky".to_string()).slug(),
-            "mod_sky"
-        );
+        assert_eq!(DimensionId::Custom("mod:sky".to_string()).slug(), "mod_sky");
     }
 
     #[test]

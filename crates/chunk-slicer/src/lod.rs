@@ -1539,27 +1539,16 @@ mod tests {
         blocks.insert(
             "minecraft:diamond_block".into(),
             BlockAppearanceEntry {
-                visual_kind: VisualKind::Vanilla,
-                client_blockstate: None,
-                model_id: None,
                 textures: BTreeMap::from([("all".into(), "minecraft:block/diamond_block".into())]),
-                tint: TintKind::None,
-                light_emission: 0,
-                opaque: true,
-                waterlogged: false,
+                ..Default::default()
             },
         );
         blocks.insert(
             "demo:tinted_marker".into(),
             BlockAppearanceEntry {
-                visual_kind: VisualKind::Vanilla,
-                client_blockstate: None,
-                model_id: None,
                 textures: BTreeMap::from([("all".into(), "minecraft:block/white_wool".into())]),
                 tint: TintKind::Constant(0xFF8040),
-                light_emission: 0,
-                opaque: true,
-                waterlogged: false,
+                ..Default::default()
             },
         );
         let manifest = BlockAppearanceManifest {

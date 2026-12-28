@@ -6,7 +6,8 @@ type Variant = [string, number, 'model' | 'missing' | 'hidden'];
 type Point = [number, number, number];
 type Face = {u0:number; v0:number; u1:number; v1:number; tint:boolean};
 type Cuboid = {from:Point; to:Point; faces:(Face|null)[]; rot_axis:number; rot_angle:number; rot_origin:Point};
-type Model = {cuboids:Cuboid[]; tint:string; pass:string};
+type Triangle = {pos:[Point,Point,Point]; uv:[[number,number],[number,number],[number,number]]; tex_id:number; tint:boolean; cull_face:number; normal_axis:number; normal_positive:boolean};
+type Model = {cuboids:Cuboid[]; triangles?:Triangle[]; tint:string; pass:string};
 const byId = (id:string) => document.getElementById(id)!;
 const select = (id:string) => byId(id) as HTMLSelectElement;
 const list = select('blocks'), mod = select('mod'), status = select('status'), variant = select('variant');
@@ -71,6 +72,20 @@ function modelObject(model:Model) {
     if (c.rot_axis) mesh.rotation.setFromVector3(new T.Vector3().setComponent(c.rot_axis-1,c.rot_angle*Math.PI/180));
     object.add(mesh);
   }
+  if (model.triangles?.length) {
+    const position:number[] = [], uv:number[] = [], colors:number[] = [];
+    for (const t of model.triangles) {
+      const tint = t.tint ? new T.Color(/water/i.test(model.tint) ? 0x438ae0 : 0x91bd59) : new T.Color(0xffffff);
+      for (let i = 0; i < 3; i++) { position.push(...t.pos[i]!); uv.push(...t.uv[i]!); colors.push(tint.r,tint.g,tint.b); }
+    }
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute('position',new T.Float32BufferAttribute(position,3));
+    geometry.setAttribute('uv',new T.Float32BufferAttribute(uv,2));
+    geometry.setAttribute('color',new T.Float32BufferAttribute(colors,3));
+    geometry.computeVertexNormals();
+    const mesh = new T.Mesh(geometry, material);
+    object.add(mesh);
+  }
   return object;
 }
 function clearScene() {
@@ -124,7 +139,7 @@ async function show(id:string, n=0) {
     legend.textContent = {model:'Model termuat',missing:'Model pengganti',hidden:'Blok tak terlihat'}[item[2]];
     desc.textContent = item[2] === 'missing' ? 'Model tidak ditemukan. Batu kecil di sini adalah pengganti, bukan tekstur asli.' : item[2] === 'hidden' ? 'Blok teknis ini tidak memiliki permukaan yang terlihat.' : `${id.split(':')[0]} · ${variants.length} varian · Model #${item[1]}`;
     if (id === bearing) desc.textContent += ' · Poros yang menghubungkan layar kincir dengan mesin.';
-    if (/^create:.*(?:cogwheel|large_water_wheel|fluid_pipe)$/.test(id)) desc.textContent += ' · Bentuk statis pendekatan.';
+    if (/^create:.*fluid_pipe$/.test(id)) desc.textContent += ' · Bentuk statis pendekatan.';
     if (id.startsWith('universal_graves:') && item[2]==='model') desc.textContent += ' · Contoh kepala standar, tanpa data pemain.';
     if (id.startsWith('travelersbackpack:') && !id.endsWith('sleeping_bag')) desc.textContent += ' · Rakitan statis dengan kantong tidur merah.';
     if (id.endsWith('_connecting')) desc.textContent += ' · Tekstur tunggal tanpa sambungan tetangga.';
@@ -143,7 +158,7 @@ async function show(id:string, n=0) {
       const model = await load(item[1],signal);
       if (version !== generation) return;
       group.add(modelObject(model));
-      if(item[2]==='model') desc.textContent += ` · ${model.cuboids.length} bagian`;
+      if(item[2]==='model') desc.textContent += ` · ${model.cuboids.length} bagian` + (model.triangles?.length ? ` · mesh ${model.triangles.length} segitiga` : '');
     } else {
       const data = await Promise.all(windmillParts.map(key=>{
         const part = catalog[key]?.find(([state])=>state===windmillState);

@@ -21,11 +21,15 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.slf4j.Logger;
 
 import java.io.BufferedWriter;
@@ -186,6 +190,27 @@ public final class ManifestExporter {
             state.hasProperty(BlockStateProperties.WATERLOGGED)
                 && state.getValue(BlockStateProperties.WATERLOGGED)
         );
+        try {
+            entry.addProperty("render_shape", state.getRenderShape().name());
+            entry.addProperty("is_full_cube", state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+            VoxelShape shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            var boxes = new com.google.gson.JsonArray();
+            if (!shape.isEmpty()) {
+                for (AABB box : shape.toAabbs()) {
+                    var b = new com.google.gson.JsonArray();
+                    b.add(box.minX);
+                    b.add(box.minY);
+                    b.add(box.minZ);
+                    b.add(box.maxX);
+                    b.add(box.maxY);
+                    b.add(box.maxZ);
+                    boxes.add(b);
+                }
+            }
+            entry.add("voxel_bounds", boxes);
+        } catch (Throwable ignored) {
+            // Exotic mod shapes can throw; the entry stays valid without shape hints.
+        }
         return entry;
     }
 

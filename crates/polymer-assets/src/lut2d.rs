@@ -43,9 +43,9 @@ impl BlockColorInfo {
 
 /// Crops tall animated vertical texture strips (`height = frames * width`) to their top `width × width` frame.
 #[must_use]
-pub fn crop_animated_strip(img: RgbaImage) -> RgbaImage {
+pub fn crop_animated_strip(img: RgbaImage, animated: bool) -> RgbaImage {
     let (w, h) = img.dimensions();
-    if w > 0 && h > w && h.is_multiple_of(w) {
+    if animated && w > 0 && h > w && h.is_multiple_of(w) {
         image::imageops::crop_imm(&img, 0, 0, w, w).to_image()
     } else {
         img
@@ -173,12 +173,9 @@ impl BiomeColormaps {
                 "cherry_grove" => [0xB6, 0xDB, 0x61],
                 "pale_garden" => [0x77, 0x82, 0x72],
                 "dark_forest" => {
-                    let base = self
-                        .grass_map
-                        .as_ref()
-                        .map_or(climate.grass_rgb, |img| {
-                            sample_colormap_png(img, climate.temp, climate.downfall)
-                        });
+                    let base = self.grass_map.as_ref().map_or(climate.grass_rgb, |img| {
+                        sample_colormap_png(img, climate.temp, climate.downfall)
+                    });
                     [
                         ((u16::from(base[0]) + 0x28) / 2) as u8,
                         ((u16::from(base[1]) + 0x34) / 2) as u8,
@@ -195,9 +192,12 @@ impl BiomeColormaps {
                 "badlands" | "eroded_badlands" | "wooded_badlands" => [0x9E, 0x81, 0x4D],
                 "cherry_grove" => [0xB6, 0xDB, 0x61],
                 "pale_garden" => [0x87, 0x8D, 0x76],
-                _ => self.foliage_map.as_ref().map_or(climate.foliage_rgb, |img| {
-                    sample_colormap_png(img, climate.temp, climate.downfall)
-                }),
+                _ => self
+                    .foliage_map
+                    .as_ref()
+                    .map_or(climate.foliage_rgb, |img| {
+                        sample_colormap_png(img, climate.temp, climate.downfall)
+                    }),
             },
         }
     }
@@ -331,7 +331,10 @@ fn biome_climate(name: &str) -> BiomeClimate {
             foliage_rgb: [0x60, 0xA1, 0x7B],
             water_rgb: [0x39, 0x38, 0xC9],
         },
-        "windswept_hills" | "windswept_gravelly_hills" | "windswept_forest" | "stony_shore"
+        "windswept_hills"
+        | "windswept_gravelly_hills"
+        | "windswept_forest"
+        | "stony_shore"
         | "stony_peaks" => BiomeClimate {
             temp: 0.2,
             downfall: 0.3,
@@ -339,8 +342,8 @@ fn biome_climate(name: &str) -> BiomeClimate {
             foliage_rgb: [0x6D, 0xA3, 0x6B],
             water_rgb: [0x3F, 0x76, 0xE4],
         },
-        "ocean" | "deep_ocean" | "river" | "lush_caves" | "beach" | "the_end"
-        | "end_highlands" | "end_midlands" | "end_barrens" | "small_end_islands" => BiomeClimate {
+        "ocean" | "deep_ocean" | "river" | "lush_caves" | "beach" | "the_end" | "end_highlands"
+        | "end_midlands" | "end_barrens" | "small_end_islands" => BiomeClimate {
             temp: 0.5,
             downfall: 0.5,
             grass_rgb: [0x8E, 0xB9, 0x71],
@@ -461,9 +464,15 @@ mod tests {
                 img.put_pixel(x, y + 16, Rgba([10, 10, 10, 255]));
             }
         }
-        let cropped = crop_animated_strip(img);
+        let cropped = crop_animated_strip(img, true);
         assert_eq!(cropped.dimensions(), (16, 16));
         assert_eq!(linear_srgb_average(&cropped), [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn crop_animated_strip_keeps_non_animated_sheet() {
+        let img = RgbaImage::new(16, 32);
+        assert_eq!(crop_animated_strip(img, false).dimensions(), (16, 32));
     }
 
     #[test]
@@ -489,8 +498,11 @@ mod tests {
             *px = Rgba([0x44, 0xAA, 0x33, 255]);
         }
         let mut png_bytes = Vec::new();
-        cmap.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .unwrap();
+        cmap.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
         let mut overlay = HashMap::new();
         overlay.insert(
             "assets/minecraft/textures/colormap/grass.png".into(),
@@ -499,11 +511,26 @@ mod tests {
         let src = LayeredAssetSource::from_overlay_map(overlay, None);
         let maps = BiomeColormaps::load(&src);
 
-        assert_eq!(maps.sample_tint("minecraft:plains", TintKind::Grass), [0x44, 0xAA, 0x33]);
-        assert_eq!(maps.sample_tint("minecraft:swamp", TintKind::Grass), [0x6A, 0x70, 0x39]);
-        assert_eq!(maps.sample_tint("minecraft:cherry_grove", TintKind::Foliage), [0xB6, 0xDB, 0x61]);
-        assert_eq!(maps.sample_tint("minecraft:warm_ocean", TintKind::Water), [0x43, 0xD5, 0xEE]);
-        assert_eq!(maps.sample_tint("plains", TintKind::Constant(0x112233)), [0x11, 0x22, 0x33]);
+        assert_eq!(
+            maps.sample_tint("minecraft:plains", TintKind::Grass),
+            [0x44, 0xAA, 0x33]
+        );
+        assert_eq!(
+            maps.sample_tint("minecraft:swamp", TintKind::Grass),
+            [0x6A, 0x70, 0x39]
+        );
+        assert_eq!(
+            maps.sample_tint("minecraft:cherry_grove", TintKind::Foliage),
+            [0xB6, 0xDB, 0x61]
+        );
+        assert_eq!(
+            maps.sample_tint("minecraft:warm_ocean", TintKind::Water),
+            [0x43, 0xD5, 0xEE]
+        );
+        assert_eq!(
+            maps.sample_tint("plains", TintKind::Constant(0x112233)),
+            [0x11, 0x22, 0x33]
+        );
     }
 
     #[test]

@@ -316,6 +316,8 @@ mod tests {
                     rot_angle: 0.0,
                     rot_origin: [0.5, 0.5, 0.5],
                 }],
+                textures: Vec::new(),
+                triangles: Vec::new(),
             }],
         };
 
@@ -418,6 +420,8 @@ mod tests {
                     rot_angle: 0.0,
                     rot_origin: [0.5, 0.5, 0.5],
                 }],
+                textures: Vec::new(),
+                triangles: Vec::new(),
             }],
         };
 

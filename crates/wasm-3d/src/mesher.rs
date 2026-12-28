@@ -1,7 +1,7 @@
 use hoshisora_protocol::{
     AIR_MODEL_ID, AtlasModelsBin, BlockModelDef, FaceUv, FilteredChunkShell, FilteredSection,
     HIDDEN_SOLID_MODEL_ID, HM2_FLAG_CUTOUT, HM2_FLAG_WATER, HM2_FLOATS_PER_VERTEX, ModelCuboid,
-    RenderPass, TintKind,
+    ModelTriangle, RenderPass, TintKind,
 };
 use std::collections::HashMap;
 
@@ -127,17 +127,49 @@ impl MeshBuffers {
         let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
             return;
         };
-        if self.vertices.is_empty() {
-            self.bounds = [
-                positions[0][0],
-                positions[0][1],
-                positions[0][2],
-                positions[0][0],
-                positions[0][1],
-                positions[0][2],
-            ];
+        self.expand_bounds(&positions);
+        for ((p, luv), t) in positions.iter().zip(&local_uvs).zip(&tints) {
+            self.push_vertex(*p, *luv, tile_rect, *t, tint_alpha, flags);
         }
-        for p in &positions {
+        if flip_diag {
+            self.indices.extend_from_slice(&[
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 1,
+                base + 3,
+                base,
+            ]);
+        } else {
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    pub(crate) fn push_triangle_raw(
+        &mut self,
+        positions: [[f32; 3]; 3],
+        atlas_uvs: [[f32; 2]; 3],
+        tints: [[f32; 3]; 3],
+        flags: f32,
+    ) {
+        let Ok(base) = u32::try_from(self.vertices.len() / FLOATS_PER_VERTEX) else {
+            return;
+        };
+        self.expand_bounds(&positions);
+        let tile_rect = [0.0, 0.0, 1.0, 1.0];
+        for ((p, uv), t) in positions.iter().zip(&atlas_uvs).zip(&tints) {
+            self.push_vertex(*p, *uv, tile_rect, *t, 1.0, flags);
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    fn expand_bounds(&mut self, positions: &[[f32; 3]]) {
+        if self.vertices.is_empty() {
+            let p = positions[0];
+            self.bounds = [p[0], p[1], p[2], p[0], p[1], p[2]];
+        }
+        for p in positions {
             self.bounds[0] = self.bounds[0].min(p[0]);
             self.bounds[1] = self.bounds[1].min(p[1]);
             self.bounds[2] = self.bounds[2].min(p[2]);
@@ -145,31 +177,33 @@ impl MeshBuffers {
             self.bounds[4] = self.bounds[4].max(p[1]);
             self.bounds[5] = self.bounds[5].max(p[2]);
         }
-        for ((p, luv), t) in positions.iter().zip(&local_uvs).zip(&tints) {
-            self.vertices.extend_from_slice(&[
-                p[0],
-                p[1],
-                p[2],
-                luv[0],
-                luv[1],
-                tile_rect[0],
-                tile_rect[1],
-                tile_rect[2],
-                tile_rect[3],
-                t[0],
-                t[1],
-                t[2],
-                tint_alpha,
-                flags,
-            ]);
-        }
-        if flip_diag {
-            self.indices
-                .extend_from_slice(&[base + 1, base + 2, base + 3, base + 1, base + 3, base]);
-        } else {
-            self.indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
+    }
+
+    fn push_vertex(
+        &mut self,
+        p: [f32; 3],
+        luv: [f32; 2],
+        tile_rect: [f32; 4],
+        rgb: [f32; 3],
+        alpha: f32,
+        flags: f32,
+    ) {
+        self.vertices.extend_from_slice(&[
+            p[0],
+            p[1],
+            p[2],
+            luv[0],
+            luv[1],
+            tile_rect[0],
+            tile_rect[1],
+            tile_rect[2],
+            tile_rect[3],
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            alpha,
+            flags,
+        ]);
     }
 
     fn push_quad(
@@ -189,7 +223,9 @@ impl MeshBuffers {
             face_uv.u1 - face_uv.u0,
             face_uv.v1 - face_uv.v0,
         ];
-        self.push_quad_raw(positions, local_uvs, tile_rect, tints, 1.0, flags, flip_diag);
+        self.push_quad_raw(
+            positions, local_uvs, tile_rect, tints, 1.0, flags, flip_diag,
+        );
     }
 
     fn append(&mut self, other: &MeshBuffers) {
@@ -201,7 +237,8 @@ impl MeshBuffers {
             return;
         };
         self.vertices.extend_from_slice(&other.vertices);
-        self.indices.extend(other.indices.iter().map(|&i| i + offset));
+        self.indices
+            .extend(other.indices.iter().map(|&i| i + offset));
         if was_empty {
             self.bounds = other.bounds;
         } else {
@@ -431,7 +468,12 @@ struct SectionHood<'a> {
 
 impl<'a> SectionHood<'a> {
     #[inline]
-    fn locate(&self, wx: i32, wy: i32, wz: i32) -> (Option<&'a FilteredSection>, usize, bool, bool) {
+    fn locate(
+        &self,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+    ) -> (Option<&'a FilteredSection>, usize, bool, bool) {
         let ncx = wx >> 4;
         let ncy = wy >> 4;
         let ncz = wz >> 4;
@@ -614,8 +656,15 @@ fn mesh_section_greedy(
                         continue;
                     }
 
-                    let (ao, sky, block) =
-                        compute_face_ao_and_light(models, hood, spec, wx, wy, wz, model.light_emission);
+                    let (ao, sky, block) = compute_face_ao_and_light(
+                        models,
+                        hood,
+                        spec,
+                        wx,
+                        wy,
+                        wz,
+                        model.light_emission,
+                    );
                     let (biome_rgb, water_depth) = resolve_face_rgb(
                         models,
                         hood,
@@ -682,7 +731,8 @@ fn mesh_section_greedy(
                     let (min_pt, max_pt) =
                         greedy_bounds(face_idx, slice, iu, iv, w, h, wx_sec, wy_sec, wz_sec);
                     let positions = box_face_positions(spec.corners, min_pt, max_pt);
-                    let tints = corner_tints(cell.biome_rgb, spec.shade, cell.ao, cell.sky, cell.block);
+                    let tints =
+                        corner_tints(cell.biome_rgb, spec.shade, cell.ao, cell.sky, cell.block);
                     let flip = should_flip_diagonal(cell.ao);
                     buckets.for_pass_mut(cell.pass).push_quad(
                         positions,
@@ -754,6 +804,16 @@ fn mesh_section_custom(
                     );
                 }
 
+                emit_triangles(
+                    models,
+                    hood,
+                    sec,
+                    model,
+                    [wx, wy, wz],
+                    [lx, ly, lz],
+                    buckets,
+                );
+
                 if model.submerged
                     && !(model.pass == RenderPass::Translucent && model.tint == TintKind::Water)
                 {
@@ -769,6 +829,65 @@ fn mesh_section_custom(
                 }
             }
         }
+    }
+}
+
+fn emit_triangles(
+    models: &ModelTable<'_>,
+    hood: &SectionHood<'_>,
+    sec: &FilteredSection,
+    model: &BlockModelDef,
+    world: [i32; 3],
+    local: [usize; 3],
+    buckets: &mut PassBuckets,
+) {
+    if model.triangles.is_empty() {
+        return;
+    }
+    let [wx, wy, wz] = world;
+    let [lx, ly, lz] = local;
+    let triangle_normal = |t: &ModelTriangle| match (t.normal_axis, t.normal_positive) {
+        (1, true) => [1.0, 0.0, 0.0],
+        (1, false) => [-1.0, 0.0, 0.0],
+        (2, true) => [0.0, 1.0, 0.0],
+        (2, false) => [0.0, -1.0, 0.0],
+        (3, true) => [0.0, 0.0, 1.0],
+        (3, false) => [0.0, 0.0, -1.0],
+        _ => [0.0, 1.0, 0.0],
+    };
+    for t in &model.triangles {
+        let n = triangle_normal(t);
+        // Step just past the face so a boundary point samples the cell outside it.
+        let nx = wx + (t.pos[0][0] + n[0] * 1e-3).floor() as i32;
+        let ny = wy + (t.pos[0][1] + n[1] * 1e-3).floor() as i32;
+        let nz = wz + (t.pos[0][2] + n[2] * 1e-3).floor() as i32;
+        if t.cull_face < 6 && models.is_opaque_occluder(hood.model_id(nx, ny, nz)) {
+            continue;
+        }
+        let (s_self, b_self) = hood.light_at(wx, wy, wz);
+        let (s_nbr, b_nbr) = hood.light_at(nx, ny, nz);
+        let sky = s_self.max(s_nbr);
+        let block = b_self.max(b_nbr).max(model.light_emission);
+        let base = resolve_biome_rgb(model.tint, sec, lx, ly, lz);
+        let rgb = if t.tint {
+            if model.tint == TintKind::Water {
+                modulate_water_depth_rgb(base, water_column_depth(models, hood, wx, wy, wz))
+            } else {
+                base
+            }
+        } else {
+            WHITE_RGB
+        };
+        // No AO: OBJ faces have no corner-neighbour table.
+        let tints = corner_tints(rgb, normal_shade(n), [0; 4], [sky; 4], [block; 4]);
+        let [ox, oy, oz] = [wx as f32, wy as f32, wz as f32];
+        let positions = t.pos.map(|p| [p[0] + ox, p[1] + oy, p[2] + oz]);
+        buckets.for_pass_mut(model.pass).push_triangle_raw(
+            positions,
+            t.uv,
+            [tints[0], tints[1], tints[2]],
+            pass_flags(model.pass),
+        );
     }
 }
 
@@ -940,7 +1059,14 @@ fn emit_custom_cuboid(
 
         let tints = corner_tints(biome_rgb, shade, ao, [sky; 4], [block; 4]);
         let flip = should_flip_diagonal(ao);
-        out.push_quad(positions, face_uv, [1.0, 1.0], tints, pass_flags(pass), flip);
+        out.push_quad(
+            positions,
+            face_uv,
+            [1.0, 1.0],
+            tints,
+            pass_flags(pass),
+            flip,
+        );
     }
 }
 
@@ -1294,9 +1420,7 @@ fn find_unit_cube(model: &BlockModelDef) -> Option<&ModelCuboid> {
 
 #[inline]
 fn is_unit_cube(c: &ModelCuboid) -> bool {
-    c.rot_axis == 0
-        && approx_eq3(c.from, [0.0, 0.0, 0.0])
-        && approx_eq3(c.to, [1.0, 1.0, 1.0])
+    c.rot_axis == 0 && approx_eq3(c.from, [0.0, 0.0, 0.0]) && approx_eq3(c.to, [1.0, 1.0, 1.0])
 }
 
 #[inline]
@@ -1330,16 +1454,27 @@ fn is_flush_outer_face(face_idx: usize, min_pt: [f32; 3], max_pt: [f32; 3]) -> b
 
 #[inline]
 fn is_unit_corner(p: [f32; 3]) -> bool {
-    p.iter()
-        .all(|&v| v.abs() < 1e-4 || (v - 1.0).abs() < 1e-4)
+    p.iter().all(|&v| v.abs() < 1e-4 || (v - 1.0).abs() < 1e-4)
 }
 
 #[inline]
 fn rotate_vec(v: [f32; 3], axis: u8, sin_a: f32, cos_a: f32) -> [f32; 3] {
     match axis {
-        1 => [v[0], v[1] * cos_a - v[2] * sin_a, v[1] * sin_a + v[2] * cos_a],
-        2 => [v[0] * cos_a + v[2] * sin_a, v[1], -v[0] * sin_a + v[2] * cos_a],
-        3 => [v[0] * cos_a - v[1] * sin_a, v[0] * sin_a + v[1] * cos_a, v[2]],
+        1 => [
+            v[0],
+            v[1] * cos_a - v[2] * sin_a,
+            v[1] * sin_a + v[2] * cos_a,
+        ],
+        2 => [
+            v[0] * cos_a + v[2] * sin_a,
+            v[1],
+            -v[0] * sin_a + v[2] * cos_a,
+        ],
+        3 => [
+            v[0] * cos_a - v[1] * sin_a,
+            v[0] * sin_a + v[1] * cos_a,
+            v[2],
+        ],
         _ => v,
     }
 }
@@ -1389,6 +1524,8 @@ mod tests {
                 rot_angle: 0.0,
                 rot_origin: [0.5, 0.5, 0.5],
             }],
+            textures: Vec::new(),
+            triangles: Vec::new(),
         }
     }
 
@@ -1419,7 +1556,12 @@ mod tests {
         let models = AtlasModelsBin {
             atlas_width: 64,
             atlas_height: 64,
-            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+            models: vec![unit_cube_model(
+                stone_id,
+                RenderPass::Opaque,
+                true,
+                TintKind::None,
+            )],
         };
 
         // Case 1: 2x2 stone surrounded below and on all 4 sides by HIDDEN_SOLID_MODEL_ID
@@ -1470,7 +1612,12 @@ mod tests {
         let models = AtlasModelsBin {
             atlas_width: 64,
             atlas_height: 64,
-            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+            models: vec![unit_cube_model(
+                stone_id,
+                RenderPass::Opaque,
+                true,
+                TintKind::None,
+            )],
         };
         let mut sec0 = empty_section(0);
         let mut sec1 = empty_section(0);
@@ -1575,6 +1722,8 @@ mod tests {
                 rot_angle: 22.5,
                 rot_origin: [0.0, 0.0, 0.0],
             }],
+            textures: Vec::new(),
+            triangles: Vec::new(),
         };
         let models = AtlasModelsBin {
             atlas_width: 64,
@@ -1617,7 +1766,12 @@ mod tests {
         let models = AtlasModelsBin {
             atlas_width: 64,
             atlas_height: 64,
-            models: vec![unit_cube_model(stone_id, RenderPass::Opaque, true, TintKind::None)],
+            models: vec![unit_cube_model(
+                stone_id,
+                RenderPass::Opaque,
+                true,
+                TintKind::None,
+            )],
         };
 
         let mut sec = empty_section(0);
@@ -1673,7 +1827,14 @@ mod tests {
             .expect("top quad indices missing");
         assert_eq!(
             quad_idx,
-            &[v_base + 1, v_base + 2, v_base + 3, v_base + 1, v_base + 3, v_base]
+            &[
+                v_base + 1,
+                v_base + 2,
+                v_base + 3,
+                v_base + 1,
+                v_base + 3,
+                v_base
+            ]
         );
     }
 
@@ -1726,7 +1887,8 @@ mod tests {
             let x = mesh.vertices[idx as usize * FLOATS_PER_VERTEX];
             assert!((1.0..=2.0).contains(&x));
         }
-        for (block, expected_flags) in [(0usize, 0.0), (24, HM2_FLAG_CUTOUT), (48, HM2_FLAG_WATER)] {
+        for (block, expected_flags) in [(0usize, 0.0), (24, HM2_FLAG_CUTOUT), (48, HM2_FLAG_WATER)]
+        {
             let base = block * FLOATS_PER_VERTEX;
             assert_eq!(mesh.vertices[base + 12], 1.0);
             assert_eq!(mesh.vertices[base + 13], expected_flags);
@@ -1944,15 +2106,26 @@ mod tests {
             assert!((10.0..=15.0).contains(&x));
         }
         assert_eq!(mesh.vertices[13], 0.0);
-        assert_eq!(mesh.vertices[mesh.indices[op_end] as usize * FLOATS_PER_VERTEX + 13], HM2_FLAG_CUTOUT);
-        assert_eq!(mesh.vertices[mesh.indices[cut_end] as usize * FLOATS_PER_VERTEX + 13], HM2_FLAG_WATER);
+        assert_eq!(
+            mesh.vertices[mesh.indices[op_end] as usize * FLOATS_PER_VERTEX + 13],
+            HM2_FLAG_CUTOUT
+        );
+        assert_eq!(
+            mesh.vertices[mesh.indices[cut_end] as usize * FLOATS_PER_VERTEX + 13],
+            HM2_FLAG_WATER
+        );
     }
 
     #[test]
     fn water_depth_shades_shallow_brighter_than_deep_and_preserves_biome_tint() {
         let water_id = 4u16;
         let custom_water_id = 5u16;
-        let mut custom_water = unit_cube_model(custom_water_id, RenderPass::Translucent, false, TintKind::Water);
+        let mut custom_water = unit_cube_model(
+            custom_water_id,
+            RenderPass::Translucent,
+            false,
+            TintKind::Water,
+        );
         custom_water.is_full_cube = false;
         custom_water.cuboids[0].to = [1.0, 0.875, 1.0];
         for face in custom_water.cuboids[0].faces.iter_mut().flatten() {
@@ -2017,7 +2190,11 @@ mod tests {
         let deep12_rgb = find_top_tint(8.0, 9.0, 13.0, 2.0);
         assert!(shallow_rgb[2] > shallow_rgb[1] && shallow_rgb[1] > shallow_rgb[0]);
         assert!(deep8_rgb[2] > deep8_rgb[1] && deep8_rgb[1] > deep8_rgb[0]);
-        assert!(shallow_rgb[0] > deep8_rgb[0] && shallow_rgb[1] > deep8_rgb[1] && shallow_rgb[2] > deep8_rgb[2]);
+        assert!(
+            shallow_rgb[0] > deep8_rgb[0]
+                && shallow_rgb[1] > deep8_rgb[1]
+                && shallow_rgb[2] > deep8_rgb[2]
+        );
         assert!(deep8_rgb[1] > deep12_rgb[1] && deep8_rgb[2] > deep12_rgb[2]);
 
         let custom_shallow = find_top_tint(4.0, 5.0, 12.875, 8.0);
@@ -2110,6 +2287,8 @@ mod tests {
             light_emission: 0,
             tint: TintKind::Grass,
             cuboids: vec![overlay_cuboid, base_cuboid],
+            textures: Vec::new(),
+            triangles: Vec::new(),
         };
         let models = AtlasModelsBin {
             atlas_width: 64,
@@ -2158,7 +2337,8 @@ mod tests {
         let water_id = 3u16;
         let flowing_water_id = 4u16;
 
-        let mut water_model = unit_cube_model(water_id, RenderPass::Translucent, false, TintKind::Water);
+        let mut water_model =
+            unit_cube_model(water_id, RenderPass::Translucent, false, TintKind::Water);
         water_model.is_full_cube = false;
         water_model.cuboids[0].to = [1.0, 0.875, 1.0];
         for face in water_model.cuboids[0].faces.iter_mut().flatten() {
@@ -2340,6 +2520,8 @@ mod tests {
                 rot_angle: 0.0,
                 rot_origin: [0.5, 0.5, 0.5],
             }],
+            textures: Vec::new(),
+            triangles: Vec::new(),
         };
 
         let slab_model = BlockModelDef {
@@ -2367,6 +2549,8 @@ mod tests {
                 rot_angle: 0.0,
                 rot_origin: [0.5, 0.5, 0.5],
             }],
+            textures: Vec::new(),
+            triangles: Vec::new(),
         };
 
         let models = AtlasModelsBin {
@@ -2414,10 +2598,18 @@ mod tests {
             .collect();
         // Zero interior air-box walls or horizontal seam quads at kelp cell (4, 1, 4).
         let interior_kelp_walls = trans_quads_a.iter().filter(|q| {
-            let on_x4 = q.iter().all(|p| (p[0] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
-            let on_x5 = q.iter().all(|p| (p[0] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
-            let on_z4 = q.iter().all(|p| (p[2] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
-            let on_z5 = q.iter().all(|p| (p[2] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
+            let on_x4 = q
+                .iter()
+                .all(|p| (p[0] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
+            let on_x5 = q
+                .iter()
+                .all(|p| (p[0] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[2]));
+            let on_z4 = q
+                .iter()
+                .all(|p| (p[2] - 4.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
+            let on_z5 = q
+                .iter()
+                .all(|p| (p[2] - 5.0).abs() < 1e-4 && (4.0..=5.0).contains(&p[0]));
             let on_y1875 = q.iter().all(|p| {
                 (p[1] - 1.875).abs() < 1e-4
                     && (4.0..=5.0).contains(&p[0])
@@ -2498,9 +2690,9 @@ mod tests {
             assert_eq!(
                 trans_quads_b
                     .iter()
-                    .filter(|q| q.iter().all(|v| {
-                        (v[0] - x_wall).abs() < 1e-4 && (2.0..=3.0).contains(&v[2])
-                    }))
+                    .filter(|q| q
+                        .iter()
+                        .all(|v| { (v[0] - x_wall).abs() < 1e-4 && (2.0..=3.0).contains(&v[2]) }))
                     .count(),
                 0
             );
@@ -2510,7 +2702,8 @@ mod tests {
         let iso_sides: Vec<_> = trans_quads_b
             .iter()
             .filter(|q| {
-                q.iter().all(|v| (9.99..=11.01).contains(&v[0]) && (9.99..=11.01).contains(&v[2]))
+                q.iter()
+                    .all(|v| (9.99..=11.01).contains(&v[0]) && (9.99..=11.01).contains(&v[2]))
             })
             .collect();
         assert_eq!(iso_sides.len(), 5);
@@ -2528,9 +2721,11 @@ mod tests {
             })
             .collect();
         assert_eq!(col_lower_sides.len(), 4);
-        assert!(col_lower_sides
-            .iter()
-            .all(|q| q.iter().any(|v| (v[1] - 2.0).abs() < 1e-4)));
+        assert!(
+            col_lower_sides
+                .iter()
+                .all(|q| q.iter().any(|v| (v[1] - 2.0).abs() < 1e-4))
+        );
     }
 
     #[test]
@@ -2620,6 +2815,8 @@ mod tests {
                     rot_angle: 0.0,
                     rot_origin: [0.5, 0.5, 0.5],
                 }],
+                textures: Vec::new(),
+                triangles: Vec::new(),
             }],
         };
 
@@ -2644,5 +2841,157 @@ mod tests {
         assert!((mesh.bounds[3] - 54.0).abs() < 1e-4);
         assert!((mesh.bounds[4] - 67.0).abs() < 1e-4);
         assert!((mesh.bounds[5] - (-24.75)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn triangle_model_emits_three_vertices_with_absolute_uv() {
+        let gear_id = 4u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: gear_id,
+                pass: RenderPass::Opaque,
+                is_full_cube: false,
+                opaque: false,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: Vec::new(),
+                textures: vec!["demo:block/gear".into()],
+                triangles: vec![ModelTriangle {
+                    pos: [[0.25, 0.25, 0.5], [0.75, 0.25, 0.5], [0.5, 0.75, 0.5]],
+                    uv: [[0.1, 0.2], [0.3, 0.2], [0.2, 0.4]],
+                    tex_id: 0,
+                    tint: false,
+                    cull_face: 255,
+                    normal_axis: 3,
+                    normal_positive: true,
+                }],
+            }],
+        };
+
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, gear_id);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.vertices.len(), 3 * FLOATS_PER_VERTEX);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_eq!(mesh.opaque_index_count, 3);
+        let v0 = &mesh.vertices[..FLOATS_PER_VERTEX];
+        assert!((v0[0] - 4.25).abs() < 1e-4);
+        assert!((v0[3] - 0.1).abs() < 1e-4);
+        assert!((v0[4] - 0.2).abs() < 1e-4);
+        assert_eq!(&v0[5..9], &[0.0, 0.0, 1.0, 1.0]);
+        for c in &v0[9..12] {
+            assert!((c - 0.8).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn flush_triangle_face_is_culled_by_opaque_neighbour() {
+        let gear_id = 4u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: gear_id,
+                pass: RenderPass::Opaque,
+                is_full_cube: false,
+                opaque: false,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: Vec::new(),
+                textures: vec!["demo:block/gear".into()],
+                triangles: vec![ModelTriangle {
+                    pos: [[0.25, 1.0, 0.5], [0.75, 1.0, 0.5], [0.5, 1.0, 0.25]],
+                    uv: [[0.1, 0.2], [0.3, 0.2], [0.2, 0.4]],
+                    tex_id: 0,
+                    tint: false,
+                    cull_face: 1,
+                    normal_axis: 2,
+                    normal_positive: true,
+                }],
+            }],
+        };
+
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, gear_id);
+        set_block(&mut sec, 4, 3, 7, HIDDEN_SOLID_MODEL_ID);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.vertices.len(), 0);
+
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, gear_id);
+        set_block(&mut sec, 4, 4, 7, HIDDEN_SOLID_MODEL_ID);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.vertices.len(), 3 * FLOATS_PER_VERTEX);
+    }
+
+    #[test]
+    fn triangle_outside_cell_culls_against_the_correct_neighbour() {
+        let gear_id = 4u16;
+        let models = AtlasModelsBin {
+            atlas_width: 64,
+            atlas_height: 64,
+            models: vec![BlockModelDef {
+                id: gear_id,
+                pass: RenderPass::Opaque,
+                is_full_cube: false,
+                opaque: false,
+                submerged: false,
+                light_emission: 0,
+                tint: TintKind::None,
+                cuboids: Vec::new(),
+                textures: vec!["demo:block/gear".into()],
+                triangles: vec![ModelTriangle {
+                    pos: [[2.0, 0.25, 0.5], [2.0, 0.75, 0.5], [2.0, 0.5, 0.75]],
+                    uv: [[0.1, 0.2], [0.3, 0.2], [0.2, 0.4]],
+                    tex_id: 0,
+                    tint: false,
+                    cull_face: 5,
+                    normal_axis: 1,
+                    normal_positive: true,
+                }],
+            }],
+        };
+
+        let mut sec = empty_section(0);
+        set_block(&mut sec, 4, 2, 7, gear_id);
+        set_block(&mut sec, 6, 2, 7, HIDDEN_SOLID_MODEL_ID);
+        let mesh = mesh_chunks(
+            &models,
+            &[FilteredChunkShell {
+                cx: 0,
+                cz: 0,
+                min_section: 0,
+                sections: vec![sec],
+            }],
+        );
+        assert_eq!(mesh.vertices.len(), 0);
     }
 }

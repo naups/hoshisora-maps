@@ -1288,27 +1288,16 @@ mod tests {
         blocks.insert(
             "minecraft:chest".into(),
             BlockAppearanceEntry {
-                visual_kind: VisualKind::Vanilla,
-                client_blockstate: None,
-                model_id: None,
                 textures: BTreeMap::from([("all".into(), "minecraft:block/oak_planks".into())]),
-                tint: TintKind::None,
-                light_emission: 0,
                 opaque: false,
-                waterlogged: false,
+                ..Default::default()
             },
         );
         blocks.insert(
             "minecraft:diamond_block".into(),
             BlockAppearanceEntry {
-                visual_kind: VisualKind::Vanilla,
-                client_blockstate: None,
-                model_id: None,
                 textures: BTreeMap::from([("all".into(), "minecraft:block/diamond_block".into())]),
-                tint: TintKind::None,
-                light_emission: 0,
-                opaque: true,
-                waterlogged: false,
+                ..Default::default()
             },
         );
         let manifest = BlockAppearanceManifest {

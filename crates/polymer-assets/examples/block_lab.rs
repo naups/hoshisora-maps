@@ -24,6 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         overlays,
         Some(&manifest),
     )?;
+    let report = registry.build_report();
+    let counts = (
+        report.missing_textures.len(),
+        report.synthesized_particle_cubes.len(),
+        report.fallback_stone_blocks.len(),
+        report.placeholder_blocks.len(),
+        report.obj_triangle_blocks,
+    );
+    let report_json = serde_json::to_vec_pretty(report)?;
     registry.release_build_buffers();
     fs::create_dir_all(output)?;
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
@@ -60,14 +69,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         catalog.values().map(Vec::len).sum::<usize>(),
         manifest.blocks.len()
     );
+    fs::write(output.join("asset-audit-report.json"), report_json)?;
     fs::write(output.join("atlas.webp"), registry.atlas_webp())?;
     fs::write(output.join("catalog.json"), serde_json::to_vec(&catalog)?)?;
     fs::write(output.join("offsets.json"), serde_json::to_vec(&offsets)?)?;
     println!(
-        "{} blocks, {} states, {} distinct models",
+        "{} blocks, {} states, {} distinct models, {} missing textures, {} particle cubes, {} stone fallbacks, {} placeholders, {} OBJ blocks",
         catalog.len(),
         manifest.blocks.len(),
-        offsets.len()
+        offsets.len(),
+        counts.0,
+        counts.1,
+        counts.2,
+        counts.3,
+        counts.4
     );
     Ok(())
 }

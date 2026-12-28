@@ -4,9 +4,9 @@ pub mod model;
 pub mod pack;
 pub mod vanilla;
 
-pub use atlas::AssetRegistry;
+pub use atlas::{AssetRegistry, AtlasBuildReport};
 pub use lut2d::{BiomeColormaps, BlockColorInfo};
-pub use model::{ResolvedCuboid, ResolvedFace, ResolvedModel, resolve_block_model};
+pub use model::{ObjTriangle, ResolvedCuboid, ResolvedFace, ResolvedModel, resolve_block_model};
 pub use pack::{LayeredAssetSource, resolve_asset_path};
 pub use vanilla::ensure_vanilla_assets;
 

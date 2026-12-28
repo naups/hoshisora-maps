@@ -19,6 +19,9 @@ type ManifestEntry = {
   light_emission?: number;
   opaque?: boolean;
   waterlogged?: boolean;
+  render_shape?: string;
+  is_full_cube?: boolean;
+  voxel_bounds?: number[][];
 };
 type Manifest = {
   schema_version?: number;
@@ -29,6 +32,7 @@ type Manifest = {
   blocks: Record<string, ManifestEntry>;
 };
 type Cuboid = { from: [number, number, number]; to: [number, number, number] };
+type Triangle = { pos: [[number, number, number], [number, number, number], [number, number, number]]; uv: [[number, number], [number, number], [number, number]]; tex_id: number; tint: boolean; cull_face: number; normal_axis: number; normal_positive: boolean };
 type Model = {
   id: number;
   pass: string;
@@ -38,6 +42,8 @@ type Model = {
   light_emission: number;
   tint: string;
   cuboids: Cuboid[];
+  textures?: string[];
+  triangles?: Triangle[];
 };
 type Offsets = Record<string, [number, number]>;
 
@@ -135,6 +141,8 @@ function registerTools(server: McpServer) {
         id: model.id,
         pass: model.pass,
         cuboidCount: model.cuboids.length,
+        triangleCount: model.triangles?.length ?? 0,
+        meshTextures: [...new Set((model.triangles ?? []).map((t) => model.textures?.[t.tex_id]).filter((t): t is string => !!t))],
         isFullCube: model.is_full_cube,
         opaque: model.opaque,
         submerged: model.submerged,
@@ -167,7 +175,7 @@ function registerTools(server: McpServer) {
   });
 
   server.registerTool('get_block_style', {
-    description: 'Return visual style metadata: render pass, tint, opacity, waterlogging, and light emission.',
+    description: 'Return visual style metadata: render pass, tint, opacity, waterlogging, light emission, and server render shape.',
     inputSchema: blockInput,
   }, async ({ block_id, state }) => {
     const info = baseInfo(block_id, state);
@@ -181,11 +189,13 @@ function registerTools(server: McpServer) {
       waterlogged: info.manifest?.waterlogged ?? false,
       lightEmission: info.manifest?.light_emission ?? model.light_emission,
       visualKind: info.manifest?.visual_kind ?? null,
+      renderShape: info.manifest?.render_shape ?? null,
+      isFullCube: info.manifest?.is_full_cube ?? model.is_full_cube,
     });
   });
 
   server.registerTool('get_block_size', {
-    description: 'Return model dimensions and cuboid bounds in block units.',
+    description: 'Return model dimensions, cuboid/triangle bounds in block units, and the server voxel bounds when the manifest provides them.',
     inputSchema: blockInput,
   }, async ({ block_id, state }) => {
     const info = baseInfo(block_id, state);
@@ -195,12 +205,18 @@ function registerTools(server: McpServer) {
       cuboid.to.forEach((value, axis) => { box.max[axis] = Math.max(box.max[axis]!, value); });
       return box;
     }, { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+    for (const t of model.triangles ?? []) for (const p of t.pos) p.forEach((value, axis) => {
+      bounds.min[axis] = Math.min(bounds.min[axis]!, value);
+      bounds.max[axis] = Math.max(bounds.max[axis]!, value);
+    });
     return toolResult({
       blockId: block_id,
       state: info.state,
       cuboidCount: model.cuboids.length,
+      triangleCount: model.triangles?.length ?? 0,
       bounds,
       size: bounds.min.map((value, axis) => bounds.max[axis]! - value),
+      voxelBounds: info.manifest?.voxel_bounds ?? null,
     });
   });
 
@@ -217,7 +233,7 @@ function registerTools(server: McpServer) {
     const model = await readModel(info.modelId);
     return toolResult({
       ...info,
-      model: { ...model, cuboidCount: model.cuboids.length },
+      model: { ...model, cuboidCount: model.cuboids.length, triangleCount: model.triangles?.length ?? 0 },
       catalogVariants: findVariants(block_id),
       assets: {
         atlas: assetUrl('/atlas.webp'),
