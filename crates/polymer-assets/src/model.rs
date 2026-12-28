@@ -540,48 +540,85 @@ fn apply_variant(
         cuboids,
         synthesized_from_particle,
     ));
-    if apply.model != "create:block/mechanical_mixer/block" || cuboids.len() == start {
+    if cuboids.len() == start {
         return;
     }
-    // ponytail: fixed idle pose; animation would need live kinetic state, not chunk NBT.
-    let casing_end = cuboids.len();
-    for part in ["pole", "head"] {
-        let model = format!("create:block/mechanical_mixer/{part}");
-        let before = cuboids.len();
-        triangles.extend(resolve_model_chain(
-            source,
-            &model,
-            0,
-            0,
-            cuboids,
-            synthesized_from_particle,
-        ));
-        if cuboids.len() == before {
-            cuboids.truncate(casing_end);
-            return;
+    match apply.model.as_str() {
+        "create:block/mechanical_mixer/block" => {
+            // ponytail: fixed idle pose; animation would need live kinetic state, not chunk NBT.
+            let casing_end = cuboids.len();
+            for part in ["pole", "head"] {
+                let model = format!("create:block/mechanical_mixer/{part}");
+                let before = cuboids.len();
+                triangles.extend(resolve_model_chain(
+                    source,
+                    &model,
+                    0,
+                    0,
+                    cuboids,
+                    synthesized_from_particle,
+                ));
+                if cuboids.len() == before {
+                    cuboids.truncate(casing_end);
+                    return;
+                }
+            }
+            // The shaftless wheel is OBJ-only; the item's gear elements share the partials' origin.
+            let mut item = Vec::new();
+            triangles.extend(resolve_model_chain(
+                source,
+                "create:block/mechanical_mixer/item",
+                0,
+                0,
+                &mut item,
+                synthesized_from_particle,
+            ));
+            cuboids.extend(item.into_iter().filter(|c| {
+                c.faces
+                    .iter()
+                    .flatten()
+                    .any(|face| face.tex_id == "create:block/cogwheel")
+            }));
+            for part in &mut cuboids[casing_end..] {
+                part.from[1] -= 7.0 / 16.0;
+                part.to[1] -= 7.0 / 16.0;
+                part.rot_origin[1] -= 7.0 / 16.0;
+                apply_blockstate_rotation(part, apply.rot_x, apply.rot_y);
+            }
         }
-    }
-    // The shaftless wheel is OBJ-only; the item's gear elements share the partials' origin.
-    let mut item = Vec::new();
-    triangles.extend(resolve_model_chain(
-        source,
-        "create:block/mechanical_mixer/item",
-        0,
-        0,
-        &mut item,
-        synthesized_from_particle,
-    ));
-    cuboids.extend(item.into_iter().filter(|c| {
-        c.faces
-            .iter()
-            .flatten()
-            .any(|face| face.tex_id == "create:block/cogwheel")
-    }));
-    for part in &mut cuboids[casing_end..] {
-        part.from[1] -= 7.0 / 16.0;
-        part.to[1] -= 7.0 / 16.0;
-        part.rot_origin[1] -= 7.0 / 16.0;
-        apply_blockstate_rotation(part, apply.rot_x, apply.rot_y);
+        "create:block/water_wheel/block" => {
+            triangles.extend(resolve_model_chain(
+                source,
+                "create:block/water_wheel/wheel",
+                apply.rot_x,
+                apply.rot_y,
+                cuboids,
+                synthesized_from_particle,
+            ));
+        }
+        "create:block/deployer/horizontal" | "create:block/deployer/vertical" => {
+            let pole_start = cuboids.len();
+            triangles.extend(resolve_model_chain(
+                source,
+                "create:block/deployer/pole",
+                apply.rot_x,
+                apply.rot_y,
+                cuboids,
+                synthesized_from_particle,
+            ));
+            if cuboids.len() == pole_start {
+                return;
+            }
+            triangles.extend(resolve_model_chain(
+                source,
+                "create:block/deployer/hand_pointing",
+                apply.rot_x,
+                apply.rot_y,
+                cuboids,
+                synthesized_from_particle,
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -2555,6 +2592,70 @@ mod tests {
 
         let bench = resolve_block_model(&src, "demo:bench", None).unwrap();
         assert_eq!(bench.cuboids.len(), 1);
+    }
+
+    #[test]
+    fn water_wheel_has_blades() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/create/blockstates/water_wheel.json".into(),
+            br#"{"variants":{"facing=up":{"model":"create:block/water_wheel/block"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/water_wheel/block.json".into(),
+            br#"{"elements":[{"from":[1.95,1,1.95],"to":[14.05,0,14.05],"faces":{"down":{"texture":"demo:block/hub"}}}]}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/water_wheel/wheel.json".into(),
+            br#"{"textures":{"log":"demo:block/log"},"loader":"neoforge:obj","model":"create:models/block/water_wheel/wheel.obj"}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/water_wheel/wheel.obj".into(),
+            b"mtllib wheel.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl log\nf 1/1 2/2 3/3\n".to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/water_wheel/wheel.mtl".into(),
+            b"newmtl log\nmap_Kd #log\n".to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "create:water_wheel[facing=up]", None).unwrap();
+        assert_eq!(model.cuboids.len(), 1);
+        assert!(model.cuboids[0].from[1] <= model.cuboids[0].to[1]);
+        assert_eq!(model.triangles.len(), 1);
+        assert_eq!(model.triangles[0].material, "demo:block/log");
+    }
+
+    #[test]
+    fn deployer_has_hand() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/create/blockstates/deployer.json".into(),
+            br#"{"variants":{"axis_along_first=true,facing=north":{"model":"create:block/deployer/horizontal"}}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/deployer/horizontal.json".into(),
+            br#"{"elements":[{"from":[0,0,0],"to":[16,16,2],"faces":{"north":{"texture":"demo:block/casing"}}}]}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/deployer/pole.json".into(),
+            br#"{"elements":[{"from":[6,6,4],"to":[10,10,12],"faces":{"north":{"texture":"demo:block/pole"}}}]}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/deployer/hand_pointing.json".into(),
+            br#"{"elements":[{"from":[5,5,12],"to":[11,11,14],"faces":{"north":{"texture":"demo:block/hand"}}}]}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(
+            &src,
+            "create:deployer[axis_along_first=true,facing=north]",
+            None,
+        )
+        .unwrap();
+        assert_eq!(model.cuboids.len(), 3);
+        assert_eq!(
+            model.cuboids[2].faces[FACE_NORTH].as_ref().unwrap().tex_id,
+            "demo:block/hand"
+        );
     }
 
     #[test]
