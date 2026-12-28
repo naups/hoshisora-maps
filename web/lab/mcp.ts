@@ -258,18 +258,41 @@ export function createMcpServer(): McpServer {
 const publicBaseUrl = (Bun.env.MCP_PUBLIC_BASE_URL ?? 'https://block.gapin.my.id').replace(/\/$/, '');
 const assetUrl = (path: string) => `${publicBaseUrl}${path}`;
 const allowedHosts = (Bun.env.MCP_ALLOWED_HOSTS ?? 'block.gapin.my.id,localhost,127.0.0.1').split(',').map((host) => host.trim());
-const allowedOrigins = (Bun.env.MCP_ALLOWED_ORIGINS ?? 'https://block.gapin.my.id').split(',').map((origin) => origin.trim());
+const allowedOrigins = (Bun.env.MCP_ALLOWED_ORIGINS ?? 'block.gapin.my.id,localhost,127.0.0.1,[::1]').split(',').map((origin) => {
+  const value = origin.trim();
+  return value.includes('://') ? new URL(value).hostname : value;
+});
 
 export async function handleMcpRequest(request: Request): Promise<Response> {
   const hostError = hostHeaderValidationResponse(request, allowedHosts);
   if (hostError) return hostError;
   const originError = originValidationResponse(request, allowedOrigins);
   if (originError) return originError;
+  const origin = request.headers.get('origin');
+  const cors: Record<string, string> = origin ? {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+    Vary: 'Origin',
+  } : {};
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...cors,
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept, MCP-Protocol-Version, MCP-Session-Id, Last-Event-ID',
+      },
+    });
+  }
   const server = createMcpServer();
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
   });
   await server.connect(transport);
-  return transport.handleRequest(request);
+  const response = await transport.handleRequest(request);
+  if (!origin) return response;
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
