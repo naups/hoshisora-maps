@@ -58,12 +58,7 @@ const data: LabData = {
 
 async function loadManifest(): Promise<Manifest | null> {
   const configured = Bun.env.BLOCK_MANIFEST_PATH;
-  const candidates = configured
-    ? [configured]
-    : [
-        join(dir, 'manifest.json'),
-        '/home/nnaup/Server/Game/MinecraftBaru/world/hoshisora-maps-manifest.json',
-      ];
+  const candidates = configured ? [configured] : [join(dir, 'manifest.json')];
   for (const path of candidates) {
     const file = Bun.file(path);
     if (await file.exists()) return file.json();
