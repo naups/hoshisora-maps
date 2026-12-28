@@ -13,10 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [manifest, vanilla, pack, mods, output, overlays @ ..] = paths.as_slice() else {
         return Err("expected MANIFEST VANILLA_DIR PACK MODS_DIR OUTPUT [OVERLAYS_DIR]".into());
     };
-    let mut manifest: BlockAppearanceManifest = serde_json::from_slice(&fs::read(manifest)?)?;
-    manifest
-        .blocks
-        .retain(|key, _| !key.starts_with("minecraft:"));
+    let manifest: BlockAppearanceManifest = serde_json::from_slice(&fs::read(manifest)?)?;
     let mut registry = AssetRegistry::build_with_sources(
         Some(vanilla),
         Some(pack),

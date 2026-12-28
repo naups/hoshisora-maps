@@ -98,6 +98,19 @@ async function readModel(modelId: number): Promise<Model> {
   return data.models.slice(range[0], range[1]).json();
 }
 
+function modelBounds(model: Model) {
+  const bounds: { min: [number, number, number]; max: [number, number, number] } = model.cuboids.reduce((box, cuboid) => {
+    cuboid.from.forEach((value, axis) => { box.min[axis] = Math.min(box.min[axis]!, value); });
+    cuboid.to.forEach((value, axis) => { box.max[axis] = Math.max(box.max[axis]!, value); });
+    return box;
+  }, { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
+  for (const t of model.triangles ?? []) for (const p of t.pos) p.forEach((value, axis) => {
+    bounds.min[axis] = Math.min(bounds.min[axis]!, value);
+    bounds.max[axis] = Math.max(bounds.max[axis]!, value);
+  });
+  return bounds;
+}
+
 function manifestFor(blockId: string, state: string): [string, ManifestEntry] | undefined {
   const manifest = data.manifest?.blocks;
   if (!manifest) return undefined;
@@ -130,13 +143,33 @@ function sourceInfo(blockId: string, state?: string) {
 function registerTools(server: McpServer) {
   const blockInput = z.object({ block_id: z.string().min(1), state: z.string().optional() });
   server.registerTool('analyze_block', {
-    description: 'Resolve a block and state into its model, geometry summary, render pass, tint, lighting, source metadata, and asset URLs.',
+    description: 'Resolve a block and state into its model, geometry summary and diagnostics, render pass, tint, lighting, source metadata, and asset URLs.',
     inputSchema: blockInput,
   }, async ({ block_id, state }) => {
     const info = baseInfo(block_id, state);
     const model = await readModel(info.modelId);
+    const hasInvertedBounds = model.cuboids.some((cuboid) => cuboid.from.some((value, axis) => value > cuboid.to[axis]!));
+    const boundsSummary: Record<string, { size: [number, number, number]; cuboidCount: number; triangleCount: number }> = {};
+    const models = new Map<number, Model>([[info.modelId, model]]);
+    for (const [variantState, variantModelId] of findVariants(block_id)) {
+      let variant = models.get(variantModelId);
+      if (!variant) {
+        variant = await readModel(variantModelId);
+        models.set(variantModelId, variant);
+      }
+      const bounds = modelBounds(variant);
+      const triangleCount = variant.triangles?.length ?? 0;
+      const size: [number, number, number] = variant.cuboids.length || triangleCount
+        ? [bounds.max[0]! - bounds.min[0]!, bounds.max[1]! - bounds.min[1]!, bounds.max[2]! - bounds.min[2]!]
+        : [0, 0, 0];
+      boundsSummary[variantState] = { size, cuboidCount: variant.cuboids.length, triangleCount };
+    }
     return toolResult({
       ...info,
+      hasInvertedBounds,
+      isFallbackStone: info.status === 'missing',
+      isPlaceholder: info.status === 'missing',
+      boundsSummary,
       model: {
         id: model.id,
         pass: model.pass,
@@ -200,15 +233,7 @@ function registerTools(server: McpServer) {
   }, async ({ block_id, state }) => {
     const info = baseInfo(block_id, state);
     const model = await readModel(info.modelId);
-    const bounds: { min: [number, number, number]; max: [number, number, number] } = model.cuboids.reduce((box, cuboid) => {
-      cuboid.from.forEach((value, axis) => { box.min[axis] = Math.min(box.min[axis]!, value); });
-      cuboid.to.forEach((value, axis) => { box.max[axis] = Math.max(box.max[axis]!, value); });
-      return box;
-    }, { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] });
-    for (const t of model.triangles ?? []) for (const p of t.pos) p.forEach((value, axis) => {
-      bounds.min[axis] = Math.min(bounds.min[axis]!, value);
-      bounds.max[axis] = Math.max(bounds.max[axis]!, value);
-    });
+    const bounds = modelBounds(model);
     return toolResult({
       blockId: block_id,
       state: info.state,
@@ -231,10 +256,12 @@ function registerTools(server: McpServer) {
   }, async ({ block_id, state }) => {
     const info = baseInfo(block_id, state);
     const model = await readModel(info.modelId);
+    const variants = findVariants(block_id);
     return toolResult({
       ...info,
       model: { ...model, cuboidCount: model.cuboids.length, triangleCount: model.triangles?.length ?? 0 },
-      catalogVariants: findVariants(block_id),
+      states: variants.map(([variantState, variantModelId, variantStatus]) => ({ state: variantState, modelId: variantModelId, status: variantStatus })),
+      catalogVariants: variants,
       assets: {
         atlas: assetUrl('/atlas.webp'),
         model: assetUrl(`/api/model/${info.modelId}`),
@@ -244,12 +271,15 @@ function registerTools(server: McpServer) {
   });
 
   server.registerTool('list_blocks', {
-    description: 'List block IDs matching an optional namespace or search query.',
-    inputSchema: z.object({ query: z.string().optional(), limit: z.number().int().min(1).max(500).default(100) }),
-  }, async ({ query, limit }) => {
+    description: 'List block IDs matching an optional namespace prefix (e.g. minecraft, create) and search query.',
+    inputSchema: z.object({ query: z.string().optional(), namespace: z.string().optional(), limit: z.number().int().min(1).max(500).default(100) }),
+  }, async ({ query, namespace, limit }) => {
+    const prefix = namespace ? `${namespace.replace(/:$/, '')}:` : undefined;
     const needle = query?.toLowerCase();
-    const blocks = Object.keys(data.catalog).filter((id) => !needle || id.toLowerCase().includes(needle)).slice(0, limit);
-    return toolResult({ query: query ?? null, count: blocks.length, blocks });
+    const blocks = Object.keys(data.catalog)
+      .filter((id) => (!prefix || id.startsWith(prefix)) && (!needle || id.toLowerCase().includes(needle)))
+      .slice(0, limit);
+    return toolResult({ query: query ?? null, namespace: namespace ?? null, count: blocks.length, blocks });
   });
 
   server.registerTool('render_assembly', {
