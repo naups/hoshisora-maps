@@ -820,10 +820,12 @@ fn collect_candidate_keys(
 ) -> Vec<String> {
     let mut core_keys = BTreeSet::new();
     let mut blockstate_bases = BTreeSet::new();
+    let mut manifest_bases = BTreeSet::new();
 
     for key in manifest_blocks.keys() {
         let (base, _) = parse_canonical_key(key);
         blockstate_bases.insert(base.to_string());
+        manifest_bases.insert(base.to_string());
         core_keys.insert(key.clone());
     }
 
@@ -859,7 +861,9 @@ fn collect_candidate_keys(
                 let block_id = format!("minecraft:{name}");
                 blockstate_bases.insert(block_id.clone());
                 core_keys.insert(block_id.clone());
-                seed_waterlogged_variants(&block_id, &mut core_keys);
+                if !manifest_bases.contains(&block_id) {
+                    seed_waterlogged_variants(&block_id, &mut core_keys);
+                }
                 if has_manifest {
                     continue;
                 }
@@ -883,7 +887,9 @@ fn collect_candidate_keys(
     for &common in COMMON_VANILLA_BLOCKS {
         blockstate_bases.insert(common.to_string());
         core_keys.insert(common.to_string());
-        seed_waterlogged_variants(common, &mut core_keys);
+        if !manifest_bases.contains(common) {
+            seed_waterlogged_variants(common, &mut core_keys);
+        }
     }
 
     // Vanilla chest variants live in the entity renderer, not in blockstates/chest.json.
@@ -2525,6 +2531,36 @@ mod tests {
             encode_model_def_for_dedup(&base),
             encode_model_def_for_dedup(&tweaked)
         );
+    }
+
+    #[test]
+    fn collect_candidate_keys_skips_waterlogged_seed_when_manifest_covers_block() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_seed_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("assets/minecraft/blockstates")).unwrap();
+        std::fs::write(
+            tmp.join("assets/minecraft/blockstates/oak_trapdoor.json"),
+            br#"{"variants":{"facing=north,half=bottom,open=false":{"model":"minecraft:block/oak_trapdoor_bottom"}}}"#,
+        )
+        .unwrap();
+        let src = LayeredAssetSource::from_overlay_map(HashMap::new(), Some(&tmp));
+        let mut manifest_blocks = BTreeMap::new();
+        manifest_blocks.insert(
+            "minecraft:oak_trapdoor[facing=north,half=bottom,open=false]".into(),
+            BlockAppearanceEntry::default(),
+        );
+        let keys = collect_candidate_keys(&src, &manifest_blocks);
+        assert!(
+            keys.contains(&"minecraft:oak_trapdoor[facing=north,half=bottom,open=false]".into())
+        );
+        assert!(!keys.contains(&"minecraft:oak_trapdoor[waterlogged=true]".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

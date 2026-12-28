@@ -1485,6 +1485,11 @@ fn resolve_texture_ref(
             force_translucent |= entry.force_translucent;
             cur = entry.value.trim();
         } else {
+            if let Some(entry) = textures.get(cur) {
+                force_translucent |= entry.force_translucent;
+                cur = entry.value.trim();
+                continue;
+            }
             if matches!(cur, "0" | "all") {
                 return None;
             }
@@ -3222,6 +3227,32 @@ mod tests {
         assert_eq!(
             resolve_texture_ref("#planks", &textures).unwrap().0,
             "minecraft:block/spruce_planks"
+        );
+    }
+
+    #[test]
+    fn bare_texture_name_resolves_from_textures_map() {
+        let textures = HashMap::from([(
+            "all".into(),
+            TextureEntry {
+                value: "demo:block/heavy_core".into(),
+                force_translucent: false,
+            },
+        )]);
+        assert_eq!(
+            resolve_texture_ref("all", &textures).unwrap().0,
+            "demo:block/heavy_core"
+        );
+        assert!(resolve_texture_ref("all", &HashMap::new()).is_none());
+        assert!(resolve_texture_ref("0", &HashMap::new()).is_none());
+        let el = serde_json::json!({
+            "from": [4, 0, 4], "to": [12, 8, 12],
+            "faces": {"north": {"texture": "all"}}
+        });
+        let c = parse_element(&el, &textures).unwrap();
+        assert_eq!(
+            c.faces[FACE_NORTH].as_ref().unwrap().tex_id,
+            "demo:block/heavy_core"
         );
     }
 

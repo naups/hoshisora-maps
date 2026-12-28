@@ -104,7 +104,7 @@ impl LayeredAssetSource {
     #[must_use]
     pub fn read_json(&self, rel_path: &str) -> Option<serde_json::Value> {
         let bytes = self.read_bytes(rel_path)?;
-        serde_json::from_slice(bytes.as_ref()).ok()
+        parse_json_bytes(bytes.as_ref())
     }
 
     /// Reads JSON directly from the base vanilla directory, bypassing any overlay pack.
@@ -113,7 +113,7 @@ impl LayeredAssetSource {
         let clean = sanitize_rel_path(rel_path)?;
         let dir = self.vanilla_dir.as_ref()?;
         let bytes = std::fs::read(dir.join(clean)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        parse_json_bytes(&bytes)
     }
 
     #[must_use]
@@ -148,6 +148,11 @@ impl LayeredAssetSource {
     pub fn vanilla_dir(&self) -> Option<&Path> {
         self.vanilla_dir.as_deref()
     }
+}
+
+fn parse_json_bytes(bytes: &[u8]) -> Option<serde_json::Value> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    serde_json::from_slice(bytes).ok()
 }
 
 fn is_mod_block_asset(key: &str) -> bool {
@@ -350,6 +355,19 @@ mod tests {
             resolve_asset_path("textures", "item/furniture/benches/acacia_bench.png", "png"),
             "assets/minecraft/textures/item/furniture/benches/acacia_bench.png"
         );
+    }
+
+    #[test]
+    fn read_json_strips_utf8_bom() {
+        let src = LayeredAssetSource::from_overlay_map(
+            HashMap::from([(
+                "assets/demo/models/block/bom.json".into(),
+                b"\xEF\xBB\xBF{\"value\":7}".to_vec(),
+            )]),
+            None,
+        );
+        let parsed = src.read_json("assets/demo/models/block/bom.json").unwrap();
+        assert_eq!(parsed["value"], 7);
     }
 
     #[test]
