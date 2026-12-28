@@ -28,6 +28,8 @@ pub enum AssetError {
     Protocol(#[from] hoshisora_protocol::ProtocolError),
     #[error("missing asset: {0}")]
     MissingAsset(String),
+    #[error("model limit reached: {0}")]
+    ModelLimit(String),
 }
 
 impl From<reqwest::Error> for AssetError {

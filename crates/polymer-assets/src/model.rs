@@ -191,6 +191,7 @@ fn resolve_block_model_inner(
             source,
             model_ref,
             &props,
+            0,
             rot_y,
             &mut cuboids,
             &mut triangles,
@@ -210,6 +211,7 @@ fn resolve_block_model_inner(
             source,
             &item_candidates,
             &props,
+            0,
             rot_y,
             &mut cuboids,
             &mut triangles,
@@ -335,6 +337,7 @@ fn resolve_item_candidates(
     source: &LayeredAssetSource,
     candidates: &[String],
     props: &BTreeMap<String, String>,
+    rot_x: i32,
     rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
     triangles: &mut Vec<obj::ObjTriangle>,
@@ -348,13 +351,13 @@ fn resolve_item_candidates(
                 triangles.extend(resolve_model_chain(
                     source,
                     &r,
-                    0,
+                    rot_x,
                     rot_y,
                     out,
                     synthesized_from_particle,
                 ));
             }
-            if !out.is_empty() {
+            if !out.is_empty() || !triangles.is_empty() {
                 return true;
             }
         }
@@ -409,6 +412,7 @@ fn resolve_model_or_item_ref(
     source: &LayeredAssetSource,
     model_ref: &str,
     props: &BTreeMap<String, String>,
+    rot_x: i32,
     rot_y: i32,
     out: &mut Vec<ResolvedCuboid>,
     triangles: &mut Vec<obj::ObjTriangle>,
@@ -419,7 +423,7 @@ fn resolve_model_or_item_ref(
         triangles.extend(resolve_model_chain(
             source,
             model_ref,
-            0,
+            rot_x,
             rot_y,
             out,
             synthesized_from_particle,
@@ -439,6 +443,7 @@ fn resolve_model_or_item_ref(
         source,
         &item_candidates,
         props,
+        rot_x,
         rot_y,
         out,
         triangles,
@@ -451,7 +456,7 @@ fn resolve_model_or_item_ref(
     triangles.extend(resolve_model_chain(
         source,
         model_ref,
-        0,
+        rot_x,
         rot_y,
         out,
         synthesized_from_particle,
@@ -1373,9 +1378,17 @@ fn parse_element(el: &Value, textures: &HashMap<String, TextureEntry>) -> Option
 
     let (rot_axis, rot_angle, rot_origin) = parse_element_rotation(el.get("rotation"));
 
+    let mut from = [from[0] / 16.0, from[1] / 16.0, from[2] / 16.0];
+    let mut to = [to[0] / 16.0, to[1] / 16.0, to[2] / 16.0];
+    for axis in 0..3 {
+        if from[axis] > to[axis] {
+            std::mem::swap(&mut from[axis], &mut to[axis]);
+        }
+    }
+
     Some(ResolvedCuboid {
-        from: [from[0] / 16.0, from[1] / 16.0, from[2] / 16.0],
-        to: [to[0] / 16.0, to[1] / 16.0, to[2] / 16.0],
+        from,
+        to,
         faces,
         rot_axis,
         rot_angle,
@@ -1477,6 +1490,11 @@ pub fn apply_blockstate_rotation(cuboid: &mut ResolvedCuboid, rot_x: i32, rot_y:
     }
     for _ in 0..steps_y {
         rotate_cuboid_y90(cuboid);
+    }
+    for axis in 0..3 {
+        if cuboid.from[axis] > cuboid.to[axis] {
+            std::mem::swap(&mut cuboid.from[axis], &mut cuboid.to[axis]);
+        }
     }
 }
 
@@ -2294,18 +2312,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blockstate_rotations_preserve_reversed_element_extents() {
+    fn parse_element_normalizes_inverted_bounds() {
+        let el = serde_json::json!({
+            "from": [16, 16, 16], "to": [0, 0, 0],
+            "faces": {"up": {"texture": "demo:block/grid"}}
+        });
+        let c = parse_element(&el, &HashMap::new()).unwrap();
+        assert_eq!(c.from, [0.0, 0.0, 0.0]);
+        assert_eq!(c.to, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn blockstate_rotations_keep_normalized_element_extents() {
         let el = serde_json::json!({
             "from": [2, 16, 2], "to": [14, 2, 14],
             "faces": {"up": {"texture": "demo:block/grid"}}
         });
         let mut c = parse_element(&el, &HashMap::new()).unwrap();
+        for axis in 0..3 {
+            assert!(c.from[axis] <= c.to[axis]);
+        }
         let original = c.clone();
         apply_blockstate_rotation(&mut c, 0, 90);
         assert_eq!(c.from, original.from);
         assert_eq!(c.to, original.to);
         apply_blockstate_rotation(&mut c, 90, 0);
-        assert!(c.from[2] > c.to[2]);
+        for axis in 0..3 {
+            assert!(c.from[axis] <= c.to[axis]);
+        }
         assert!(c.faces[FACE_NORTH].is_some());
         apply_blockstate_rotation(&mut c, 270, 270);
         assert_eq!(c, original);
@@ -2423,6 +2457,32 @@ mod tests {
         assert_eq!(east_face.tex_id, "demo:block/stove_front_on");
         assert_eq!(east_face.cull_face, FACE_EAST as u8);
         assert_eq!(east.top_texture.as_deref(), Some("demo:block/stove_top_on"));
+    }
+
+    #[test]
+    fn obj_only_item_wrapper_resolves_as_success() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/demo/items/block/gear.json".into(),
+            br#"{"model":{"type":"minecraft:model","model":"demo:block/gear"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/gear.json".into(),
+            br#"{"textures":{"0":"demo:block/gear"},"loader":"neoforge:obj","model":"demo:models/block/gear.obj"}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/gear.obj".into(),
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n".to_vec(),
+        );
+        overlay.insert(
+            "assets/demo/models/block/gear.mtl".into(),
+            b"newmtl 0\nmap_Kd #0\n".to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let model = resolve_block_model(&src, "demo:gear", None).unwrap();
+        assert!(model.cuboids.is_empty());
+        assert_eq!(model.triangles.len(), 1);
+        assert_eq!(model.triangles[0].material, "demo:block/gear");
     }
 
     #[test]

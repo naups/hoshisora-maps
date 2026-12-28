@@ -360,8 +360,10 @@ impl AssetRegistry {
                 continue;
             }
             if models.len() >= usize::from(HIDDEN_SOLID_MODEL_ID) {
-                tracing::warn!("model limit reached (65534); skipping remaining states");
-                break;
+                tracing::error!("model limit reached (65534)");
+                return Err(AssetError::ModelLimit(
+                    "65534 models exceeded; refusing to skip remaining blockstates".to_string(),
+                ));
             }
             let id = models.len() as u16;
             register_key_id(&mut key_to_id, key, id);
@@ -602,6 +604,7 @@ impl AssetRegistry {
     /// Looks up a blockstate's `model_id`, falling back to stripping `[...]` properties and then to fallback ID.
     #[must_use]
     pub fn lookup_id(&self, canonical_key: &str) -> u16 {
+        const GEOMETRIC_PROPS: &[&str] = &["axis", "facing", "part", "half", "pointing", "shape"];
         if let Some(&id) = self.key_to_id.get(canonical_key) {
             return id;
         }
@@ -630,6 +633,18 @@ impl AssetRegistry {
             if let Some(&id) = self.key_to_id.get(&dry_key) {
                 return id;
             }
+        }
+        let stripped = format_key_from_parts(
+            base_id,
+            props
+                .iter()
+                .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if stripped != canon
+            && let Some(&id) = self.key_to_id.get(&stripped)
+        {
+            return id;
         }
         if let Some(&id) = self.key_to_id.get(base_id) {
             return id;
@@ -973,11 +988,20 @@ fn register_key_id(key_to_id: &mut HashMap<String, u16>, key: String, id: u16) {
 }
 
 fn format_key_without_prop(base_id: &str, props: &BTreeMap<String, String>, omit: &str) -> String {
-    let remaining: Vec<(&str, &str)> = props
-        .iter()
-        .filter(|(k, _)| k.as_str() != omit)
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    format_key_from_parts(
+        base_id,
+        props
+            .iter()
+            .filter(|(k, _)| k.as_str() != omit)
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+}
+
+fn format_key_from_parts<'a>(
+    base_id: &str,
+    remaining: impl Iterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let remaining: Vec<_> = remaining.collect();
     if remaining.is_empty() {
         return base_id.to_string();
     }
@@ -1549,6 +1573,10 @@ fn tint_tag_rgb(tint: TintKind) -> (u8, u32) {
     }
 }
 
+fn quantize_dedup(v: f32) -> i32 {
+    (v * 4096.0).round() as i32
+}
+
 /// Mirrors `AtlasModelsBin::encode`'s per-model layout with a disposable id.
 fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + m.cuboids.len() * 64);
@@ -1564,15 +1592,15 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
     out.extend_from_slice(&cub_len.to_le_bytes());
     for c in &m.cuboids {
         for f in c.from {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
         for f in c.to {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
         out.push(c.rot_axis);
         out.extend_from_slice(&c.rot_angle.to_le_bytes());
         for f in c.rot_origin {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
         let mut mask = 0u8;
         for (i, face) in c.faces.iter().enumerate() {
@@ -1582,10 +1610,10 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
         }
         out.push(mask);
         for face in c.faces.iter().flatten() {
-            out.extend_from_slice(&face.u0.to_le_bytes());
-            out.extend_from_slice(&face.v0.to_le_bytes());
-            out.extend_from_slice(&face.u1.to_le_bytes());
-            out.extend_from_slice(&face.v1.to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(face.u0).to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(face.v0).to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(face.u1).to_le_bytes());
+            out.extend_from_slice(&quantize_dedup(face.v1).to_le_bytes());
             out.push(face.tint as u8);
             out.push(face.cull_face);
         }
@@ -1603,12 +1631,12 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
     for triangle in &m.triangles {
         for p in triangle.pos {
             for value in p {
-                out.extend_from_slice(&value.to_le_bytes());
+                out.extend_from_slice(&quantize_dedup(value).to_le_bytes());
             }
         }
         for uv in triangle.uv {
             for value in uv {
-                out.extend_from_slice(&value.to_le_bytes());
+                out.extend_from_slice(&quantize_dedup(value).to_le_bytes());
             }
         }
         out.extend_from_slice(&triangle.tex_id.to_le_bytes());
@@ -2411,6 +2439,92 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lookup_id_preserves_axis_on_extra_prop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_lookup_axis_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pack = tmp.join("pack.zip");
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (axis, rgb) in [("x", [200, 40, 10, 255]), ("y", [20, 180, 60, 255])] {
+            let png = encode_rgba_png(&RgbaImage::from_pixel(16, 16, Rgba(rgb)));
+            zw.start_file(format!("assets/demo/textures/block/log_{axis}.png"), opts)
+                .unwrap();
+            zw.write_all(&png).unwrap();
+            zw.start_file(format!("assets/demo/models/block/log_{axis}.json"), opts)
+                .unwrap();
+            zw.write_all(
+                format!(
+                    r#"{{"elements":[{{"from":[0,0,0],"to":[16,16,16],"faces":{{"up":{{"texture":"demo:block/log_{axis}"}}}}}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        }
+        zw.start_file("assets/demo/blockstates/log.json", opts)
+            .unwrap();
+        zw.write_all(
+            br#"{"variants":{"axis=x":{"model":"demo:block/log_x"},"axis=y":{"model":"demo:block/log_y"}}}"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+        let registry = AssetRegistry::build(None, Some(&pack), None).unwrap();
+        let x_id = registry.lookup_id("demo:log[axis=x]");
+        let y_id = registry.lookup_id("demo:log[axis=y]");
+        assert_ne!(x_id, y_id);
+        assert_ne!(x_id, registry.fallback_model_id);
+        assert_ne!(y_id, registry.fallback_model_id);
+        assert_eq!(registry.lookup_id("demo:log[axis=y,unused=1]"), y_id);
+        assert_eq!(registry.lookup_id("demo:log[axis=x,unused=1]"), x_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dedup_key_quantizes_near_identical_geometry() {
+        let face = FaceUv {
+            u0: 1.0 / 4096.0,
+            v0: 0.0,
+            u1: 2.0,
+            v1: 2.0,
+            tint: false,
+            cull_face: 255,
+        };
+        let base = BlockModelDef {
+            id: 2,
+            pass: RenderPass::Opaque,
+            is_full_cube: false,
+            opaque: true,
+            submerged: false,
+            light_emission: 0,
+            tint: TintKind::None,
+            cuboids: vec![ModelCuboid {
+                from: [0.0, -0.0, 0.25 + 1.0 / 16384.0],
+                to: [1.0, 1.0, 1.0],
+                faces: [Some(face); 6],
+                rot_axis: 0,
+                rot_angle: 0.0,
+                rot_origin: [0.5, 0.5, 0.5],
+            }],
+            textures: Vec::new(),
+            triangles: Vec::new(),
+        };
+        let mut tweaked = base.clone();
+        tweaked.cuboids[0].from[2] = 0.25;
+        tweaked.id = 9;
+        assert_eq!(
+            encode_model_def_for_dedup(&base),
+            encode_model_def_for_dedup(&tweaked)
+        );
     }
 
     #[test]
