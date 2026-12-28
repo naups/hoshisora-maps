@@ -10,10 +10,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 
 public final class CompanionTests {
     public static void main(String[] args) throws IOException {
@@ -24,6 +29,7 @@ public final class CompanionTests {
         testPrivacyFilterOptOutPersistence();
         testPrivacyFilterReflectionSafety();
         testMarkerHexColorValidation();
+        testManifestStateSelection();
         System.out.println("All companion-mod unit tests passed.");
     }
 
@@ -142,5 +148,74 @@ public final class CompanionTests {
         assert HoshisoraMapsMod.validateHexColor("#12345") == null;
         assert HoshisoraMapsMod.validateHexColor("#12345g") == null;
         assert HoshisoraMapsMod.validateHexColor(null) == null;
+    }
+
+    private static void testManifestStateSelection() {
+        Function<String, List<String>> geometric = state -> {
+            List<String> values = new ArrayList<>();
+            for (String prop : state.split(",")) {
+                if (prop.startsWith("facing=") || prop.startsWith("half=") || prop.startsWith("shape=")) {
+                    values.add(prop);
+                }
+            }
+            values.sort(Comparator.naturalOrder());
+            return values;
+        };
+
+        String[] facings = {"north", "south", "west", "east"};
+        String[] halves = {"top", "bottom"};
+        String[] shapes = {"straight", "inner_left", "inner_right", "outer_left", "outer_right"};
+        List<String> stairs = new ArrayList<>();
+        for (String facing : facings) {
+            for (String half : halves) {
+                for (String shape : shapes) {
+                    for (String waterlogged : new String[]{"true", "false"}) {
+                        stairs.add("facing=" + facing + ",half=" + half + ",shape=" + shape + ",waterlogged=" + waterlogged);
+                    }
+                }
+            }
+        }
+        String stairsDefault = "facing=north,half=bottom,shape=straight,waterlogged=false";
+        assert stairs.contains(stairsDefault);
+
+        List<String> selectedStairs = ManifestExporter.selectStates(stairs, stairsDefault, geometric);
+        assert selectedStairs.size() == 64;
+        assert selectedStairs.get(0).equals(stairsDefault);
+        assert new HashSet<>(selectedStairs).size() == selectedStairs.size();
+        Set<List<String>> selectedTuples = new HashSet<>();
+        for (String state : selectedStairs) {
+            selectedTuples.add(geometric.apply(state));
+        }
+        for (String facing : facings) {
+            for (String half : halves) {
+                for (String shape : shapes) {
+                    List<String> tuple = new ArrayList<>(List.of("facing=" + facing, "half=" + half, "shape=" + shape));
+                    tuple.sort(Comparator.naturalOrder());
+                    assert selectedTuples.contains(tuple);
+                }
+            }
+        }
+
+        List<String> notes = new ArrayList<>();
+        for (int i = 0; i < 1350; i++) {
+            notes.add("note=" + i);
+        }
+        List<String> selectedNotes = ManifestExporter.selectStates(notes, notes.get(0), state -> List.of());
+        assert selectedNotes.size() == 64;
+        assert selectedNotes.get(0).equals(notes.get(0));
+        assert new HashSet<>(selectedNotes).size() == selectedNotes.size();
+
+        List<String> combinations = new ArrayList<>();
+        for (int i = 0; i < 9; i++) {
+            for (int j = 0; j < 9; j++) {
+                for (int k = 0; k < 9; k++) {
+                    combinations.add("facing=" + i + ",half=" + j + ",shape=" + k);
+                }
+            }
+        }
+        List<String> selectedCombinations = ManifestExporter.selectStates(combinations, combinations.get(0), geometric);
+        assert selectedCombinations.size() == 128;
+        assert selectedCombinations.get(0).equals(combinations.get(0));
+        assert new HashSet<>(selectedCombinations).size() == selectedCombinations.size();
     }
 }

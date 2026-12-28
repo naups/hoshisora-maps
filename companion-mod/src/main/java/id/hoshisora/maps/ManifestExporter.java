@@ -41,8 +41,11 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Exports {@code world/hoshisora-maps-manifest.json} matching {@code BlockAppearanceManifest}.
@@ -50,7 +53,11 @@ import java.util.Map;
 public final class ManifestExporter {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final int VANILLA_STATE_THRESHOLD = 64;
-    private static final int VANILLA_STATE_SAMPLE_CAP = 16;
+    private static final int SELECTED_STATE_CAP = 64;
+    private static final int MAX_SELECTED_STATES = 128;
+    private static final Set<String> GEOMETRIC_PROPS = Set.of(
+        "axis", "facing", "part", "half", "shape", "type", "pointing", "axis_along_first"
+    );
 
     private ManifestExporter() {}
 
@@ -114,20 +121,73 @@ public final class ManifestExporter {
         if (isPolymer || all.size() <= VANILLA_STATE_THRESHOLD) {
             return all;
         }
-        List<BlockState> selected = new ArrayList<>(VANILLA_STATE_SAMPLE_CAP + 1);
-        BlockState def = block.defaultBlockState();
+        return selectStates(all, block.defaultBlockState(), ManifestExporter::geometricValues);
+    }
+
+    static <T> List<T> selectStates(List<T> all, T def, Function<T, List<String>> geometricValues) {
+        List<T> selected = new ArrayList<>(SELECTED_STATE_CAP);
+        Set<T> selectedSet = new HashSet<>();
+        Set<List<String>> seenTuples = new HashSet<>();
+        Set<String> seenValues = new HashSet<>();
+
         selected.add(def);
-        int added = 0;
-        for (BlockState candidate : all) {
-            if (candidate == def) {
+        selectedSet.add(def);
+        List<String> defTuple = geometricValues.apply(def);
+        seenTuples.add(defTuple);
+        seenValues.addAll(defTuple);
+
+        // Cover every distinct geometric property value before combination diversity.
+        for (T candidate : all) {
+            if (selected.size() >= MAX_SELECTED_STATES) {
+                break;
+            }
+            if (selectedSet.contains(candidate)) {
                 continue;
             }
-            selected.add(candidate);
-            if (++added >= VANILLA_STATE_SAMPLE_CAP) {
+            List<String> tuple = geometricValues.apply(candidate);
+            if (!seenValues.containsAll(tuple)) {
+                selected.add(candidate);
+                selectedSet.add(candidate);
+                seenTuples.add(tuple);
+                seenValues.addAll(tuple);
+            }
+        }
+
+        // Keep each distinct geometric tuple up to the bounded manifold cap.
+        for (T candidate : all) {
+            if (selected.size() >= MAX_SELECTED_STATES) {
                 break;
+            }
+            if (selectedSet.contains(candidate)) {
+                continue;
+            }
+            List<String> tuple = geometricValues.apply(candidate);
+            if (seenTuples.add(tuple)) {
+                selected.add(candidate);
+                selectedSet.add(candidate);
+            }
+        }
+
+        // Fill remaining slots with arbitrary non-geometric variants.
+        if (selected.size() < SELECTED_STATE_CAP) {
+            for (T candidate : all) {
+                if (selected.size() >= SELECTED_STATE_CAP) {
+                    break;
+                }
+                if (selectedSet.add(candidate)) {
+                    selected.add(candidate);
+                }
             }
         }
         return selected;
+    }
+
+    private static List<String> geometricValues(BlockState state) {
+        return state.getValues()
+            .filter(v -> GEOMETRIC_PROPS.contains(v.property().getName()))
+            .sorted(Comparator.comparing(v -> v.property().getName()))
+            .map(v -> v.property().getName() + "=" + v.valueName())
+            .toList();
     }
 
     private static JsonObject buildEntry(
