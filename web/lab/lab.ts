@@ -1,5 +1,6 @@
 import * as T from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { bearing, white, red, windmillParts, windmillState, placements } from './windmill';
 
 type Variant = [string, number, 'model' | 'missing' | 'hidden'];
 type Point = [number, number, number];
@@ -12,7 +13,6 @@ const list = select('blocks'), mod = select('mod'), status = select('status'), v
 const search = byId('search') as HTMLInputElement;
 const prev = byId('prev') as HTMLButtonElement, next = byId('next') as HTMLButtonElement;
 const notice = byId('notice'), canvas = document.querySelector('canvas')!;
-const bearing = 'create:windmill_bearing', red = 'create:red_sail', white = 'create:white_sail';
 const assembly = '/assembly/windmill';
 const nameOf = (id:string) => id.slice(id.indexOf(':')+1).replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
 const scene = new T.Scene(), group = new T.Group();
@@ -85,18 +85,14 @@ async function load(id:number,signal:AbortSignal):Promise<Model> {
   if (!response.ok) throw new Error(`Model ${id}: HTTP ${response.status}`);
   return response.json();
 }
-function assemble([hub, pale, dark]:Model[]) {
-  group.add(modelObject(hub!));
-  const sails = [modelObject(pale!),modelObject(dark!)];
-  for(let arm=0;arm<4;arm++) {
-    const blade = new T.Group();
-    for(let i=1;i<=4;i++) for(let j=0;j<2;j++) {
-      const panel = sails[i===4 || (j===1 && i===1) ? 1 : 0]!.clone();
-      panel.position.set(j,i,0);
-      blade.add(panel);
-    }
-    blade.rotation.z = arm*Math.PI/2 + .28;
-    group.add(blade);
+function assemble(data:Model[]) {
+  const parts:Record<string,T.Group> = {};
+  windmillParts.forEach((id,i)=>{ parts[id] = modelObject(data[i]!); });
+  for (const {id,x,y,rotationZ} of placements) {
+    const part = parts[id]!.clone();
+    part.position.set(x,y,0);
+    part.rotation.z = rotationZ;
+    group.add(part);
   }
 }
 function steps() {
@@ -149,8 +145,8 @@ async function show(id:string, n=0) {
       group.add(modelObject(model));
       if(item[2]==='model') desc.textContent += ` · ${model.cuboids.length} bagian`;
     } else {
-      const data = await Promise.all([bearing,white,red].map(key=>{
-        const part = catalog[key]?.find(([state])=>state==='facing=south');
+      const data = await Promise.all(windmillParts.map(key=>{
+        const part = catalog[key]?.find(([state])=>state===windmillState);
         if (!part || part[2]!=='model') throw new Error(`Komponen ${key} tidak tersedia`);
         return load(part[1],signal);
       }));
@@ -185,6 +181,9 @@ function choose() {
   navigate(list.value,Math.max(0,first));
 }
 async function start() {
+  const params = new URLSearchParams(location.search);
+  const snapshot = params.get('snapshot') === '1';
+  if (snapshot) document.body.classList.add('snapshot');
   const response = await fetch('/api/blocks');
   if (!response.ok) throw new Error('Katalog tidak tersedia');
   catalog = await response.json();
@@ -220,9 +219,9 @@ async function start() {
   prev.onclick = ()=>{list.selectedIndex--;choose();};
   next.onclick = ()=>{list.selectedIndex++;choose();};
   variant.onchange = ()=>navigate(active,variant.selectedIndex);
-  filter();
+  if (!snapshot) filter();
   const id = location.pathname.startsWith('/block/') ? location.pathname.slice(7) : '';
-  const state = new URLSearchParams(location.search).get('state');
+  const state = params.get('state');
   const n = catalog[id]?.findIndex(v=>state ? v[0]===state : v[2]==='model') ?? 0;
   await show(id,Math.max(0,n));
 }

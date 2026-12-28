@@ -1,0 +1,16 @@
+**
+!web/package.json
+!web/bun.lock
+!web/lab/server.ts
+!web/lab/mcp.ts
+!web/lab/windmill.ts
+!web/lab/render.py
+!web/lab/index.html
+!web/lab/lab.css
+!web/lab/lab.ts
+!target/block-lab/lab.js
+!target/block-lab/atlas.webp
+!target/block-lab/catalog.json
+!target/block-lab/offsets.json
+!target/block-lab/models.dat
+!target/block-lab/manifest.json

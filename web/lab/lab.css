@@ -1,5 +1,8 @@
 * { box-sizing: border-box }
 [hidden] { display: none !important }
+.snapshot { display: block }
+.snapshot main, .snapshot .viewport { height: 100%; min-height: 0 }
+.snapshot :is(header, aside, .info, .heading, .hint) { display: none }
 :root { font: 15px/1.45 system-ui,sans-serif; color-scheme: dark; color: #f1f5f9; background: #10192a; --muted: #adbed2; --line: #314057; --accent: #65ccff }
 body { margin: 0; display: grid; height: 100dvh; grid-template: 64px minmax(0,1fr) / clamp(305px,25vw,380px) minmax(0,1fr) }
 header, .step, .filters, .heading, .info, nav, #windmill { display: flex; align-items: center; gap: 12px }
