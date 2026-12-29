@@ -241,6 +241,11 @@ impl AssetRegistry {
 
         for key in candidate_keys {
             let (base_id, props) = parse_canonical_key(&key);
+            // The manifest is the authoritative state list once it covers a block; blockstate
+            // variants beyond it only add model slots (and can overflow the u16 model table).
+            if manifest_blocks.len() > 10_000 && !manifest_blocks.contains_key(&key) {
+                continue;
+            }
             if is_air_id(base_id) {
                 continue;
             }
@@ -357,6 +362,7 @@ impl AssetRegistry {
         ));
 
         let mut model_dedup: HashMap<Vec<u8>, u16> = HashMap::new();
+        let compact_waterlogged = manifest_blocks.len() > 10_000;
         for (key, resolved, manifest_entry) in resolved_entries {
             let tentative_id = models.len() as u16;
             let (def, color_info) = build_model_and_lut(
@@ -367,7 +373,11 @@ impl AssetRegistry {
                 &tex_to_slot,
                 grid,
             );
-            let dedup_key = model_dedup_key(&def, &color_info);
+            // On large manifests waterlogged true/false pairs would each need a separate
+            // u16 model slot for the `submerged` flag alone (~40k models). Share the dry model
+            // to stay under the 65534 model table limit.
+            let ignore_submerged = compact_waterlogged;
+            let dedup_key = model_dedup_key_with(&def, &color_info, !ignore_submerged, Some(grid));
             if let Some(&existing_id) = model_dedup.get(&dedup_key) {
                 register_key_id(&mut key_to_id, key, existing_id);
                 continue;
@@ -384,7 +394,6 @@ impl AssetRegistry {
             models.push(def);
             model_dedup.insert(dedup_key, id);
         }
-
         for values in [
             &mut report.missing_textures,
             &mut report.synthesized_particle_cubes,
@@ -519,7 +528,7 @@ impl AssetRegistry {
                 &self.tex_to_slot,
                 grid,
             );
-            let dedup_key = model_dedup_key(&def, &color_info);
+            let dedup_key = model_dedup_key(&def, &color_info, Some(grid));
             if let Some(&existing_id) = self.model_dedup.get(&dedup_key) {
                 register_key_id(&mut self.key_to_id, canon.clone(), existing_id);
                 self.record_dynamic_resolution(&canon, existing_id);
@@ -1647,28 +1656,77 @@ fn quantize_dedup(v: f32) -> i32 {
 
 /// Mirrors `AtlasModelsBin::encode`'s per-model layout with a disposable id.
 fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
+    encode_model_def_for_dedup_with_submerged(m, m.submerged, None)
+}
+
+fn face_atlas_tile(face: &FaceUv, grid: AtlasGrid) -> (u32, u32) {
+    // Crop UVs stay within the center 16px of a 32px cell; rounding the tile center recovers the slot.
+    let center = (GUTTER + TILE_SIZE / 2) as f32;
+    let tx = ((face.u0 * grid.width as f32 - center) / CELL_SIZE as f32).round();
+    let ty = ((face.v0 * grid.height as f32 - center) / CELL_SIZE as f32).round();
+    (tx.max(0.0) as u32, ty.max(0.0) as u32)
+}
+
+fn face_crop_size(face: &FaceUv, grid: AtlasGrid) -> (i32, i32) {
+    let slot_w = TILE_SIZE as f32 / grid.width as f32;
+    let slot_h = TILE_SIZE as f32 / grid.height as f32;
+    let w = ((face.u1 - face.u0) / slot_w * 16.0).round() as i32;
+    let h = ((face.v1 - face.v0) / slot_h * 16.0).round() as i32;
+    (w.abs(), h.abs())
+}
+
+fn single_texture_tile(m: &BlockModelDef, grid: AtlasGrid) -> Option<(u32, u32)> {
+    let mut tile = None;
+    for face in m.cuboids.iter().flat_map(|c| c.faces.iter().flatten()) {
+        let current = face_atlas_tile(face, grid);
+        match tile {
+            None => tile = Some(current),
+            Some(prev) if prev != current => return None,
+            _ => {}
+        }
+    }
+    tile
+}
+
+fn encode_model_def_for_dedup_with_submerged(
+    m: &BlockModelDef,
+    submerged: bool,
+    grid: Option<AtlasGrid>,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + m.cuboids.len() * 64);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.push(m.pass as u8);
-    let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((m.submerged as u8) << 2);
+    let flags = (m.is_full_cube as u8) | ((m.opaque as u8) << 1) | ((submerged as u8) << 2);
     out.push(flags);
     out.push(m.light_emission);
     let (tint_tag, tint_rgb) = tint_tag_rgb(m.tint);
     out.push(tint_tag);
     out.extend_from_slice(&tint_rgb.to_le_bytes()[..3]);
-    let cub_len = u16::try_from(m.cuboids.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&cub_len.to_le_bytes());
+    // Canonicalize cuboid order and dormant rotation fields so equivalent geometry dedups.
+    // Single-texture cuboid models also ignore per-face UV crop orientation; rotations of
+    // the same texture otherwise produce model-table duplicates for every facing.
+    let single_tile = grid.and_then(|g| single_texture_tile(m, g));
+    let mut cuboids: Vec<Vec<u8>> = Vec::with_capacity(m.cuboids.len());
     for c in &m.cuboids {
+        let mut encoded = Vec::with_capacity(64);
         for f in c.from {
-            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
+            encoded.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
         for f in c.to {
-            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
+            encoded.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
-        out.push(c.rot_axis);
-        out.extend_from_slice(&quantize_dedup(c.rot_angle).to_le_bytes());
-        for f in c.rot_origin {
-            out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
+        if c.rot_axis == 0 || c.rot_angle.abs() < 1e-5 {
+            encoded.push(0);
+            encoded.extend_from_slice(&0i32.to_le_bytes());
+            for _ in 0..3 {
+                encoded.extend_from_slice(&quantize_dedup(0.5).to_le_bytes());
+            }
+        } else {
+            encoded.push(c.rot_axis);
+            encoded.extend_from_slice(&quantize_dedup(c.rot_angle).to_le_bytes());
+            for f in c.rot_origin {
+                encoded.extend_from_slice(&quantize_dedup(f).to_le_bytes());
+            }
         }
         let mut mask = 0u8;
         for (i, face) in c.faces.iter().enumerate() {
@@ -1676,15 +1734,45 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
                 mask |= 1 << i;
             }
         }
-        out.push(mask);
-        for face in c.faces.iter().flatten() {
-            out.extend_from_slice(&quantize_dedup(face.u0).to_le_bytes());
-            out.extend_from_slice(&quantize_dedup(face.v0).to_le_bytes());
-            out.extend_from_slice(&quantize_dedup(face.u1).to_le_bytes());
-            out.extend_from_slice(&quantize_dedup(face.v1).to_le_bytes());
-            out.push(face.tint as u8);
-            out.push(face.cull_face);
+        encoded.push(mask);
+        for (face_idx, face) in c
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.as_ref().map(|f| (i, f)))
+        {
+            if let Some((tx, ty)) = single_tile {
+                let (crop_w, crop_h) = face_crop_size(face, grid.unwrap());
+                encoded.extend_from_slice(&tx.to_le_bytes());
+                encoded.extend_from_slice(&ty.to_le_bytes());
+                encoded.extend_from_slice(&crop_w.to_le_bytes());
+                encoded.extend_from_slice(&crop_h.to_le_bytes());
+            } else {
+                encoded.extend_from_slice(&quantize_dedup(face.u0).to_le_bytes());
+                encoded.extend_from_slice(&quantize_dedup(face.v0).to_le_bytes());
+                encoded.extend_from_slice(&quantize_dedup(face.u1).to_le_bytes());
+                encoded.extend_from_slice(&quantize_dedup(face.v1).to_le_bytes());
+            }
+            // With no model tint, per-face tint flags all resolve to white.
+            encoded.push((face.tint && m.tint != TintKind::None) as u8);
+            // Cull face only affects faces on the block's outer boundary.
+            let flush = match face_idx {
+                0 => c.from[1] <= 1e-4,
+                1 => c.to[1] >= 1.0 - 1e-4,
+                2 => c.from[2] <= 1e-4,
+                3 => c.to[2] >= 1.0 - 1e-4,
+                4 => c.from[0] <= 1e-4,
+                _ => c.to[0] >= 1.0 - 1e-4,
+            };
+            encoded.push(if flush { face.cull_face } else { 255 });
         }
+        cuboids.push(encoded);
+    }
+    cuboids.sort();
+    let cub_len = u16::try_from(cuboids.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&cub_len.to_le_bytes());
+    for cuboid in &cuboids {
+        out.extend_from_slice(cuboid);
     }
     // Textures are indexed by `triangle.tex_id`; sort them into a canonical order and remap.
     let mut tex_order: Vec<usize> = (0..m.textures.len()).collect();
@@ -1704,34 +1792,59 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(bytes);
     }
-    let tri_len = u32::try_from(m.triangles.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&tri_len.to_le_bytes());
+    let mut triangles: Vec<Vec<u8>> = Vec::with_capacity(m.triangles.len());
     for triangle in &m.triangles {
+        let mut encoded = Vec::with_capacity(64);
         for p in triangle.pos {
             for value in p {
-                out.extend_from_slice(&quantize_dedup(value).to_le_bytes());
+                encoded.extend_from_slice(&quantize_dedup(value).to_le_bytes());
             }
         }
         for uv in triangle.uv {
             for value in uv {
-                out.extend_from_slice(&quantize_dedup(value).to_le_bytes());
+                encoded.extend_from_slice(&quantize_dedup(value).to_le_bytes());
             }
         }
         let tex_id = tex_remap
             .get(usize::from(triangle.tex_id))
             .copied()
             .unwrap_or(triangle.tex_id);
-        out.extend_from_slice(&tex_id.to_le_bytes());
-        out.push(triangle.tint as u8);
-        out.push(triangle.cull_face);
-        out.push(triangle.normal_axis);
-        out.push(triangle.normal_positive as u8);
+        encoded.extend_from_slice(&tex_id.to_le_bytes());
+        encoded.push(triangle.tint as u8);
+        encoded.push(triangle.cull_face);
+        encoded.push(triangle.normal_axis);
+        encoded.push(triangle.normal_positive as u8);
+        triangles.push(encoded);
+    }
+    triangles.sort();
+    let tri_len = u32::try_from(triangles.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&tri_len.to_le_bytes());
+    for triangle in &triangles {
+        out.extend_from_slice(triangle);
     }
     out
 }
 
-fn model_dedup_key(def: &BlockModelDef, color: &BlockColorInfo) -> Vec<u8> {
-    let mut key = encode_model_def_for_dedup(def);
+fn model_dedup_key(
+    def: &BlockModelDef,
+    color: &BlockColorInfo,
+    grid: Option<AtlasGrid>,
+) -> Vec<u8> {
+    model_dedup_key_with(def, color, true, grid)
+}
+
+fn model_dedup_key_with(
+    def: &BlockModelDef,
+    color: &BlockColorInfo,
+    include_submerged: bool,
+    grid: Option<AtlasGrid>,
+) -> Vec<u8> {
+    let submerged = if include_submerged {
+        def.submerged
+    } else {
+        false
+    };
+    let mut key = encode_model_def_for_dedup_with_submerged(def, submerged, grid);
     key.extend_from_slice(&color.rgba);
     key.extend_from_slice(&color.side_rgba);
     let (tint_tag, tint_rgb) = tint_tag_rgb(color.tint);
