@@ -317,6 +317,7 @@ impl AssetRegistry {
         let tile_count = tiles.len();
 
         let mut key_to_id: HashMap<String, u16> = HashMap::new();
+        let mut key_scores: HashMap<String, u32> = HashMap::new();
         let mut lut: Vec<BlockColorInfo> = Vec::new();
         let mut models: Vec<BlockModelDef> = Vec::new();
 
@@ -331,9 +332,11 @@ impl AssetRegistry {
             "minecraft:moving_piston",
         ] {
             key_to_id.insert(air_id.to_string(), AIR_MODEL_ID);
+            key_scores.insert(air_id.to_string(), u32::MAX);
         }
         for key in hidden_keys {
-            register_key_id(&mut key_to_id, key, AIR_MODEL_ID);
+            let entry = manifest_blocks.get(&key);
+            register_key_id_scored(&mut key_to_id, &mut key_scores, key, AIR_MODEL_ID, entry);
         }
         lut.push(BlockColorInfo::AIR);
         models.push(BlockModelDef {
@@ -379,7 +382,13 @@ impl AssetRegistry {
             let ignore_submerged = compact_waterlogged;
             let dedup_key = model_dedup_key_with(&def, &color_info, !ignore_submerged, Some(grid));
             if let Some(&existing_id) = model_dedup.get(&dedup_key) {
-                register_key_id(&mut key_to_id, key, existing_id);
+                register_key_id_scored(
+                    &mut key_to_id,
+                    &mut key_scores,
+                    key,
+                    existing_id,
+                    manifest_entry.as_ref(),
+                );
                 continue;
             }
             if models.len() >= usize::from(HIDDEN_SOLID_MODEL_ID) {
@@ -389,7 +398,13 @@ impl AssetRegistry {
                 ));
             }
             let id = models.len() as u16;
-            register_key_id(&mut key_to_id, key, id);
+            register_key_id_scored(
+                &mut key_to_id,
+                &mut key_scores,
+                key,
+                id,
+                manifest_entry.as_ref(),
+            );
             lut.push(color_info);
             models.push(def);
             model_dedup.insert(dedup_key, id);
@@ -421,7 +436,7 @@ impl AssetRegistry {
                 grid,
             ));
             for key in unresolved_manifest_keys {
-                register_key_id(&mut key_to_id, key, placeholder_id);
+                register_key_id_with_score(&mut key_to_id, &mut key_scores, key, placeholder_id, 0);
             }
         }
 
@@ -449,6 +464,23 @@ impl AssetRegistry {
         } else {
             resolved_manifest_keys.len()
         };
+        let state_total = if manifest_blocks.is_empty() {
+            key_to_id.len()
+        } else {
+            manifest_blocks.len()
+        };
+        let top_unresolved: Vec<&(String, usize)> =
+            report.placeholder_by_namespace.iter().take(10).collect();
+        tracing::info!(
+            "atlas built: tiles={tile_count} models={} states={resolved_state_count}/{state_total} ({:.2}%) placeholders={} top_unresolved={top_unresolved:?}",
+            models_bin_data.models.len(),
+            if state_total == 0 {
+                0.0
+            } else {
+                resolved_state_count as f32 / state_total as f32 * 100.0
+            },
+            report.placeholder_blocks.len()
+        );
         let mut registry = Self {
             source,
             manifest_blocks,
@@ -641,7 +673,28 @@ impl AssetRegistry {
         if is_air_id(base_id) {
             return AIR_MODEL_ID;
         }
+        let stripped = format_key_from_parts(
+            base_id,
+            props
+                .iter()
+                .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         if props.get("waterlogged").is_some_and(|v| v == "true") {
+            // Preserve geometric properties (axis, facing, shape) before collapsing to base[waterlogged=true].
+            if stripped != base_id {
+                let stripped_wl = format_key_with_prop(&stripped, "waterlogged", "true");
+                if stripped_wl != canon
+                    && let Some(&id) = self.key_to_id.get(&stripped_wl)
+                {
+                    return id;
+                }
+                if let Some(&id) = self.key_to_id.get(&stripped)
+                    && self.is_model_submerged(id)
+                {
+                    return id;
+                }
+            }
             let wl_key = format!("{base_id}[waterlogged=true]");
             if let Some(&id) = self.key_to_id.get(&wl_key) {
                 return id;
@@ -659,13 +712,6 @@ impl AssetRegistry {
                 return id;
             }
         }
-        let stripped = format_key_from_parts(
-            base_id,
-            props
-                .iter()
-                .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        );
         if stripped != canon
             && let Some(&id) = self.key_to_id.get(&stripped)
         {
@@ -1006,27 +1052,159 @@ fn parse_asset_entry<'a>(
     Some((ns, name))
 }
 
+fn default_state_score(
+    base_id: &str,
+    props: &BTreeMap<String, String>,
+    manifest_entry: Option<&BlockAppearanceEntry>,
+) -> u32 {
+    if manifest_entry.is_some_and(|e| e.is_default) {
+        return u32::MAX;
+    }
+    let path = base_id.split_once(':').map_or(base_id, |(_, p)| p);
+    let mut score = 1u32;
+    for (k, v) in props {
+        let hit = match (k.as_str(), v.as_str()) {
+            ("waterlogged", "false")
+            | ("axis", "y")
+            | ("type", "single" | "bottom")
+            | ("half", "bottom" | "lower")
+            | ("pointing", "up")
+            | ("open" | "powered" | "lit" | "extended" | "hanging" | "persistent" | "snowy"
+            | "locked" | "occupied" | "inverted" | "in_wall" | "extension" | "large" | "casing",
+                "false")
+            | ("north" | "south" | "east" | "west", "false" | "none")
+            | ("level" | "age" | "stage", "0")
+            | ("distance", "7")
+            | ("flower_amount" | "segment_amount", "1")
+            | ("pos", "center") => true,
+            ("facing", f) => match path {
+                "chute" | "hopper" => f == "down",
+                "end_rod" | "lightning_rod" => f == "up",
+                _ => f == "north",
+            },
+            ("shape", s) => match path {
+                "chute" => s == "normal",
+                p if p.ends_with("rail") => s == "north_south",
+                _ => s == "straight",
+            },
+            ("up", u) => {
+                if path.ends_with("_wall") {
+                    u == "true"
+                } else {
+                    u == "false"
+                }
+            }
+            _ => false,
+        };
+        if hit {
+            score = score.saturating_add(1);
+        }
+    }
+    score
+}
+
+fn insert_scored(
+    key_to_id: &mut HashMap<String, u16>,
+    key_scores: &mut HashMap<String, u32>,
+    key: String,
+    id: u16,
+    score: u32,
+) {
+    let prev = key_scores.get(&key).copied();
+    if prev.is_none_or(|p| score > p) {
+        key_scores.insert(key.clone(), score);
+        key_to_id.insert(key, id);
+    }
+}
+
+fn register_key_id_scored(
+    key_to_id: &mut HashMap<String, u16>,
+    key_scores: &mut HashMap<String, u32>,
+    key: String,
+    id: u16,
+    manifest_entry: Option<&BlockAppearanceEntry>,
+) {
+    let (base_id, props) = parse_canonical_key(&key);
+    let score = default_state_score(base_id, &props, manifest_entry);
+    register_key_id_with_score(key_to_id, key_scores, key, id, score);
+}
+
+fn register_key_id_with_score(
+    key_to_id: &mut HashMap<String, u16>,
+    key_scores: &mut HashMap<String, u32>,
+    key: String,
+    id: u16,
+    score: u32,
+) {
+    let (base_id, props) = parse_canonical_key(&key);
+    let is_waterlogged = props.get("waterlogged").is_some_and(|v| v == "true");
+    let stripped = format_key_from_parts(
+        base_id,
+        props
+            .iter()
+            .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if is_waterlogged {
+        insert_scored(
+            key_to_id,
+            key_scores,
+            format!("{base_id}[waterlogged=true]"),
+            id,
+            score,
+        );
+        if stripped != base_id {
+            insert_scored(
+                key_to_id,
+                key_scores,
+                format_key_with_prop(&stripped, "waterlogged", "true"),
+                id,
+                score,
+            );
+        }
+    } else {
+        insert_scored(key_to_id, key_scores, base_id.to_string(), id, score);
+        if stripped != base_id {
+            insert_scored(key_to_id, key_scores, stripped, id, score);
+        }
+    }
+    if key != base_id {
+        key_to_id.insert(key, id);
+    }
+}
+
 fn register_key_id(key_to_id: &mut HashMap<String, u16>, key: String, id: u16) {
     let (base_id, props) = parse_canonical_key(&key);
     let is_waterlogged = props.get("waterlogged").is_some_and(|v| v == "true");
+    let stripped = format_key_from_parts(
+        base_id,
+        props
+            .iter()
+            .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
     if is_waterlogged {
         key_to_id
             .entry(format!("{base_id}[waterlogged=true]"))
             .or_insert(id);
+        if stripped != base_id {
+            key_to_id
+                .entry(format_key_with_prop(&stripped, "waterlogged", "true"))
+                .or_insert(id);
+        }
     } else {
         key_to_id.entry(base_id.to_string()).or_insert(id);
-        let stripped = format_key_from_parts(
-            base_id,
-            props
-                .iter()
-                .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        );
         if stripped != base_id {
             key_to_id.entry(stripped).or_insert(id);
         }
     }
     key_to_id.insert(key, id);
+}
+
+fn format_key_with_prop(stripped_key: &str, key: &str, value: &str) -> String {
+    let (base_id, mut props) = parse_canonical_key(stripped_key);
+    props.insert(key.to_string(), value.to_string());
+    format_key_from_parts(base_id, props.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 fn format_key_without_prop(base_id: &str, props: &BTreeMap<String, String>, omit: &str) -> String {
@@ -3620,5 +3798,60 @@ mod tests {
         assert!(report.fallback_stone_blocks.is_empty());
         assert_eq!(report.obj_triangle_blocks, 1);
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn bare_default_keys_and_waterlogged_lookup_preserve_minecraft_defaults() {
+        let mut key_to_id = HashMap::new();
+        let mut scores = HashMap::new();
+        let reg = |map: &mut HashMap<String, u16>,
+                   sc: &mut HashMap<String, u32>,
+                   key: &str,
+                   id: u16,
+                   is_default: bool| {
+            let entry = BlockAppearanceEntry {
+                is_default,
+                ..Default::default()
+            };
+            register_key_id_scored(map, sc, key.to_string(), id, Some(&entry));
+        };
+
+        // Lexicographically earlier variants arrive first (like BTreeMap manifest iteration).
+        reg(&mut key_to_id, &mut scores, "create:shaft[axis=x,waterlogged=false]", 10, false);
+        reg(&mut key_to_id, &mut scores, "create:shaft[axis=x,waterlogged=true]", 11, false);
+        reg(&mut key_to_id, &mut scores, "create:shaft[axis=y,waterlogged=false]", 12, false);
+        reg(&mut key_to_id, &mut scores, "create:shaft[axis=y,waterlogged=true]", 13, false);
+
+        reg(&mut key_to_id, &mut scores, "create:chute[facing=down,shape=encased,waterlogged=false]", 20, false);
+        reg(&mut key_to_id, &mut scores, "create:chute[facing=down,shape=normal,waterlogged=false]", 21, false);
+
+        reg(&mut key_to_id, &mut scores, "create:water_wheel[facing=down]", 30, false);
+        reg(&mut key_to_id, &mut scores, "create:water_wheel[facing=north]", 31, false);
+
+        reg(&mut key_to_id, &mut scores, "minecraft:chest[facing=east,type=left,waterlogged=false]", 40, false);
+        reg(&mut key_to_id, &mut scores, "minecraft:chest[facing=north,type=single,waterlogged=false]", 41, false);
+
+        // Explicit is_default always overrides heuristic scoring.
+        reg(&mut key_to_id, &mut scores, "demo:custom[axis=x]", 50, true);
+        reg(&mut key_to_id, &mut scores, "demo:custom[axis=y]", 51, false);
+
+        assert_eq!(key_to_id.get("create:shaft").copied(), Some(12));
+        assert_eq!(key_to_id.get("create:shaft[waterlogged=true]").copied(), Some(13));
+        assert_eq!(key_to_id.get("create:shaft[axis=y,waterlogged=true]").copied(), Some(13));
+        assert_eq!(key_to_id.get("create:chute").copied(), Some(21));
+        assert_eq!(key_to_id.get("create:water_wheel").copied(), Some(31));
+        assert_eq!(key_to_id.get("minecraft:chest").copied(), Some(41));
+        assert_eq!(key_to_id.get("demo:custom").copied(), Some(50));
+
+        let mut registry = AssetRegistry::build(None, None, None).unwrap();
+        registry.key_to_id.extend(key_to_id);
+        assert_eq!(
+            registry.lookup_id("create:shaft[axis=y,extra=foo,waterlogged=true]"),
+            13
+        );
+        assert_eq!(registry.lookup_id("create:shaft"), 12);
+        assert_eq!(registry.lookup_id("create:chute"), 21);
+        assert_eq!(registry.lookup_id("create:water_wheel"), 31);
+        assert_eq!(registry.lookup_id("minecraft:chest"), 41);
     }
 }

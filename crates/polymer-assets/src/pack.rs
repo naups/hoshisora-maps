@@ -236,7 +236,8 @@ fn load_mods_dir_assets(
         }
     }
     jars.sort();
-
+    let mut loaded_count = 0usize;
+    let mut sample_names = Vec::new();
     for jar_path in jars {
         let file = match File::open(&jar_path) {
             Ok(f) => f,
@@ -253,7 +254,19 @@ fn load_mods_dir_assets(
             }
         };
         load_zip_assets(&mut archive, out, &jar_path.display().to_string(), 0);
+        loaded_count += 1;
+        if let Some(name) = jar_path.file_name().and_then(|n| n.to_str()) {
+            sample_names.push(name.to_string());
+        }
     }
+    tracing::info!(
+        "loaded {loaded_count} mod JARs from {} (assets={}; toms_storage={})",
+        mods_dir.display(),
+        out.len(),
+        sample_names
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains("toms_storage"))
+    );
     Ok(())
 }
 

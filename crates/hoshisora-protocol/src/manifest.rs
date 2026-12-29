@@ -84,6 +84,10 @@ pub struct BlockAppearanceEntry {
     /// Block-local `[min_x, min_y, min_z, max_x, max_y, max_z]`; empty when the shape is empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voxel_bounds: Vec<[f32; 6]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_fluid: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_default: bool,
 }
 
 impl Default for BlockAppearanceEntry {
@@ -100,8 +104,14 @@ impl Default for BlockAppearanceEntry {
             render_shape: None,
             is_full_cube: None,
             voxel_bounds: Vec::new(),
+            is_fluid: false,
+            is_default: false,
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_true() -> bool {

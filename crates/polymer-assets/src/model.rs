@@ -132,8 +132,10 @@ fn resolve_block_model_inner(
     if is_air_id(block_id) {
         return None;
     }
+    let is_fluid = is_fluid_block(block_id) || manifest_entry.is_some_and(|e| e.is_fluid);
     if is_invisible_technical_block(block_id, &props)
-        || manifest_entry.is_some_and(|e| e.render_shape.as_deref() == Some("INVISIBLE"))
+        || (!is_fluid
+            && manifest_entry.is_some_and(|e| e.render_shape.as_deref() == Some("INVISIBLE")))
     {
         return Some(ResolvedModel {
             cuboids: Vec::new(),
@@ -533,6 +535,7 @@ fn apply_variant(
         }
     }
     let start = cuboids.len();
+    let tri_start = triangles.len();
     // Create's crushing wheel blockstates omit axis rotation; the BER applies it.
     let (rot_x, rot_y) = if matches!(
         apply.model.as_str(),
@@ -556,7 +559,7 @@ fn apply_variant(
         cuboids,
         synthesized_from_particle,
     ));
-    if cuboids.len() == start {
+    if cuboids.len() == start && triangles.len() == tri_start {
         return;
     }
     match apply.model.as_str() {
@@ -611,6 +614,43 @@ fn apply_variant(
                 cuboids,
                 synthesized_from_particle,
             ));
+        }
+        "create:block/mechanical_crafter/block" => {
+            // arrow.json sits on the west (-X) face pointing +Y; y=90 moves it to the north front.
+            let pointing_x = match props.get("pointing").map(String::as_str) {
+                Some("right") => 90,
+                Some("down") => 180,
+                Some("left") => 270,
+                _ => 0,
+            };
+            triangles.extend(resolve_model_chain(
+                source,
+                "create:block/mechanical_crafter/arrow",
+                pointing_x,
+                90 + apply.rot_y,
+                cuboids,
+                synthesized_from_particle,
+            ));
+        }
+        "create:block/gearbox/block"
+        | "create:block/gearbox/block_x"
+        | "create:block/gearbox/block_z" => {
+            // shaft_half.json protrudes toward +Z (south); place one on each open face.
+            let dirs: [(i32, i32); 4] = match apply.model.as_str() {
+                "create:block/gearbox/block_x" => [(0, 0), (0, 180), (90, 0), (270, 0)],
+                "create:block/gearbox/block_z" => [(0, 90), (0, 270), (90, 0), (270, 0)],
+                _ => [(0, 0), (0, 90), (0, 180), (0, 270)],
+            };
+            for (sx, sy) in dirs {
+                triangles.extend(resolve_model_chain(
+                    source,
+                    "create:block/shaft_half",
+                    sx,
+                    sy,
+                    cuboids,
+                    synthesized_from_particle,
+                ));
+            }
         }
         "create:block/deployer/horizontal" | "create:block/deployer/vertical" => {
             let pole_start = cuboids.len();
@@ -1565,7 +1605,8 @@ pub fn apply_blockstate_rotation(cuboid: &mut ResolvedCuboid, rot_x: i32, rot_y:
 }
 
 fn rotate_cuboid_x90(c: &mut ResolvedCuboid) {
-    // Verified against bamboo_basket.json: x=90 maps +Y (up) -> -Z (north) -> -Y (down) -> +Z (south)
+    // Matches vanilla observer.json/piston.json & create shaft/water_wheel/deployer:
+    // x=90 maps +Y (up) -> -Z (north) -> -Y (down) -> +Z (south).
     let rot_pt = |p: [f32; 3]| -> [f32; 3] { [p[0], 0.5 + (p[2] - 0.5), 0.5 - (p[1] - 0.5)] };
     c.from = rot_pt(c.from);
     c.to = rot_pt(c.to);
@@ -1686,6 +1727,26 @@ pub fn is_air_id(block_id: &str) -> bool {
             | "minecraft:moving_piston"
             | "create:water_wheel_structure"
     )
+}
+
+pub fn is_fluid_block(block_id: &str) -> bool {
+    let (base, _) = parse_canonical_key(block_id);
+    matches!(
+        normalize_namespaced_id(base).as_str(),
+        "minecraft:water"
+            | "minecraft:flowing_water"
+            | "minecraft:lava"
+            | "minecraft:flowing_lava"
+            | "minecraft:bubble_column"
+    )
+}
+
+fn fluid_height(props: &BTreeMap<String, String>) -> f32 {
+    match props.get("level").and_then(|v| v.parse::<u8>().ok()) {
+        Some(8..=15) => 1.0,
+        Some(lvl @ 1..=7) => ((8.0 - f32::from(lvl)) / 9.0).clamp(1.0 / 9.0, 0.875),
+        _ => 0.875,
+    }
 }
 
 pub(crate) fn is_water_texture(tex_id: &str) -> bool {
@@ -2128,7 +2189,7 @@ fn builtin_block_model(block_id: &str, props: &BTreeMap<String, String>) -> Opti
             let water = "minecraft:block/water_still";
             vec![make_box(
                 [0.0, 0.0, 0.0],
-                [1.0, 0.875, 1.0],
+                [1.0, fluid_height(props), 1.0],
                 [water; 6],
                 true,
                 false,
@@ -2138,7 +2199,7 @@ fn builtin_block_model(block_id: &str, props: &BTreeMap<String, String>) -> Opti
             let lava = "minecraft:block/lava_still";
             vec![make_box(
                 [0.0, 0.0, 0.0],
-                [1.0, 0.875, 1.0],
+                [1.0, fluid_height(props), 1.0],
                 [lava; 6],
                 false,
                 false,
@@ -2283,6 +2344,9 @@ pub fn is_non_opaque_vanilla(path: &str) -> bool {
                 | "void_air"
                 | "water"
                 | "flowing_water"
+                | "lava"
+                | "flowing_lava"
+                | "bubble_column"
                 | "ice"
                 | "frosted_ice"
                 | "slime_block"
@@ -3526,5 +3590,156 @@ mod tests {
         let normal = model("MODEL").unwrap();
         assert!(!normal.hidden);
         assert_eq!(normal.cuboids.len(), 1);
+    }
+
+    #[test]
+    fn water_and_lava_ignore_invisible_render_shape() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/minecraft/models/block/water.json".into(),
+            br#"{"textures":{"particle":"minecraft:block/water_still"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/minecraft/models/block/lava.json".into(),
+            br#"{"textures":{"particle":"minecraft:block/lava_still"}}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let invisible = BlockAppearanceEntry {
+            render_shape: Some("INVISIBLE".into()),
+            opaque: false,
+            ..Default::default()
+        };
+        let water0 = resolve_block_model(&src, "minecraft:water[level=0]", Some(&invisible))
+            .expect("water[level=0] must not be dropped");
+        assert!(!water0.hidden);
+        assert_eq!(water0.tint_hint, TintKind::Water);
+        assert!((water0.cuboids[0].to[1] - 0.875).abs() < 1e-4);
+
+        let water4 = resolve_block_model(&src, "minecraft:water[level=4]", Some(&invisible))
+            .expect("water[level=4] must resolve");
+        assert!(water4.cuboids[0].to[1] < 0.5 && water4.cuboids[0].to[1] > 0.4);
+
+        let water8 = resolve_block_model(&src, "minecraft:water[level=8]", Some(&invisible))
+            .expect("water[level=8] must resolve");
+        assert!((water8.cuboids[0].to[1] - 1.0).abs() < 1e-4);
+
+        let lava0 = resolve_block_model(&src, "minecraft:lava[level=0]", Some(&invisible))
+            .expect("lava[level=0] must not be dropped");
+        assert!(!lava0.hidden);
+        assert!((lava0.cuboids[0].to[1] - 0.875).abs() < 1e-4);
+
+        let modded_fluid = BlockAppearanceEntry {
+            render_shape: Some("INVISIBLE".into()),
+            is_fluid: true,
+            textures: BTreeMap::from([("all".into(), "demo:block/oil".into())]),
+            ..Default::default()
+        };
+        let oil = resolve_block_model(&src, "demo:oil[level=0]", Some(&modded_fluid)).unwrap();
+        assert!(!oil.hidden);
+        assert!(!oil.cuboids.is_empty());
+    }
+
+    #[test]
+    fn rotate_cuboid_x90_maps_up_to_north_matching_vanilla() {
+        // Matches vanilla observer.json/piston.json: x=90 turns +Y (up) -> -Z (north) and -Z -> -Y (down).
+        let mut c = make_box(
+            [0.25, 0.75, 0.0],
+            [0.75, 1.0, 0.5],
+            ["d", "u", "n", "s", "w", "e"],
+            false,
+            true,
+        );
+        apply_blockstate_rotation(&mut c, 90, 0);
+        assert!((c.from[1] - 0.0).abs() < 1e-4 && (c.to[1] - 0.5).abs() < 1e-4);
+        assert!((c.from[2] - 0.0).abs() < 1e-4 && (c.to[2] - 0.25).abs() < 1e-4);
+        assert_eq!(c.faces[FACE_NORTH].as_ref().unwrap().tex_id, "u");
+        assert_eq!(c.faces[FACE_DOWN].as_ref().unwrap().tex_id, "n");
+        assert_eq!(c.faces[FACE_SOUTH].as_ref().unwrap().tex_id, "d");
+        assert_eq!(c.faces[FACE_UP].as_ref().unwrap().tex_id, "s");
+    }
+
+    #[test]
+    fn mechanical_crafter_pointing_distinct_models() {
+        let mut overlay = HashMap::new();
+        let mut variants = serde_json::Map::new();
+        for pointing in ["up", "down", "left", "right"] {
+            variants.insert(
+                format!("facing=north,pointing={pointing}"),
+                serde_json::json!({"model": "create:block/mechanical_crafter/block"}),
+            );
+        }
+        overlay.insert(
+            "assets/create/blockstates/mechanical_crafter.json".into(),
+            serde_json::to_vec(&serde_json::json!({"variants": variants})).unwrap(),
+        );
+        overlay.insert(
+            "assets/create/models/block/mechanical_crafter/block.json".into(),
+            br#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"create:block/brass_casing"}}}]}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/mechanical_crafter/arrow.json".into(),
+            br#"{"elements":[{"from":[-1,12,5],"to":[0,16,11],"faces":{"west":{"texture":"create:block/crafter_thingies"}}}]}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let center_of_arrow = |pointing: &str| {
+            let m = resolve_block_model(
+                &src,
+                &format!("create:mechanical_crafter[facing=north,pointing={pointing}]"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(m.cuboids.len(), 2);
+            let a = &m.cuboids[1];
+            [
+                (a.from[0] + a.to[0]) * 0.5,
+                (a.from[1] + a.to[1]) * 0.5,
+                (a.from[2] + a.to[2]) * 0.5,
+            ]
+        };
+        let up = center_of_arrow("up");
+        let down = center_of_arrow("down");
+        let left = center_of_arrow("left");
+        let right = center_of_arrow("right");
+        assert!(up[1] > 0.7 && down[1] < 0.3);
+        // Matches Pointing.getCombinedDirection(NORTH): LEFT -> -X (west), RIGHT -> +X (east).
+        assert!(left[0] < 0.3 && right[0] > 0.7);
+        assert!(up[2] < 0.0 && down[2] < 0.0 && left[2] < 0.0 && right[2] < 0.0);
+    }
+
+    #[test]
+    fn gearbox_attaches_four_half_shafts_perpendicular_to_axis() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/create/blockstates/gearbox.json".into(),
+            br#"{"variants":{"axis=x":{"model":"create:block/gearbox/block_x"},"axis=y":{"model":"create:block/gearbox/block"},"axis=z":{"model":"create:block/gearbox/block_z"}}}"#.to_vec(),
+        );
+        for name in ["block", "block_x", "block_z"] {
+            overlay.insert(
+                format!("assets/create/models/block/gearbox/{name}.json"),
+                br#"{"textures":{"andesite_casing":"create:block/andesite_casing"},"loader":"neoforge:obj","model":"create:models/block/gearbox/casing.obj"}"#.to_vec(),
+            );
+        }
+        overlay.insert(
+            "assets/create/models/block/gearbox/casing.obj".into(),
+            b"mtllib casing.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl andesite_casing\nf 1/1 2/2 3/3\n".to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/gearbox/casing.mtl".into(),
+            b"newmtl andesite_casing\nmap_Kd #andesite_casing\n".to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/shaft_half.json".into(),
+            br#"{"elements":[{"from":[6,6,8],"to":[10,10,16],"faces":{"south":{"texture":"create:block/axis_top"}}}]}"#.to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay, None);
+        let has_axis = |axis: &str, pred: fn(&ResolvedCuboid) -> bool| {
+            let m = resolve_block_model(&src, &format!("create:gearbox[axis={axis}]"), None).unwrap();
+            assert!(!m.triangles.is_empty(), "gearbox axis={axis} should keep OBJ casing");
+            assert_eq!(m.cuboids.len(), 4, "gearbox axis={axis} should attach 4 half-shafts");
+            m.cuboids.iter().filter(|c| pred(c)).count()
+        };
+        assert_eq!(has_axis("y", |c| (c.from[1] - 0.375).abs() < 1e-4 && (c.to[1] - 0.625).abs() < 1e-4), 4);
+        assert_eq!(has_axis("x", |c| (c.from[0] - 0.375).abs() < 1e-4 && (c.to[0] - 0.625).abs() < 1e-4), 4);
+        assert_eq!(has_axis("z", |c| (c.from[2] - 0.375).abs() < 1e-4 && (c.to[2] - 0.625).abs() < 1e-4), 4);
     }
 }

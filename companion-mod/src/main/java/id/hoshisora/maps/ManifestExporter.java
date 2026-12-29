@@ -251,7 +251,14 @@ public final class ManifestExporter {
                 && state.getValue(BlockStateProperties.WATERLOGGED)
         );
         try {
-            entry.addProperty("render_shape", state.getRenderShape().name());
+            RenderShape shapeType = state.getRenderShape();
+            entry.addProperty("render_shape", shapeType.name());
+            if (!state.getFluidState().isEmpty() && shapeType == RenderShape.INVISIBLE) {
+                entry.addProperty("is_fluid", true);
+            }
+            if (state == block.defaultBlockState()) {
+                entry.addProperty("is_default", true);
+            }
             entry.addProperty("is_full_cube", state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
             VoxelShape shape = state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
             var boxes = new com.google.gson.JsonArray();

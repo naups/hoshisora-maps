@@ -78,6 +78,18 @@ enum Commands {
     },
     /// Inspect world directories, asset caches, tile DBs, live socket, and available RAM
     Doctor,
+    /// Inspect raw blockstates around a world coordinate and their resolved model status
+    InspectCoord {
+        dim: String,
+        #[arg(allow_hyphen_values = true)]
+        x: i32,
+        #[arg(allow_hyphen_values = true)]
+        y: i32,
+        #[arg(allow_hyphen_values = true)]
+        z: i32,
+        #[arg(long, default_value_t = 2)]
+        radius: i32,
+    },
 }
 
 #[tokio::main]
@@ -127,6 +139,13 @@ async fn main() -> Result<(), DynError> {
             cmd_doctor(&cfg);
             Ok(())
         }
+        Commands::InspectCoord {
+            dim,
+            x,
+            y,
+            z,
+            radius,
+        } => cmd_inspect_coord(&cfg, &dim, x, y, z, radius),
         Commands::ProxyConfig { .. } => unreachable!(),
     }
 }
@@ -557,6 +576,102 @@ fn cmd_doctor(cfg: &AppConfig) {
     }
 }
 
+fn cmd_inspect_coord(
+    cfg: &AppConfig,
+    dim_str: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    radius: i32,
+) -> Result<(), DynError> {
+    let dim = DimensionId::from_str_loose(dim_str);
+    let assets = build_asset_registry(cfg, None)?;
+    let r = radius.clamp(0, 16);
+    let region_dir = dim.region_dir(&cfg.minecraft.world_dir);
+    let mut regions: std::collections::HashMap<(i32, i32), Option<mc_anvil::RegionFile>> =
+        std::collections::HashMap::new();
+    let mut chunks: std::collections::HashMap<(i32, i32), Option<mc_anvil::ChunkData>> =
+        std::collections::HashMap::new();
+    let mut counts: std::collections::BTreeMap<String, (usize, (i32, i32, i32))> =
+        std::collections::BTreeMap::new();
+
+    for wy in (y - r)..=(y + r) {
+        for wz in (z - r)..=(z + r) {
+            for wx in (x - r)..=(x + r) {
+                let cx = wx.div_euclid(16);
+                let cz = wz.div_euclid(16);
+                let chunk = chunks.entry((cx, cz)).or_insert_with(|| {
+                    let rx = cx.div_euclid(32);
+                    let rz = cz.div_euclid(32);
+                    let region = regions.entry((rx, rz)).or_insert_with(|| {
+                        let path = region_dir.join(format!("r.{rx}.{rz}.mca"));
+                        mc_anvil::RegionFile::open(&path).ok()
+                    });
+                    region
+                        .as_ref()?
+                        .read_chunk(cx.rem_euclid(32) as u8, cz.rem_euclid(32) as u8)
+                        .ok()
+                        .flatten()
+                });
+                let key = chunk
+                    .as_ref()
+                    .map(|c| {
+                        let lx = wx.rem_euclid(16) as usize;
+                        let lz = wz.rem_euclid(16) as usize;
+                        let sy = wy.div_euclid(16) as i8;
+                        let ly = wy.rem_euclid(16) as usize;
+                        c.sections
+                            .iter()
+                            .find(|s| s.y == sy)
+                            .and_then(|s| {
+                                let idx = (ly << 8) | (lz << 4) | lx;
+                                let pi = usize::from(*s.block_indices.get(idx)?);
+                                s.block_palette.get(pi).map(mc_anvil::BlockStateRef::canonical_key)
+                            })
+                            .unwrap_or_else(|| "minecraft:air".to_string())
+                    })
+                    .unwrap_or_else(|| "UNLOADED".to_string());
+                if wx == x && wy == y && wz == z {
+                    let (id, status) = classify_block(&assets, &key);
+                    println!("CENTER ({x},{y},{z}) [{dim}]: {key} -> modelId={id} ({status})", dim = dim.as_id());
+                }
+                if !matches!(key.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+                    counts.entry(key).and_modify(|(n, _)| *n += 1).or_insert((1, (wx, wy, wz)));
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    for (key, (count, sample)) in rows {
+        let (id, status) = classify_block(&assets, &key);
+        let lut = assets.lut_by_id(id);
+        println!(
+            "{count:4}x {key} -> id={id} status={status} opaque={} water={} e.g. ({},{},{})",
+            lut.is_opaque, lut.is_water, sample.0, sample.1, sample.2
+        );
+    }
+    Ok(())
+}
+
+fn classify_block(assets: &AssetRegistry, key: &str) -> (u16, &'static str) {
+    if key == "UNLOADED" {
+        return (0, "unloaded");
+    }
+    let id = assets.lookup_id(key);
+    let status = if id == hoshisora_protocol::AIR_MODEL_ID {
+        "hidden"
+    } else if id == 1 {
+        "fallback_stone"
+    } else if assets.is_fallback_model(id) {
+        "placeholder"
+    } else {
+        "model"
+    };
+    (id, status)
+}
+
 fn print_path_check(label: &str, path: &Path, expect_dir: bool) {
     let ok = if expect_dir {
         path.is_dir()
@@ -717,5 +832,33 @@ mod tests {
         assert!(load_config(Some(missing)).is_err());
         let cfg = load_config(None).unwrap();
         assert_eq!(cfg.server.bind, "127.0.0.1:8125");
+    }
+
+    #[test]
+    fn cli_parses_inspect_coord_with_negative_values() {
+        let parsed = Cli::try_parse_from([
+            "hoshisora-maps",
+            "inspect-coord",
+            "overworld",
+            "-175",
+            "71",
+            "-764",
+            "--radius",
+            "4",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::InspectCoord {
+                dim,
+                x,
+                y,
+                z,
+                radius,
+            } => {
+                assert_eq!(dim, "overworld");
+                assert_eq!((x, y, z, radius), (-175, 71, -764, 4));
+            }
+            _ => panic!("expected InspectCoord subcommand"),
+        }
     }
 }
