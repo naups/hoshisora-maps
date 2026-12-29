@@ -533,11 +533,26 @@ fn apply_variant(
         }
     }
     let start = cuboids.len();
+    // Create's crushing wheel blockstates omit axis rotation; the BER applies it.
+    let (rot_x, rot_y) = if matches!(
+        apply.model.as_str(),
+        "create:block/crushing_wheel/block" | "create:block/crushing_wheel/particle"
+    ) && apply.rot_x == 0
+        && apply.rot_y == 0
+    {
+        match props.get("axis").map(String::as_str) {
+            Some("z") => (90, 0),
+            Some("x") => (90, 90),
+            _ => (0, 0),
+        }
+    } else {
+        (apply.rot_x, apply.rot_y)
+    };
     triangles.extend(resolve_model_chain(
         source,
         &apply.model,
-        apply.rot_x,
-        apply.rot_y,
+        rot_x,
+        rot_y,
         cuboids,
         synthesized_from_particle,
     ));
@@ -2649,6 +2664,87 @@ mod tests {
         assert!(model.cuboids[0].from[1] <= model.cuboids[0].to[1]);
         assert_eq!(model.triangles.len(), 1);
         assert_eq!(model.triangles[0].material, "demo:block/log");
+    }
+
+    #[test]
+    fn crushing_wheel_axis_rotation_orients_model() {
+        let mut overlay = HashMap::new();
+        overlay.insert(
+            "assets/create/blockstates/crushing_wheel.json".into(),
+            br#"{"variants":{
+                "axis=x":{"model":"create:block/crushing_wheel/particle"},
+                "axis=y":{"model":"create:block/crushing_wheel/particle"},
+                "axis=z":{"model":"create:block/crushing_wheel/particle"}
+            }}"#
+            .to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/crushing_wheel/particle.json".into(),
+            br#"{"textures":{"particle":"create:block/andesite"}}"#.to_vec(),
+        );
+        overlay.insert(
+            "assets/create/models/block/crushing_wheel/block.json".into(),
+            br#"{"elements":[{"from":[-9,0,-9],"to":[25,16,25],"faces":{
+                "down":{"texture":"create:block/crushing_wheel"},
+                "up":{"texture":"create:block/crushing_wheel"},
+                "north":{"texture":"create:block/crushing_wheel"},
+                "south":{"texture":"create:block/crushing_wheel"},
+                "west":{"texture":"create:block/crushing_wheel"},
+                "east":{"texture":"create:block/crushing_wheel"}
+            }}]}"#
+                .to_vec(),
+        );
+        let src = LayeredAssetSource::from_overlay_map(overlay.clone(), None);
+        let size = |axis: &str| {
+            let model =
+                resolve_block_model(&src, &format!("create:crushing_wheel[axis={axis}]"), None)
+                    .unwrap();
+            let c = &model.cuboids[0];
+            [
+                c.to[0] - c.from[0],
+                c.to[1] - c.from[1],
+                c.to[2] - c.from[2],
+            ]
+        };
+        let y = size("y");
+        assert!((y[1] - 1.0).abs() < 1e-4, "{y:?}");
+        assert!(y[0] > 2.0 && y[2] > 2.0, "{y:?}");
+        let x = size("x");
+        assert!((x[0] - 1.0).abs() < 1e-4, "{x:?}");
+        assert!(x[1] > 2.0 && x[2] > 2.0, "{x:?}");
+        let z = size("z");
+        assert!((z[2] - 1.0).abs() < 1e-4, "{z:?}");
+        assert!(z[0] > 2.0 && z[1] > 2.0, "{z:?}");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_crushing_wheel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pack = tmp.join("pack.zip");
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (path, bytes) in &overlay {
+            zw.start_file(path, opts).unwrap();
+            std::io::Write::write_all(&mut zw, bytes).unwrap();
+        }
+        zw.finish().unwrap();
+        let registry = crate::atlas::AssetRegistry::build(None, Some(&pack), None).unwrap();
+        let x_id = registry.lookup_id("create:crushing_wheel[axis=x]");
+        let y_id = registry.lookup_id("create:crushing_wheel[axis=y]");
+        let z_id = registry.lookup_id("create:crushing_wheel[axis=z]");
+        assert!(!registry.is_fallback_model(x_id));
+        assert!(!registry.is_fallback_model(y_id));
+        assert!(!registry.is_fallback_model(z_id));
+        assert_ne!(x_id, y_id);
+        assert_ne!(x_id, z_id);
+        assert_ne!(y_id, z_id);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
