@@ -23,6 +23,17 @@ const TILE_SIZE: u32 = 16;
 const GUTTER: u32 = 8;
 const CELL_SIZE: u32 = TILE_SIZE + GUTTER * 2;
 
+const GEOMETRIC_PROPS: &[&str] = &[
+    "axis",
+    "facing",
+    "part",
+    "half",
+    "pointing",
+    "shape",
+    "type",
+    "axis_along_first",
+];
+
 const COMMON_VANILLA_BLOCKS: &[&str] = &[
     "minecraft:stone",
     "minecraft:granite",
@@ -604,7 +615,6 @@ impl AssetRegistry {
     /// Looks up a blockstate's `model_id`, falling back to stripping `[...]` properties and then to fallback ID.
     #[must_use]
     pub fn lookup_id(&self, canonical_key: &str) -> u16 {
-        const GEOMETRIC_PROPS: &[&str] = &["axis", "facing", "part", "half", "pointing", "shape"];
         if let Some(&id) = self.key_to_id.get(canonical_key) {
             return id;
         }
@@ -983,12 +993,23 @@ fn parse_asset_entry<'a>(
 
 fn register_key_id(key_to_id: &mut HashMap<String, u16>, key: String, id: u16) {
     let (base_id, props) = parse_canonical_key(&key);
-    if props.get("waterlogged").is_some_and(|v| v == "true") {
+    let is_waterlogged = props.get("waterlogged").is_some_and(|v| v == "true");
+    if is_waterlogged {
         key_to_id
             .entry(format!("{base_id}[waterlogged=true]"))
             .or_insert(id);
     } else {
         key_to_id.entry(base_id.to_string()).or_insert(id);
+        let stripped = format_key_from_parts(
+            base_id,
+            props
+                .iter()
+                .filter(|(k, _)| GEOMETRIC_PROPS.contains(&k.as_str()))
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        if stripped != base_id {
+            key_to_id.entry(stripped).or_insert(id);
+        }
     }
     key_to_id.insert(key, id);
 }
@@ -2492,6 +2513,138 @@ mod tests {
         assert_ne!(y_id, registry.fallback_model_id);
         assert_eq!(registry.lookup_id("demo:log[axis=y,unused=1]"), y_id);
         assert_eq!(registry.lookup_id("demo:log[axis=x,unused=1]"), x_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lookup_id_resolves_stripped_shaft_axis_variants() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_lookup_shaft_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pack = tmp.join("pack.zip");
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("assets/create/models/block/shaft.json", opts)
+            .unwrap();
+        zw.write_all(
+            br#"{"elements":[{"from":[6,0,6],"to":[10,16,10],"faces":{"up":{"texture":"create:block/axis_top"},"north":{"texture":"create:block/axis"}}}]}"#,
+        )
+        .unwrap();
+        zw.start_file("assets/create/blockstates/shaft.json", opts)
+            .unwrap();
+        zw.write_all(
+            br#"{"variants":{
+                "axis=x,waterlogged=false":{"model":"create:block/shaft","x":90,"y":90},
+                "axis=x,waterlogged=true":{"model":"create:block/shaft","x":90,"y":90},
+                "axis=y,waterlogged=false":{"model":"create:block/shaft"},
+                "axis=y,waterlogged=true":{"model":"create:block/shaft"},
+                "axis=z,waterlogged=false":{"model":"create:block/shaft","x":90,"y":180},
+                "axis=z,waterlogged=true":{"model":"create:block/shaft","x":90,"y":180}
+            }}"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+        let registry = AssetRegistry::build(None, Some(&pack), None).unwrap();
+        let x_id = registry.lookup_id("create:shaft[axis=x,waterlogged=false]");
+        let y_id = registry.lookup_id("create:shaft[axis=y,waterlogged=false]");
+        let z_id = registry.lookup_id("create:shaft[axis=z,waterlogged=false]");
+        assert_ne!(x_id, registry.fallback_model_id);
+        assert_ne!(y_id, x_id);
+        assert_ne!(z_id, y_id);
+        assert_eq!(registry.lookup_id("create:shaft[axis=y]"), y_id);
+        assert_ne!(registry.lookup_id("create:shaft[axis=y]"), x_id);
+        assert_eq!(registry.lookup_id("create:shaft[axis=z]"), z_id);
+        assert_eq!(
+            registry.lookup_id("create:shaft[axis=y,waterlogged=false]"),
+            y_id
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lookup_id_resolves_stripped_chute_shape_variants() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hoshisora_lookup_chute_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pack = tmp.join("pack.zip");
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("assets/create/models/block/chute/block.json", opts)
+            .unwrap();
+        zw.write_all(
+            br#"{"elements":[{"from":[1,8,1],"to":[15,16,15],"faces":{"up":{"texture":"create:block/chute"}}},{"from":[2,0,2],"to":[14,8,14],"faces":{"up":{"texture":"create:block/chute"}}}]}"#,
+        )
+        .unwrap();
+        zw.start_file(
+            "assets/create/models/block/chute/block_intersection.json",
+            opts,
+        )
+        .unwrap();
+        zw.write_all(
+            br#"{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"create:block/industrial_iron_block"}}}]}"#,
+        )
+        .unwrap();
+        zw.start_file("assets/create/blockstates/chute.json", opts)
+            .unwrap();
+        zw.write_all(
+            br#"{"variants":{
+                "facing=down,shape=encased,waterlogged=false":{"model":"create:block/chute/block_intersection"},
+                "facing=down,shape=encased,waterlogged=true":{"model":"create:block/chute/block_intersection"},
+                "facing=down,shape=normal,waterlogged=false":{"model":"create:block/chute/block"},
+                "facing=down,shape=normal,waterlogged=true":{"model":"create:block/chute/block"}
+            }}"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+        let registry = AssetRegistry::build(None, Some(&pack), None).unwrap();
+        let encased_id =
+            registry.lookup_id("create:chute[facing=down,shape=encased,waterlogged=false]");
+        let normal_id =
+            registry.lookup_id("create:chute[facing=down,shape=normal,waterlogged=false]");
+        assert_ne!(encased_id, registry.fallback_model_id);
+        assert_ne!(normal_id, encased_id);
+        let lookup = registry.lookup_id("create:chute[facing=down,shape=normal]");
+        assert_eq!(lookup, normal_id);
+        assert_ne!(lookup, encased_id);
+        let bounds = |id: u16| {
+            let model = registry
+                .models()
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap();
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for c in &model.cuboids {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(c.from[axis]);
+                    max[axis] = max[axis].max(c.to[axis]);
+                }
+            }
+            [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+        };
+        let normal_size = bounds(normal_id);
+        assert!((normal_size[0] - 0.875).abs() < 1e-4, "{normal_size:?}");
+        assert!((normal_size[1] - 1.0).abs() < 1e-4, "{normal_size:?}");
+        assert!((normal_size[2] - 0.875).abs() < 1e-4, "{normal_size:?}");
+        let encased_size = bounds(encased_id);
+        for axis in 0..3 {
+            assert!((encased_size[axis] - 1.0).abs() < 1e-4, "{encased_size:?}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
