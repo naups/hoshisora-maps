@@ -143,6 +143,8 @@ pub struct AtlasBuildReport {
     pub synthesized_particle_cubes: Vec<String>,
     pub fallback_stone_blocks: Vec<String>,
     pub placeholder_blocks: Vec<String>,
+    pub placeholder_by_namespace: Vec<(String, usize)>,
+    pub placeholder_reasons: BTreeMap<String, usize>,
     pub obj_triangle_blocks: usize,
 }
 
@@ -429,6 +431,10 @@ impl AssetRegistry {
                 }
             }
         }
+        report.placeholder_by_namespace =
+            placeholder_namespace_breakdown(&report.placeholder_blocks);
+        report.placeholder_reasons =
+            placeholder_reason_breakdown(&source, &report.placeholder_blocks);
         let resolved_state_count = if manifest_blocks.is_empty() {
             key_to_id.len()
         } else {
@@ -1600,6 +1606,41 @@ fn tint_tag_rgb(tint: TintKind) -> (u8, u32) {
     }
 }
 
+fn placeholder_namespace_breakdown(keys: &[String]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for key in keys {
+        let (base, _) = parse_canonical_key(key);
+        let ns = base.split_once(':').map_or("minecraft", |(ns, _)| ns);
+        *counts.entry(ns).or_default() += 1;
+    }
+    let mut out: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(ns, count)| (ns.to_string(), count))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn placeholder_reason_breakdown(
+    source: &LayeredAssetSource,
+    keys: &[String],
+) -> BTreeMap<String, usize> {
+    let mut reasons = BTreeMap::new();
+    for key in keys {
+        let (base, _) = parse_canonical_key(key);
+        let reason = if source
+            .read_json(&resolve_asset_path("blockstates", base, "json"))
+            .is_none()
+        {
+            "missing_blockstate_json"
+        } else {
+            "unresolved_variant_or_geometry"
+        };
+        *reasons.entry(reason.to_string()).or_insert(0) += 1;
+    }
+    reasons
+}
+
 fn quantize_dedup(v: f32) -> i32 {
     (v * 4096.0).round() as i32
 }
@@ -1625,7 +1666,7 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
             out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
         out.push(c.rot_axis);
-        out.extend_from_slice(&c.rot_angle.to_le_bytes());
+        out.extend_from_slice(&quantize_dedup(c.rot_angle).to_le_bytes());
         for f in c.rot_origin {
             out.extend_from_slice(&quantize_dedup(f).to_le_bytes());
         }
@@ -1645,9 +1686,19 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
             out.push(face.cull_face);
         }
     }
+    // Textures are indexed by `triangle.tex_id`; sort them into a canonical order and remap.
+    let mut tex_order: Vec<usize> = (0..m.textures.len()).collect();
+    tex_order.sort_by(|&a, &b| m.textures[a].cmp(&m.textures[b]));
+    let mut tex_remap = vec![0u16; m.textures.len()];
+    for (new_idx, &old_idx) in tex_order.iter().enumerate() {
+        if let Some(slot) = tex_remap.get_mut(old_idx) {
+            *slot = new_idx as u16;
+        }
+    }
     let tex_len = u16::try_from(m.textures.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&tex_len.to_le_bytes());
-    for texture in &m.textures {
+    for &idx in &tex_order {
+        let texture = &m.textures[idx];
         let bytes = texture.as_bytes();
         let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&len.to_le_bytes());
@@ -1666,7 +1717,11 @@ fn encode_model_def_for_dedup(m: &BlockModelDef) -> Vec<u8> {
                 out.extend_from_slice(&quantize_dedup(value).to_le_bytes());
             }
         }
-        out.extend_from_slice(&triangle.tex_id.to_le_bytes());
+        let tex_id = tex_remap
+            .get(usize::from(triangle.tex_id))
+            .copied()
+            .unwrap_or(triangle.tex_id);
+        out.extend_from_slice(&tex_id.to_le_bytes());
         out.push(triangle.tint as u8);
         out.push(triangle.cull_face);
         out.push(triangle.normal_axis);
@@ -3437,6 +3492,14 @@ mod tests {
         );
         assert!(report.missing_vanilla_textures >= 1);
         assert_eq!(report.placeholder_blocks, ["demo:ber"]);
+        assert_eq!(report.placeholder_by_namespace, [("demo".to_string(), 1)]);
+        assert_eq!(
+            report
+                .placeholder_reasons
+                .get("missing_blockstate_json")
+                .copied(),
+            Some(1)
+        );
         assert_eq!(
             report.synthesized_particle_cubes,
             ["demo:flat[facing=north]"]
